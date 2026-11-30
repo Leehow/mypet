@@ -11,7 +11,7 @@ final class StemUdsClient: ObservableObject {
     @Published var messages: [ChatLogEntry] = [
         ChatLogEntry(
             isUser: false,
-            text: "你好！我是你的桌面仿生数字生命体。点击我可以聊天、投喂咖啡/热可可、拖拽文件授权分析，我无聊时还会用内置无头浏览器悄悄上网冲浪哦~",
+            text: "嗨！我是蓝色大肥鱼喵~ 左键点我可以聊天或看体力，右键点我可以随时配置 Grok / OpenCode Key 与预览情绪动画，拖文件到我身上就能只读授权分析，我无聊时还会用内置无头浏览器偷偷上网冲浪哦！",
             mood: "active_happy",
             surfUrl: nil,
             toolTrace: [],

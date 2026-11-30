@@ -37,13 +37,24 @@
 └── scripts/                        # 运行时初始化与一键编译启动脚本
 ```
 
-## 快速启动
+## 快速启动（直接双击打开「大肥鱼.app」）
 
-### 1. 初始化运行时目录与默认配置 (`~/.pet/`)
+### 方式 A：打包并直接打开独立 macOS 应用（推荐）
+```bash
+./scripts/package-app.sh
+open "大肥鱼.app"
+```
+- **开箱即活**：双击 `大肥鱼.app` 后应用会自动拉起内置的 `pet-stem` + `pet-kernel`，无需手工在终端启动守护进程。
+- **首次启动引导**：第一次打开自动弹出「欢迎领养大肥鱼」窗口，可直接一键跳转 `grok login` 登录 Grok 4.7 或粘贴 `OPENCODE_GO_API_KEY` 使用 DeepSeek V4.1 Flash（自动保存到 `~/.pet/live/config.toml` 并热重载）。
+- **右键大肥鱼**：随时打开设置/账号中心、切换大脑模型、投喂大白米饭/美式/热可可/暖贴、预览 8 组大肥鱼情绪动画（支持在设置里直接调用 `grok` CLI 生成新情绪 4 帧动画并自动绿幕抠图替换！）、触发静默无头冲浪或调节作息。
+
+### 方式 B：命令行开发模式
 ```bash
 ./scripts/install-runtime.sh
+./scripts/dev.sh
 ```
-按需编辑 `~/.pet/live/config.toml`，或通过环境变量配置大模型（支持与 `chatcoc` 相同的 **Grok CLI** 与 **OpenCode Go DeepSeek V4.1 Flash** 双模型源，并可在悬浮窗 HUD / 菜单栏中一键热切换）：
+
+按需编辑 `~/.pet/live/config.toml`，或通过环境变量配置大模型（支持与 `chatcoc` 相同的 **Grok CLI** 与 **OpenCode Go DeepSeek V4.1 Flash** 双模型源，并可在悬浮窗 HUD / 右键菜单 / 菜单栏中一键热切换）：
 - **Grok 4.7（`grok-cli`，默认 `grok-4.7-build-fast`，`reasoning_effort = "low"`）**：在终端执行 `grok login` 生成 `~/.grok/auth.json`，自动复用会话令牌与本机 `grok --version` 请求头直连 `cli-chat-proxy.grok.com`（SSE 流式）。
 - **OpenCode Go DeepSeek V4.1 Flash（`opencode-go`，默认 `deepseek-v4.1-flash`，`reasoning_effort = "none"`）**：设置环境变量 `OPENCODE_GO_API_KEY`（或在 `~/.pet/live/config.toml` 中填写 `opencode_api_key`），直连 `https://opencode.ai/inference/go/v1/chat/completions`（不思考极速首字）。
 - **`auto` 生理自适应双模调度**：精力充沛时调用 Grok 4.7 深度推理；低体力/疲惫或后台快速摘要优先调度 DeepSeek V4.1 Flash；未配置任何远程密钥时也能无缝离线运行基础仿生交互与内置无头浏览器浏览。

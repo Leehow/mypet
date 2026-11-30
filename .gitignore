@@ -6,6 +6,8 @@ kernel/target/
 macos-shell/.build/
 macos-shell/.swiftpm/
 macos-shell/CyberPet.app/
+大肥鱼.app/
+assets/sprites/raw_*.png
 
 # macOS metadata
 .DS_Store

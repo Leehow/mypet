@@ -13,6 +13,9 @@ let package = Package(
         .executableTarget(
             name: "CyberPetShell",
             path: "Sources/CyberPetShell",
+            resources: [
+                .copy("Resources")
+            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),

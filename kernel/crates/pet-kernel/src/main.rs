@@ -235,6 +235,7 @@ async fn main() -> Result<()> {
     let handler_evolver = evolver.clone();
     let handler_stem_tx = stem_tx.clone();
     let handler_body = body.clone();
+    let paths_for_handler = paths.clone();
     tokio::spawn(async move {
         loop {
             let pe = match bus_rx.recv().await {
@@ -271,6 +272,7 @@ async fn main() -> Result<()> {
                 }
                 OrganismEvent::ConsumableFed { item_id } => {
                     let msg = match item_id.as_str() {
+                        "white_rice" | "rice" => "吧唧吧唧炫完一大碗香喷喷的大白米饭，这下吃饱喵！🍚✨",
                         "americano_coffee" | "coffee" => "咕嘟咕嘟喝完冰美式！困意暂时退散~ ☕",
                         "hot_cocoa" => "捧着热可可暖呼呼的，烦躁度下降啦~ 🍫",
                         "heat_patch" => "贴上暖贴舒服多了，谢谢主人的温柔照顾 🩹",
@@ -280,8 +282,8 @@ async fn main() -> Result<()> {
                     let _ = handler_body
                         .emit(KernelMessage::AssistantMessage {
                             text: msg.to_string(),
-                            mood: "active_happy".to_string(),
-                            somatic_tags: vec!["被投喂开心".to_string()],
+                            mood: "eating_happy".to_string(),
+                            somatic_tags: vec!["干饭开心".to_string()],
                             surf_url: None,
                             tool_trace: vec![format!("consumable:{item_id}")],
                         })
@@ -313,6 +315,28 @@ async fn main() -> Result<()> {
                         pet_spine::EvolutionMode::Conservative
                     };
                     handler_evolver.lock().await.set_evolution_mode(mode);
+                }
+                OrganismEvent::Command(CommandAction::ReloadConfig) => {
+                    let fresh_cfg = PetConfig::load_or_default(&paths_for_handler.config_file());
+                    let r = handler_brain.reload_llm_config(fresh_cfg.llm.clone());
+                    handler_evolver
+                        .lock()
+                        .await
+                        .set_evolution_mode(fresh_cfg.organism.evolution_mode);
+                    let _ = handler_body
+                        .emit(KernelMessage::AssistantMessage {
+                            text: format!(
+                                "配置已热重载！当前模型：{}（Grok: {} · OpenCode DeepSeek V4.1 Flash: {}）",
+                                r.active_provider,
+                                if r.grok_ready { "已就绪" } else { "未登录" },
+                                if r.opencode_go_ready { "已就绪" } else { "未配置" }
+                            ),
+                            mood: "active_happy".to_string(),
+                            somatic_tags: vec!["配置已更新".to_string()],
+                            surf_url: None,
+                            tool_trace: vec!["config.reload".to_string()],
+                        })
+                        .await;
                 }
                 OrganismEvent::Command(CommandAction::SwitchLlmProvider {
                     provider,

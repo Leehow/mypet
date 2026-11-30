@@ -90,6 +90,12 @@ impl LlmClient {
         }
     }
 
+    pub fn reload_config(&self, new_cfg: LlmConfig) -> ProviderReadiness {
+        *self.config.write().unwrap() = new_cfg;
+        *self.runtime_switched.write().unwrap() = true;
+        self.readiness()
+    }
+
     pub fn switch_provider(
         &self,
         provider: &str,

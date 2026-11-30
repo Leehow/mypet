@@ -55,7 +55,7 @@ pub struct OrganismConfig {
 impl Default for OrganismConfig {
     fn default() -> Self {
         Self {
-            name: "Neko-01".to_string(),
+            name: "大肥鱼".to_string(),
             archetype: "geek_builder".to_string(),
             evolution_mode: EvolutionMode::Conservative,
             post_op_observation_secs: 1800,

@@ -18,7 +18,7 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
 # Cyber-Pet Runtime Configuration (~/.pet/live/config.toml)
 
 [organism]
-name = "Neko-01"
+name = "大肥鱼"
 archetype = "geek_builder" # geek_builder | surfing_gossip | aloof_minimalist
 evolution_mode = "conservative" # conservative | autonomous
 post_op_observation_secs = 1800

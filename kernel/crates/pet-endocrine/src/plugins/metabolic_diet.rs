@@ -31,6 +31,10 @@ impl MetabolicDietPlugin {
             "heat_patch" | "warm_pack" => {
                 self.comfort_warmth = (self.comfort_warmth + 1.2).min(1.5);
             }
+            "white_rice" | "rice" => {
+                self.sugar_boost = (self.sugar_boost + 24.0).min(30.0);
+                self.comfort_warmth = (self.comfort_warmth + 0.75).min(1.5);
+            }
             "snack" | "cookie" | "dessert" => {
                 self.sugar_boost = (self.sugar_boost + 14.0).min(25.0);
                 self.comfort_warmth = (self.comfort_warmth + 0.35).min(1.5);

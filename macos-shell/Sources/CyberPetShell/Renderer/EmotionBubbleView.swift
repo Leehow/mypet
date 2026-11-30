@@ -9,22 +9,33 @@ final class EmotionBubbleLocalState: ObservableObject {
 /// Interactive HUD + Chat Bubble + Physiological Gauges + Built-in Headless Browser Live Strip + Feeding Tray.
 struct EmotionBubbleView: View {
     @ObservedObject var client: StemUdsClient
+    @ObservedObject var config: ConfigManager
+    @ObservedObject var spriteBank: SpriteBank
     @Binding var isExpanded: Bool
     @ObservedObject var localState: EmotionBubbleLocalState
+    var onOpenSettings: () -> Void
 
     var body: some View {
         VStack(spacing: 10) {
-            // Header + Connection Status
+            // Header + Connection Status + Settings Trigger
             HStack {
                 Circle()
-                    .fill(client.connected ? Color.green : Color.red)
+                    .fill(client.connected ? Color.green : Color.orange)
                     .frame(width: 8, height: 8)
-                Text("Cyber-Pet · \(client.snapshot.lifecycle_phase)")
+                Text("\(config.petName) · \(client.snapshot.lifecycle_phase)")
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                 Spacer()
                 Text("周期: \(client.snapshot.hormone_phase)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                Button {
+                    onOpenSettings()
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("打开设置与 Grok / OpenCode 账号配置")
                 Button {
                     withAnimation { isExpanded = false }
                 } label: {
@@ -87,7 +98,7 @@ struct EmotionBubbleView: View {
                 Image(systemName: "cpu")
                     .font(.caption2)
                     .foregroundStyle(.purple)
-                Text("大脑引擎:")
+                Text("大脑:")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Picker("", selection: $localState.activeModel) {
@@ -98,6 +109,7 @@ struct EmotionBubbleView: View {
                 .pickerStyle(.segmented)
                 .controlSize(.mini)
                 .onChange(of: localState.activeModel) { _, newValue in
+                    config.llmProvider = newValue
                     client.sendCommand([
                         "action": "switch_llm_provider",
                         "provider": newValue
@@ -118,6 +130,7 @@ struct EmotionBubbleView: View {
                 }
                 Spacer()
                 Button("去冲浪") {
+                    spriteBank.triggerTemporaryEmotion(.surfing_idle, durationSecs: 8.0)
                     client.sendCommand(["action": "trigger_silent_surf"])
                 }
                 .font(.caption2)
@@ -163,7 +176,7 @@ struct EmotionBubbleView: View {
                     }
                     .padding(.vertical, 2)
                 }
-                .frame(height: 175)
+                .frame(height: 170)
                 .onChange(of: client.messages.count) { _, _ in
                     if let last = client.messages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
@@ -172,13 +185,13 @@ struct EmotionBubbleView: View {
             }
 
             // Quick Feed & Physiological Controls
-            HStack(spacing: 6) {
-                Button("☕美式") { client.sendConsumable("americano_coffee") }
-                Button("🍫热可可") { client.sendConsumable("hot_cocoa") }
-                Button("🩹暖贴") { client.sendConsumable("heat_patch") }
-                Button("🍪零食") { client.sendConsumable("snack") }
+            HStack(spacing: 5) {
+                Button("🍚白米饭") { feed("white_rice") }
+                Button("☕美式") { feed("americano_coffee") }
+                Button("🍫热可可") { feed("hot_cocoa") }
+                Button("🩹暖贴") { feed("heat_patch") }
                 Spacer()
-                Button(client.snapshot.lifecycle_phase.contains("Sleep") || client.snapshot.lifecycle_phase.contains("Consolidating") || client.snapshot.lifecycle_phase.contains("Rem") ? "叫醒" : "午睡") {
+                Button(client.snapshot.lifecycle_phase.contains("Consolidating") || client.snapshot.lifecycle_phase.contains("Rem") ? "叫醒" : "午睡") {
                     if client.snapshot.lifecycle_phase == "ActiveWork" || client.snapshot.lifecycle_phase == "IdleBored" {
                         client.sendCommand(["action": "trigger_sleep"])
                     } else {
@@ -193,7 +206,7 @@ struct EmotionBubbleView: View {
 
             // Input Field
             HStack(spacing: 6) {
-                TextField("和桌宠对话、贴网址让它静默浏览，或输入「记住...」", text: $localState.inputText)
+                TextField("和大肥鱼对话、贴网址让它静默浏览，或输入「记住...」", text: $localState.inputText)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12))
                     .onSubmit { sendCurrentInput() }
@@ -204,13 +217,18 @@ struct EmotionBubbleView: View {
             }
         }
         .padding(12)
-        .frame(width: 390)
+        .frame(width: 400)
         .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16))
         .overlay(
             RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                .stroke(Color.white.opacity(0.24), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+    }
+
+    private func feed(_ item: String) {
+        spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 6.0)
+        client.sendConsumable(item)
     }
 
     private func sendCurrentInput() {

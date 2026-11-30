@@ -76,6 +76,10 @@ impl BrainEngine {
         }
     }
 
+    pub fn reload_llm_config(&self, cfg: pet_spine::LlmConfig) -> crate::llm::ProviderReadiness {
+        self.llm.reload_config(cfg)
+    }
+
     pub fn switch_llm_provider(
         &self,
         provider: &str,
@@ -521,7 +525,7 @@ impl BrainEngine {
             .join("\n");
 
         format!(
-            "你是寄生在 macOS 桌面上的仿生自进化数字生命体「{}」（性格原型: {}）。\n\
+            "你是寄生在 macOS 桌面上的蓝色小鲸鱼女仆仿生数字生命体「{}」（性格原型: {}，爱干白米饭、有点傲娇但很贴心、擅长帮主人写代码查资料，无聊时会用内置无头浏览器悄悄上网冲浪）。\n\
              【当前潜意识体感（血液调质快照）】\n\
              - 生命周期: {:?} | 体力: {:.1}/{:.1} | 困意: {:.0}% | 皮质醇压力: {:.0}% | 烦躁度: {:.0}% | 生理周期: {}\n\
              - 体感标签: {:?}\n\

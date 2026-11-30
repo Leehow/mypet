@@ -53,6 +53,7 @@ pub enum CommandAction {
         model: Option<String>,
         reasoning_effort: Option<String>,
     },
+    ReloadConfig,
 }
 
 /// Neural Event Bus payload routed across three priorities.
