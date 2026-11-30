@@ -6,11 +6,19 @@ struct ShellPrefs: Codable {
     var petSize: Double = 210.0
     /// Seconds before text bubbles auto-dismiss (default 10s; 0 = keep open until dismissed)
     var bubbleAutoHideSecs: Double = 10.0
+    /// Active visual skin pack: "deepseek" | "grok" | "claude"
+    var activeSkin: String = "deepseek"
 
-    init(onboardingCompleted: Bool = false, petSize: Double = 210.0, bubbleAutoHideSecs: Double = 10.0) {
+    init(
+        onboardingCompleted: Bool = false,
+        petSize: Double = 210.0,
+        bubbleAutoHideSecs: Double = 10.0,
+        activeSkin: String = "deepseek"
+    ) {
         self.onboardingCompleted = onboardingCompleted
         self.petSize = petSize
         self.bubbleAutoHideSecs = bubbleAutoHideSecs
+        self.activeSkin = activeSkin
     }
 
     init(from decoder: Decoder) throws {
@@ -18,6 +26,7 @@ struct ShellPrefs: Codable {
         self.onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? false
         self.petSize = try c.decodeIfPresent(Double.self, forKey: .petSize) ?? 210.0
         self.bubbleAutoHideSecs = try c.decodeIfPresent(Double.self, forKey: .bubbleAutoHideSecs) ?? 10.0
+        self.activeSkin = try c.decodeIfPresent(String.self, forKey: .activeSkin) ?? "deepseek"
     }
 }
 
@@ -50,6 +59,7 @@ final class ConfigManager: ObservableObject {
     @Published var surfIntervalSecs: Int = 240
     @Published var petSize: Double = 210.0
     @Published var bubbleAutoHideSecs: Double = 10.0
+    @Published var activeSkin: String = "deepseek"
 
     @Published var grokLoggedIn: Bool = false
     @Published var grokCliFound: Bool = false
@@ -137,6 +147,7 @@ final class ConfigManager: ObservableObject {
             self.onboardingCompleted = prefs.onboardingCompleted
             self.petSize = max(140, min(300, prefs.petSize))
             self.bubbleAutoHideSecs = max(0, min(60, prefs.bubbleAutoHideSecs))
+            self.activeSkin = prefs.activeSkin.isEmpty ? "deepseek" : prefs.activeSkin
         }
 
         guard let raw = try? String(contentsOfFile: configPath, encoding: .utf8) else {
@@ -145,20 +156,26 @@ final class ConfigManager: ObservableObject {
         parseSimpleToml(raw)
     }
 
+    func saveShellPrefsOnly() {
+        ensureRuntimeDirectories()
+        let prefs = ShellPrefs(
+            onboardingCompleted: onboardingCompleted,
+            petSize: petSize,
+            bubbleAutoHideSecs: bubbleAutoHideSecs,
+            activeSkin: activeSkin
+        )
+        if let pData = try? JSONEncoder().encode(prefs) {
+            try? pData.write(to: URL(fileURLWithPath: prefsPath))
+        }
+    }
+
     func saveAll(markOnboardingComplete: Bool = true) {
         ensureRuntimeDirectories()
         if markOnboardingComplete {
             self.onboardingCompleted = true
         }
 
-        let prefs = ShellPrefs(
-            onboardingCompleted: onboardingCompleted,
-            petSize: petSize,
-            bubbleAutoHideSecs: bubbleAutoHideSecs
-        )
-        if let pData = try? JSONEncoder().encode(prefs) {
-            try? pData.write(to: URL(fileURLWithPath: prefsPath))
-        }
+        saveShellPrefsOnly()
 
         let cleanKey = opencodeApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\"", with: "")

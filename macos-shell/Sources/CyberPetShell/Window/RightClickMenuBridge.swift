@@ -9,6 +9,7 @@ struct PetContextActions {
     var onOpenSettings: () -> Void
     var onSwitchModel: (String) -> Void
     var onFeed: (String) -> Void
+    var onSelectSkin: (PetSkin) -> Void
     var onPreviewExpression: (String) -> Void
     var onRandomExpression: () -> Void
     var onSurfNow: () -> Void
@@ -217,6 +218,17 @@ struct RightClickMenuBridge: NSViewRepresentable {
             feedRoot.submenu = feedMenu
             menu.addItem(feedRoot)
 
+            // Multi-Skin Character Switcher submenu
+            let skinMenu = NSMenu(title: "切换桌宠外观形象")
+            for skin in PetSkin.allCases {
+                let item = makeItem("\(skin.icon) \(skin.shortName)", action: #selector(selectSkin(_:)), rep: skin.rawValue)
+                item.state = (skin == spriteBank.activeSkin) ? .on : .off
+                skinMenu.addItem(item)
+            }
+            let skinRoot = NSMenuItem(title: "👗 切换外观形象 (\(spriteBank.activeSkin.icon) \(spriteBank.activeSkin.rawValue))", action: nil, keyEquivalent: "")
+            skinRoot.submenu = skinMenu
+            menu.addItem(skinRoot)
+
             // 100-Expression Category Submenu
             let emoMenu = NSMenu(title: "预览表情")
             emoMenu.addItem(makeItem("🎲 随机换个表情看看", action: #selector(randomExpression)))
@@ -273,6 +285,11 @@ struct RightClickMenuBridge: NSViewRepresentable {
         }
         @objc private func feedItem(_ sender: NSMenuItem) {
             if let item = sender.representedObject as? String { actions.onFeed(item) }
+        }
+        @objc private func selectSkin(_ sender: NSMenuItem) {
+            if let raw = sender.representedObject as? String, let skin = PetSkin(rawValue: raw) {
+                actions.onSelectSkin(skin)
+            }
         }
         @objc private func previewExpression(_ sender: NSMenuItem) {
             if let exprId = sender.representedObject as? String {

@@ -32,8 +32,8 @@ cp "$ROOT_DIR/kernel/target/release/pet-stem" "$APP_DIR/Contents/MacOS/pet-stem"
 cp "$ROOT_DIR/kernel/target/release/pet-kernel" "$APP_DIR/Contents/MacOS/pet-kernel"
 cp "$ROOT_DIR/kernel/target/release/petctl" "$APP_DIR/Contents/MacOS/petctl"
 
-# Copy crisp single-frame DaFeiYu PNG sprites + 100-expression catalog & helper tools
-mkdir -p "$APP_DIR/Contents/Resources/Sprites/expressions"
+# Copy crisp single-frame DaFeiYu PNG sprites + 100-expression catalog + multi-skin packs (DeepSeek / Grok / Claude)
+mkdir -p "$APP_DIR/Contents/Resources/Sprites/expressions" "$APP_DIR/Contents/Resources/Sprites/skins"
 cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/"*.png "$APP_DIR/Contents/Resources/Sprites/"
 if [[ -f "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/expressions.json" ]]; then
   cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/expressions.json" "$APP_DIR/Contents/Resources/Sprites/"
@@ -41,6 +41,12 @@ fi
 if [[ -d "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/expressions" ]]; then
   cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/expressions/"*.png "$APP_DIR/Contents/Resources/Sprites/expressions/" 2>/dev/null || true
 fi
+for skin in grok claude; do
+  if [[ -d "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/skins/$skin" ]]; then
+    mkdir -p "$APP_DIR/Contents/Resources/Sprites/skins/$skin"
+    cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/skins/$skin/"*.png "$APP_DIR/Contents/Resources/Sprites/skins/$skin/" 2>/dev/null || true
+  fi
+done
 cp "$ROOT_DIR/scripts/generate-dafeiyu-sprites.sh" "$APP_DIR/Contents/Resources/generate-dafeiyu-sprites.sh"
 cp "$ROOT_DIR/scripts/generate-dafeiyu-video.sh" "$APP_DIR/Contents/Resources/generate-dafeiyu-video.sh"
 cp "$ROOT_DIR/scripts/process_sprites.py" "$APP_DIR/Contents/Resources/process_sprites.py"

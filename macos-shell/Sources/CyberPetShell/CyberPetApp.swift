@@ -25,6 +25,13 @@ struct CyberPetShellApp: App {
                 appDelegate.spriteBank.triggerTemporaryEmotion(.surfing_idle, durationSecs: 8.0)
                 appDelegate.client.sendCommand(["action": "trigger_silent_surf"])
             }
+            Menu("👗 切换外观形象") {
+                ForEach(PetSkin.allCases) { skin in
+                    Button("\(skin.icon) \(skin.shortName)\(appDelegate.spriteBank.activeSkin == skin ? " ✓" : "")") {
+                        appDelegate.selectSkin(skin)
+                    }
+                }
+            }
             Menu("🧠 切换思考模型") {
                 Button("自动双模 (Grok 4.7 + DeepSeek Flash)") {
                     appDelegate.client.sendCommand(["action": "switch_llm_provider", "provider": "auto"])
@@ -54,7 +61,10 @@ struct CyberPetShellApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let config = ConfigManager()
     let client = StemUdsClient()
-    lazy var spriteBank = SpriteBank(customSpritesDir: config.customSpritesDir)
+    lazy var spriteBank = SpriteBank(
+        customSpritesDir: config.customSpritesDir,
+        initialSkin: PetSkin(rawValue: config.activeSkin) ?? .deepseek
+    )
     private lazy var daemon = DaemonSupervisor(petHome: config.petHome)
 
     private var panel: PetPanel?
@@ -134,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.client.sendCommand(["action": "switch_llm_provider", "provider": provider])
             },
             onFeed: { [weak self] item in self?.feed(item) },
+            onSelectSkin: { [weak self] skin in self?.selectSkin(skin) },
             onPreviewExpression: { [weak self] exprId in
                 self?.spriteBank.triggerTemporaryExpression(exprId, durationSecs: 8.0)
             },
@@ -270,6 +281,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             y: vis.minY + 120
         ))
         p.orderFrontRegardless()
+    }
+
+    func selectSkin(_ skin: PetSkin) {
+        config.activeSkin = skin.rawValue
+        config.saveShellPrefsOnly()
+        spriteBank.setSkin(skin)
+        avatarLocalState.triggerBounce(strength: 1.05)
     }
 
     func feed(_ item: String) {

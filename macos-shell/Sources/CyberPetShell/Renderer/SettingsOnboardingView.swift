@@ -268,10 +268,66 @@ struct SettingsOnboardingView: View {
         }
     }
 
-    // MARK: - Tab 1: DaFeiYu Sprites & Grok Animation Generator
+    // MARK: - Tab 1: Multi-Skin Switcher + 100-Expression Gallery & Grok Generator
 
     private var spritesWorkshopTab: some View {
         VStack(alignment: .leading, spacing: 14) {
+            // 3-Character Visual Skin Selector (DeepSeek娘 / Grok娘 / Claude娘)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("切换桌宠外观形象（点击秒切，各自拥有完整 100 组表情）", systemImage: "sparkles.rectangle.stack")
+                        .font(.system(size: 13, weight: .bold))
+                    Spacer()
+                }
+                HStack(spacing: 10) {
+                    ForEach(PetSkin.allCases) { skin in
+                        let isSelected = spriteBank.activeSkin == skin
+                        Button {
+                            config.activeSkin = skin.rawValue
+                            config.saveShellPrefsOnly()
+                            spriteBank.setSkin(skin)
+                            local.savedToast = "已切换为 \(skin.icon) \(skin.shortName)"
+                        } label: {
+                            VStack(spacing: 5) {
+                                if let img = spriteBank.previewPortrait(for: skin) {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .aspectRatio(contentMode: .fit)
+                                        .frame(width: 74, height: 74)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(Color.secondary.opacity(0.15))
+                                        .frame(width: 74, height: 74)
+                                        .overlay(Text(skin.icon).font(.system(size: 28)))
+                                }
+                                Text("\(skin.icon) \(skin.shortName)")
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .lineLimit(1)
+                                Text(skin.subtitle)
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 6)
+                            .frame(maxWidth: .infinity)
+                            .background(
+                                isSelected ? Color.blue.opacity(0.14) : Color.primary.opacity(0.04),
+                                in: RoundedRectangle(cornerRadius: 12)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(isSelected ? Color.blue.opacity(0.75) : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.6 : 0.8)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+
             HStack {
                 Text("宠物昵称").font(.subheadline).bold()
                 TextField("大肥鱼", text: $config.petName)

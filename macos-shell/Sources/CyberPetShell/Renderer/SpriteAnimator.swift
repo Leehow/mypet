@@ -2,6 +2,48 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+/// Switchable visual character skins (each with its own full 100-expression sprite pack!)
+enum PetSkin: String, CaseIterable, Identifiable, Codable {
+    case deepseek
+    case grok
+    case claude
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .deepseek: return "🐳"
+        case .grok: return "🖤"
+        case .claude: return "🧡"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .deepseek: return "DeepSeek娘 (蓝鲸大肥鱼)"
+        case .grok: return "Grok娘 (黑金哥特双马尾)"
+        case .claude: return "Claude娘 (暖橘星芒大小姐)"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .deepseek: return "蓝发鲸耳 · 女仆装"
+        case .grok: return "金发双马尾 · 蝠翼皇冠"
+        case .claude: return "暖橘长发 · 星芒礼服"
+        }
+    }
+
+    /// Subdirectory under `Sprites/` holding the 100 `<expr_id>.png` files for this skin
+    var resourceSubpath: String {
+        switch self {
+        case .deepseek: return "expressions"
+        case .grok: return "skins/grok"
+        case .claude: return "skins/claude"
+        }
+    }
+}
+
 /// Legacy 8-mood enum kept for backwards compatibility with older callers & fallback assets.
 enum PetEmotion: String, CaseIterable, Identifiable {
     case active_happy
@@ -106,6 +148,7 @@ struct SpriteFrame {
 final class SpriteBank: ObservableObject {
     @Published private(set) var categories: [ExpressionCategory] = []
     @Published private(set) var catalog: [ExpressionDescriptor] = []
+    @Published var activeSkin: PetSkin = .deepseek
     @Published var temporaryOverrideId: String?
     @Published var currentDisplayedExpressionId: String = "joy_wave"
 
@@ -115,19 +158,45 @@ final class SpriteBank: ObservableObject {
     private var lruOrder: [String] = []
     private let maxCachedFrames: Int = 32
     private var thumbnailCache: [String: NSImage] = [:]
+    private var skinPortraitCache: [PetSkin: NSImage] = [:]
 
     private var overrideResetTask: DispatchWorkItem?
     private let customSpritesDir: URL
 
-    init(customSpritesDir: URL) {
+    init(customSpritesDir: URL, initialSkin: PetSkin = .deepseek) {
         self.customSpritesDir = customSpritesDir
+        self.activeSkin = initialSkin
         reloadSprites()
+    }
+
+    func setSkin(_ skin: PetSkin) {
+        guard activeSkin != skin else { return }
+        activeSkin = skin
+        lruCache.removeAll()
+        lruOrder.removeAll()
+        thumbnailCache.removeAll()
+        _ = sprite(forId: currentDisplayedExpressionId)
+        triggerTemporaryExpression("joy_wave", durationSecs: 3.5)
+    }
+
+    /// Loads a crisp preview portrait (`joy_wave.png`) for any skin card in Settings.
+    func previewPortrait(for skin: PetSkin) -> NSImage? {
+        if let hit = skinPortraitCache[skin] {
+            return hit
+        }
+        if let url = locateSpriteFile(forId: "joy_wave", skin: skin),
+           let img = NSImage(contentsOf: url) {
+            skinPortraitCache[skin] = img
+            return img
+        }
+        return nil
     }
 
     func reloadSprites() {
         lruCache.removeAll()
         lruOrder.removeAll()
         thumbnailCache.removeAll()
+        skinPortraitCache.removeAll()
         loadCatalogManifest()
         // Pre-warm primary idle sprite so first frame renders with zero latency
         _ = sprite(forId: "joy_wave")
@@ -354,15 +423,22 @@ final class SpriteBank: ObservableObject {
         return nil
     }
 
-    private func locateSpriteFile(forId id: String) -> URL? {
-        let relativeCandidates = [
-            "expressions/\(id).png",
+    private func locateSpriteFile(forId id: String, skin: PetSkin? = nil) -> URL? {
+        let targetSkin = skin ?? activeSkin
+        var relativeCandidates: [String] = [
+            "\(targetSkin.resourceSubpath)/\(id).png"
+        ]
+        // Graceful fallback to DeepSeek base expressions if a custom/new skin frame is not present yet
+        if targetSkin != .deepseek {
+            relativeCandidates.append("expressions/\(id).png")
+        }
+        relativeCandidates.append(contentsOf: [
             "\(id).png",
             "\(id)_0.png",
             "\(id)_3.png",
             "\(id)_1.png",
             "\(id)_2.png"
-        ]
+        ])
         for rel in relativeCandidates {
             // 1. User override in ~/.pet/live/sprites/
             let customUrl = customSpritesDir.appendingPathComponent(rel)
