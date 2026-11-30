@@ -80,7 +80,18 @@ impl ComputerTaskEngine {
     /// Detects whether a user prompt is asking DaFeiYu to execute an actual computer / CUA / sandbox-script task.
     pub fn should_handle_as_computer_task(prompt: &str) -> bool {
         let l = prompt.to_lowercase();
+        let wants_ppt_edit = (l.contains("ppt") || l.contains("powerpoint") || l.contains("幻灯片"))
+            && (l.contains("写上")
+                || l.contains("写进")
+                || l.contains("加上")
+                || l.contains("加一页")
+                || l.contains("加到")
+                || l.contains("插入")
+                || l.contains("写入")
+                || l.contains("添加"))
+            && !l.contains("你会用");
         let explicit_cua = has_explicit_cua_intent(&l)
+            || wants_ppt_edit
             || l.contains("计算器")
             || l.contains("文本编辑")
             || l.contains("textedit")
@@ -112,9 +123,19 @@ impl ComputerTaskEngine {
             || lower.contains("建个文档")
             || lower.contains("新建文档")
             || lower.contains("新建一个文档");
+        let wants_ppt_edit = (lower.contains("ppt") || lower.contains("powerpoint") || lower.contains("幻灯片"))
+            && (lower.contains("写上")
+                || lower.contains("写进")
+                || lower.contains("加上")
+                || lower.contains("加一页")
+                || lower.contains("加到")
+                || lower.contains("插入")
+                || lower.contains("写入")
+                || lower.contains("添加"));
         let wants_calculator = lower.contains("计算器") || lower.contains("calculator");
         let explicit_cua = has_explicit_cua_intent(&lower)
             || wants_textedit
+            || wants_ppt_edit
             || wants_calculator
             || lower.contains("点按钮")
             || lower.contains("帮我点")
@@ -142,7 +163,7 @@ impl ComputerTaskEngine {
         //    - If task is clearly data/batch/math/file-stats AND user didn't explicitly demand GUI CUA (or stamina is low),
         //      PROACTIVELY skip CUA and go straight to Seatbelt Sandbox Script!
         if (!explicit_cua && script_clearly_better)
-            || (!wants_textedit && script_clearly_better && (snap.stamina < 30.0 || (learned_ax_friction && !wants_calculator)))
+            || (!wants_textedit && !wants_ppt_edit && script_clearly_better && (snap.stamina < 30.0 || (learned_ax_friction && !wants_calculator)))
         {
             let why = if learned_ax_friction {
                 "我记得之前用 CUA 点界面踩过辅助权限/繁琐坑，这类任务直接进沙盒写脚本一步到位更快更省体力！"
@@ -198,7 +219,79 @@ impl ComputerTaskEngine {
 
         let discovered_friction: Option<String>;
 
-        if wants_textedit {
+        if wants_ppt_edit {
+            // Semantic PowerPoint CUA: inspect active presentation first (~240ms), draft context-aware text,
+            // and append a clean non-destructive text box to the last slide (unsaved so user can Cmd+Z / Cmd+S)!
+            let insp = self
+                .limbs
+                .dispatch(LimbCallRequest {
+                    tool_name: "cua_powerpoint_inspect".to_string(),
+                    args: serde_json::json!({}),
+                    ticket: None,
+                })
+                .await?;
+            stamina_spent += insp.stamina_cost;
+            trace.push(format!("cua_powerpoint_inspect(ok={})", insp.success));
+            if !insp.success {
+                let reason = summarize_friction(&insp.stderr);
+                cua_attempts.push(format!("❌ PowerPoint 读取失败：{reason}"));
+                discovered_friction = Some(reason);
+            } else {
+                let slide_text = self.draft_powerpoint_addition(prompt, &insp.stdout).await;
+                let new_slide = lower.contains("加一页") || lower.contains("新建一页") || lower.contains("新增一页");
+                let edit_res = self
+                    .limbs
+                    .dispatch(LimbCallRequest {
+                        tool_name: "cua_powerpoint_append_last_slide".to_string(),
+                        args: serde_json::json!({
+                            "app": "Microsoft PowerPoint",
+                            "text": slide_text,
+                            "new_slide": new_slide,
+                            "x": 920.0,
+                            "y": 460.0,
+                            "label": "写入 PowerPoint 最后一页"
+                        }),
+                        ticket: None,
+                    })
+                    .await?;
+                stamina_spent += edit_res.stamina_cost;
+                trace.push(format!("cua_powerpoint_append_last_slide(ok={})", edit_res.success));
+                if edit_res.success {
+                    let combined_out = format!(
+                        "PowerPoint 检查: {}\n写入结果: {}\n写入正文:\n{}",
+                        insp.stdout, edit_res.stdout, slide_text
+                    );
+                    cua_attempts.push(format!("✅ PowerPoint 语义写入成功：{}", edit_res.stdout));
+                    let reply = self
+                        .compose_task_report(
+                            prompt,
+                            &ExecutionRoute::DesktopCuaSucceeded,
+                            &cua_attempts,
+                            None,
+                            None,
+                            &combined_out,
+                            true,
+                        )
+                        .await;
+                    return Ok(ComputerTaskOutcome {
+                        route: ExecutionRoute::DesktopCuaSucceeded,
+                        cua_attempts,
+                        friction_discovered: None,
+                        script_tool_name: None,
+                        script_stdout: Some(combined_out),
+                        verified_success: true,
+                        total_stamina_spent: stamina_spent,
+                        expression_id: "joy_thumbsup".to_string(),
+                        tool_trace: trace,
+                        user_reply: reply,
+                    });
+                } else {
+                    let reason = summarize_friction(&edit_res.stderr);
+                    cua_attempts.push(format!("❌ PowerPoint 写入受阻：{reason}"));
+                    discovered_friction = Some(reason);
+                }
+            }
+        } else if wants_textedit {
             // Semantic GUI Automation in macOS TextEdit: author clean structured content and create a real live document window!
             let doc_body = self.draft_textedit_document_content(prompt).await;
             let req = LimbCallRequest {
@@ -561,6 +654,26 @@ impl ComputerTaskEngine {
             chrono::Local::now().format("%Y-%m-%d %H:%M"),
             prompt.chars().take(60).collect::<String>()
         )
+    }
+
+    async fn draft_powerpoint_addition(&self, prompt: &str, ppt_json: &str) -> String {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "请根据用户要求和当前 PowerPoint 课件信息，输出要直接写入幻灯片文本框的简洁纯文本（不要 Markdown 代码块、不要多余寒暄）。若用户已给出具体文案就原样整理；若用户只说写「课后作业/总结」请紧扣课件标题与现有内容拟 2~3 条精炼清晰的要点，控制在 180 字以内方便在 PPT 排版。".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: format!("用户要求：{prompt}\n当前 PowerPoint 课件信息：{ppt_json}"),
+            },
+        ];
+        if let Ok(Some(comp)) = self.llm.complete(&msgs, true).await {
+            let clean = comp.content.trim();
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+        "课后实战作业：\n1. 结合本课核心架构原理，为自己的实际任务设计一版最小可用 Agent 流程；\n2. 对比单 Agent 与多 Agent 拆分边界，记录工具与上下文隔离方案。".to_string()
     }
 
     async fn compose_task_report(

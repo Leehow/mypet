@@ -466,7 +466,7 @@ impl BrainEngine {
         // Separate STRICTLY:
         // 1. `prior_dialog`: ONLY real user/assistant conversation turns (never mix desktop OCR as fake user messages!)
         // 2. `recent_desktop_glances`: latest privacy-filtered desktop observations injected into system context!
-        let (prior_dialog, recent_desktop_glances): (Vec<(String, String)>, Vec<String>) = {
+        let (prior_dialog, mut recent_desktop_glances): (Vec<(String, String)>, Vec<String>) = {
             let wm = self.working.lock().await;
             let entries = wm.recent(24);
             let dialog = entries
@@ -487,6 +487,43 @@ impl BrainEngine {
             }
             (dialog, desktop)
         };
+        // Fast live PowerPoint probe (~240ms, read-only, zero side effects) whenever host mentions
+        // screen/page/PPT OR PowerPoint is visibly open on screen!
+        let prompt_l = prompt.to_lowercase();
+        let asks_screen_or_ppt = [
+            "ppt", "powerpoint", "幻灯片", "课件", "最后一页", "当前页面", "看看我的", "看我屏幕",
+            "屏幕上", "正在看", "开着什么", "页面", "哪一页", "第几页",
+        ]
+        .iter()
+        .any(|k| prompt_l.contains(k));
+        if asks_screen_or_ppt {
+            if let Ok(res) = self
+                .limbs
+                .dispatch(LimbCallRequest {
+                    tool_name: "cua_powerpoint_inspect".to_string(),
+                    args: serde_json::json!({}),
+                    ticket: None,
+                })
+                .await
+            {
+                if res.success {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&res.stdout) {
+                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        let path = v.get("full_path").and_then(|x| x.as_str()).unwrap_or("");
+                        let total = v.get("slide_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cur_idx = v.get("current_slide_index").and_then(|x| x.as_u64()).unwrap_or(1);
+                        let cur_txt = v.get("current_slide_text").and_then(|x| x.as_str()).unwrap_or("");
+                        let last_txt = v.get("last_slide_text").and_then(|x| x.as_str()).unwrap_or("");
+                        recent_desktop_glances.insert(
+                            0,
+                            format!(
+                                "[实时 PowerPoint 直读] 正在打开《{name}》（路径: {path}，共 {total} 页，当前停在第 {cur_idx} 页）| 第 {cur_idx} 页文字: {cur_txt} | 最后一页(第 {total} 页)文字: {last_txt}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         self.working
             .lock()
             .await
@@ -1977,7 +2014,7 @@ impl BrainEngine {
              - {pace_guidance}\n\
              - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
              - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、查查网页啥的”，而不是列功能表。\n\
-             【你此刻实时瞥见的主人桌面状态（经隐私防火墙过滤 — 主人问“我在做什么/我开着什么软件”时请严格依据这里如实回答；若只显示 L0 应用级请诚实说明当前只看到了软件名，绝不编造屏幕文字！）】\n\
+             【你此刻实时瞥见的主人桌面状态（经隐私防火墙过滤 — 主人问“我在做什么/看看我的当前页面/我的PPT”时，请全面结合这里列出的「前台窗口」「同屏可见窗口」「同屏大窗口OCR」以及「实时 PowerPoint 直读」如实回答，不要只看第一个窗口就说“没看到PPT”！若只有 L0 应用级请诚实说明仅看到了软件名，绝不编造屏幕文字！）】\n\
              {desktop_block}\n\
              【你此刻/刚刚真实在做的事（绝对事实账本 — 当主人问“你在干嘛/刚在做什么/在看啥”时必须严格按这里如实回答，严禁编造或把旧记忆里的维基/鲸歌当成刚才在做的事！）】\n\
              {ground_truth_activity_block}\n\

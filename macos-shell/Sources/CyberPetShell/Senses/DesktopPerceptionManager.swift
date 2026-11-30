@@ -16,6 +16,19 @@ final class DesktopPerceptionManager {
     private var workspaceObserver: NSObjectProtocol?
     private var lastDigestSignature: String = ""
     private var lastL1ProbeTime: Date = .distantPast
+    private var lastOcrSummary: String = ""
+    private var ocrInFlight: Bool = false
+
+    private struct VisibleWindowInfo {
+        let windowID: CGWindowID
+        let pid: pid_t
+        let appName: String
+        let bundleId: String
+        let title: String
+        let width: Int
+        let height: Int
+        var area: Int { width * height }
+    }
 
     init(client: StemUdsClient) {
         self.client = client
@@ -57,17 +70,45 @@ final class DesktopPerceptionManager {
 
     private func sampleDesktop(forceL1: Bool) {
         guard let client = client, client.connected else { return }
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let appName = frontApp?.localizedName ?? "Desktop"
-        let bundleId = frontApp?.bundleIdentifier ?? ""
-        let pid = frontApp?.processIdentifier ?? 0
         let anyInput = CGEventType(rawValue: ~0) ?? .mouseMoved
         let idleSecs = UInt64(max(0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)))
 
         let axTrusted = AXIsProcessTrusted()
         let screenGranted = CGPreflightScreenCaptureAccess()
+
+        // 1. Enumerate ALL visible on-screen non-DaFeiYu, non-sensitive normal windows in visual z-order!
+        let visibleWindows = collectVisibleNonSensitiveWindows(axTrusted: axTrusted)
+
+        // 2. Resolve primary workspace focus:
+        //    If the user clicked DaFeiYu's own chat input / history window, keep looking at the
+        //    topmost non-DaFeiYu window behind us so we NEVER lose sight of what they are working on!
+        let rawFront = NSWorkspace.shared.frontmostApplication
+        let rawFrontBid = rawFront?.bundleIdentifier ?? ""
+        let rawFrontName = rawFront?.localizedName ?? "Desktop"
+        let isSelfFront = (rawFrontBid == Bundle.main.bundleIdentifier)
+            || rawFrontName == "大肥鱼"
+            || rawFrontName == "CyberPetShell"
+
+        let appName: String
+        let bundleId: String
+        let pid: pid_t
+        let primaryWindowID: CGWindowID?
+        if isSelfFront, let topOther = visibleWindows.first {
+            appName = topOther.appName
+            bundleId = topOther.bundleId
+            pid = topOther.pid
+            primaryWindowID = topOther.windowID
+        } else {
+            appName = rawFrontName
+            bundleId = rawFrontBid
+            pid = rawFront?.processIdentifier ?? 0
+            primaryWindowID = visibleWindows.first(where: { $0.pid == pid })?.windowID
+        }
+
         let axInfo = readAccessibilityTree(pid: pid)
-        let cgTitle = axInfo.title.isEmpty ? readFrontWindowTitleViaCG(pid: pid) : axInfo.title
+        let cgTitle = axInfo.title.isEmpty
+            ? (visibleWindows.first(where: { $0.pid == pid })?.title ?? readFrontWindowTitleViaCG(pid: pid))
+            : axInfo.title
         let title = cgTitle
 
         // Source Privacy Firewall: redact immediately on Swift side
@@ -87,42 +128,74 @@ final class DesktopPerceptionManager {
             return
         }
 
-        let visibleApps = collectVisibleNonSensitiveApps()
         let senseTier = (axTrusted && screenGranted)
             ? "L1(辅助功能+OCR)"
             : (axTrusted ? "L1(辅助功能)" : (screenGranted ? "L1(屏幕录制OCR)" : "L0(应用级)"))
-        let appsMeta = visibleApps.isEmpty ? "" : "打开中: \(visibleApps.prefix(10).joined(separator: ", "))"
-        let baseSnippet = axInfo.textSnippet.isEmpty
-            ? "感知层级=\(senseTier) | \(appsMeta)"
-            : "感知层级=\(senseTier) | \(axInfo.textSnippet) | \(appsMeta)"
 
-        // L1 fallback: if AX tree is empty (canvas/video/custom renderer), run throttled local ANE Vision OCR
-        let shouldRunL1Ocr = forceL1
-            && axInfo.textSnippet.count < 16
-            && Date().timeIntervalSince(lastL1ProbeTime) > 8.0
-            && screenGranted
+        // Format top visible on-screen windows (with real titles & screen sizes so side-by-side PPT/Browser/IDE are ALWAYS seen!)
+        let visibleWinSummary: String = visibleWindows.prefix(6).enumerated().map { idx, w in
+            let t = w.title.isEmpty ? "" : "《\(String(w.title.prefix(48)))》"
+            return "[\(idx + 1)]\(w.appName)\(t)"
+        }.joined(separator: "; ")
+
+        let otherApps = collectVisibleNonSensitiveApps(excludingNames: Set(visibleWindows.prefix(6).map(\.appName)))
+        let visibleMeta = visibleWinSummary.isEmpty ? "" : "同屏可见窗口: \(visibleWinSummary)"
+        let otherAppsMeta = otherApps.isEmpty ? "" : "后台运行: \(otherApps.prefix(8).joined(separator: ", "))"
+
+        // Pick a large side-by-side companion window (e.g. PowerPoint covering right half of screen while user chats on left!)
+        let companionWindow: VisibleWindowInfo? = visibleWindows
+            .filter { $0.pid != pid && $0.width >= 420 && $0.height >= 280 }
+            .max(by: { $0.area < $1.area })
+
+        var parts: [String] = ["感知层级=\(senseTier)"]
+        if !visibleMeta.isEmpty { parts.append(visibleMeta) }
+        if !axInfo.textSnippet.isEmpty { parts.append("前台文本: \(String(axInfo.textSnippet.prefix(320)))") }
+        if !lastOcrSummary.isEmpty { parts.append(lastOcrSummary) }
+        if !otherAppsMeta.isEmpty { parts.append(otherAppsMeta) }
+        let baseSnippet = parts.joined(separator: " | ")
+
+        // L1 Multi-Window Local Apple Neural Engine Vision OCR (zh-Hans + en-US):
+        // Runs every 9s (or on app switch) when Screen Recording is granted — reads BOTH active window
+        // AND the largest side-by-side visible workspace window (e.g. PowerPoint slides)!
+        let ocrIntervalElapsed = Date().timeIntervalSince(lastL1ProbeTime) > 9.0
+        let shouldRunL1Ocr = screenGranted && !ocrInFlight && (forceL1 || ocrIntervalElapsed)
 
         if shouldRunL1Ocr {
             lastL1ProbeTime = Date()
+            ocrInFlight = true
+            let capPrimaryPid = pid
+            let capPrimaryWid = primaryWindowID
+            let capPrimaryApp = appName
+            let capCompanion = companionWindow
             Task {
-                if let ocrText = await runLocalVisionOcrOnFrontWindow(pid: pid), !ocrText.isEmpty {
-                    await MainActor.run {
-                        self.emitIfSubstantive(
-                            appName: appName,
-                            bundleId: bundleId,
-                            title: title,
-                            text: "感知层级=\(senseTier) | OCR: \(ocrText) | \(appsMeta)",
-                            idleSecs: idleSecs
-                        )
-                    }
-                    return
+                var ocrSegments: [String] = []
+                if axInfo.textSnippet.count < 80,
+                   let frontOcr = await runLocalVisionOcrOnWindow(pid: capPrimaryPid, windowID: capPrimaryWid),
+                   !frontOcr.isEmpty {
+                    ocrSegments.append("前台[\(capPrimaryApp)]OCR: \(String(frontOcr.prefix(380)))")
                 }
+                if let comp = capCompanion,
+                   let compOcr = await runLocalVisionOcrOnWindow(pid: comp.pid, windowID: comp.windowID),
+                   !compOcr.isEmpty {
+                    let titleTag = comp.title.isEmpty ? comp.appName : "\(comp.appName)《\(String(comp.title.prefix(36)))》"
+                    ocrSegments.append("同屏大窗口[\(titleTag)]OCR: \(String(compOcr.prefix(480)))")
+                }
+                let combinedOcr = ocrSegments.joined(separator: " | ")
                 await MainActor.run {
+                    self.ocrInFlight = false
+                    if !combinedOcr.isEmpty {
+                        self.lastOcrSummary = combinedOcr
+                    }
+                    var enriched: [String] = ["感知层级=\(senseTier)"]
+                    if !visibleMeta.isEmpty { enriched.append(visibleMeta) }
+                    if !axInfo.textSnippet.isEmpty { enriched.append("前台文本: \(String(axInfo.textSnippet.prefix(320)))") }
+                    if !self.lastOcrSummary.isEmpty { enriched.append(self.lastOcrSummary) }
+                    if !otherAppsMeta.isEmpty { enriched.append(otherAppsMeta) }
                     self.emitIfSubstantive(
                         appName: appName,
                         bundleId: bundleId,
                         title: title,
-                        text: baseSnippet,
+                        text: enriched.joined(separator: " | "),
                         idleSecs: idleSecs
                     )
                 }
@@ -140,10 +213,10 @@ final class DesktopPerceptionManager {
     }
 
     private func emitIfSubstantive(appName: String, bundleId: String, title: String, text: String, idleSecs: UInt64) {
-        let sig = "\(bundleId)|\(title)|\(text.prefix(160))"
-        // Push immediately when window/text changes, or every ~10s for idle telemetry
+        let sig = "\(bundleId)|\(title)|\(text.prefix(400))"
+        // Push immediately when window/OCR changes, or every ~10s for idle telemetry
         if sig != lastDigestSignature || idleSecs % 10 == 0 {
-            let diff = String(text.prefix(340))
+            let diff = String(text.prefix(1400))
             lastDigestSignature = sig
             client?.sendDesktopDigest(
                 app: appName,
@@ -156,12 +229,96 @@ final class DesktopPerceptionManager {
         }
     }
 
-    /// Collects visible non-sensitive GUI apps running on the user's macOS desktop (works at L0 without AX permission!).
-    private func collectVisibleNonSensitiveApps() -> [String] {
+    /// Collects visible on-screen normal windows (layer == 0, size >= 240x160) in visual front-to-back z-order,
+    /// filtering out DaFeiYu herself and any PrivacyFirewall-blocked apps!
+    private func collectVisibleNonSensitiveWindows(axTrusted: Bool) -> [VisibleWindowInfo] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var pidToBundle: [pid_t: String] = [:]
+        var pidToLocalized: [pid_t: String] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            pidToBundle[app.processIdentifier] = app.bundleIdentifier ?? ""
+            if let n = app.localizedName {
+                pidToLocalized[app.processIdentifier] = n
+            }
+        }
+
+        var perAppBest: [pid_t: VisibleWindowInfo] = [:]
+        var zOrderPids: [pid_t] = []
+
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            guard let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let wNum = bounds["Width"] as? Double,
+                  let hNum = bounds["Height"] as? Double,
+                  wNum >= 240, hNum >= 160 else { continue }
+            guard let ownerPid = info[kCGWindowOwnerPID as String] as? pid_t, ownerPid > 0 else { continue }
+            let rawOwner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let appName = pidToLocalized[ownerPid] ?? rawOwner
+            let bid = pidToBundle[ownerPid] ?? ""
+            if appName.isEmpty
+                || bid == Bundle.main.bundleIdentifier
+                || appName == "大肥鱼"
+                || appName == "CyberPetShell"
+                || appName == "Window Server"
+                || appName == "universalAccessAuthWarn" {
+                continue
+            }
+
+            var winTitle = ((info[kCGWindowName as String] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if winTitle.isEmpty && axTrusted {
+                winTitle = readWindowTitleViaAX(pid: ownerPid)
+            }
+            if PrivacyFirewall.shouldRedact(bundleId: bid, windowTitle: winTitle.isEmpty ? appName : winTitle) {
+                continue
+            }
+            let wid = (info[kCGWindowNumber as String] as? CGWindowID) ?? 0
+            let candidate = VisibleWindowInfo(
+                windowID: wid,
+                pid: ownerPid,
+                appName: appName,
+                bundleId: bid,
+                title: winTitle,
+                width: Int(wNum),
+                height: Int(hNum)
+            )
+            if let existing = perAppBest[ownerPid] {
+                if candidate.area > existing.area {
+                    perAppBest[ownerPid] = candidate
+                }
+            } else {
+                perAppBest[ownerPid] = candidate
+                zOrderPids.append(ownerPid)
+            }
+        }
+
+        return zOrderPids.compactMap { perAppBest[$0] }
+    }
+
+    private func readWindowTitleViaAX(pid: pid_t) -> String {
+        guard pid > 0, AXIsProcessTrusted() else { return "" }
+        let appElem = AXUIElementCreateApplication(pid)
+        var winObj: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, kAXMainWindowAttribute as CFString, &winObj) != .success
+            || winObj == nil {
+            AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winObj)
+        }
+        guard let w = winObj else { return "" }
+        var titleObj: CFTypeRef?
+        AXUIElementCopyAttributeValue(w as! AXUIElement, kAXTitleAttribute as CFString, &titleObj)
+        return ((titleObj as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Collects non-sensitive background GUI apps running on the user's macOS desktop.
+    private func collectVisibleNonSensitiveApps(excludingNames: Set<String> = []) -> [String] {
         var names: [String] = []
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular else { continue }
             guard let name = app.localizedName, !name.isEmpty else { continue }
+            if excludingNames.contains(name) { continue }
             let bid = app.bundleIdentifier ?? ""
             if bid == Bundle.main.bundleIdentifier || name == "大肥鱼" || name == "CyberPetShell" {
                 continue
@@ -227,42 +384,71 @@ final class DesktopPerceptionManager {
         return (title, snippets.joined(separator: " | "))
     }
 
-    // MARK: - L1: Local Apple Neural Engine Vision OCR
+    // MARK: - L1: Local Apple Neural Engine Vision OCR (zh-Hans + en-US, off main thread!)
 
-    private func runLocalVisionOcrOnFrontWindow(pid: pid_t) async -> String? {
-        guard let cgImage = await captureWindowImage(pid: pid) else { return nil }
-        return await withCheckedContinuation { continuation in
-            let request = VNRecognizeTextRequest { req, _ in
-                let observations = req.results as? [VNRecognizedTextObservation] ?? []
-                let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                continuation.resume(returning: lines.prefix(20).joined(separator: " "))
+    private func runLocalVisionOcrOnWindow(pid: pid_t, windowID: CGWindowID?) async -> String? {
+        guard let cgImage = await captureWindowImage(pid: pid, windowID: windowID) else { return nil }
+        return await Task.detached(priority: .utility) {
+            await withCheckedContinuation { continuation in
+                let request = VNRecognizeTextRequest { req, _ in
+                    let observations = req.results as? [VNRecognizedTextObservation] ?? []
+                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { $0.count >= 2 }
+                    continuation.resume(returning: lines.prefix(28).joined(separator: " | "))
+                }
+                request.recognitionLevel = .accurate
+                request.recognitionLanguages = ["zh-Hans", "en-US"]
+                request.usesLanguageCorrection = true
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                do {
+                    try handler.perform([request])
+                } catch {
+                    continuation.resume(returning: nil)
+                }
             }
-            request.recognitionLevel = .fast
-            request.usesLanguageCorrection = false
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(returning: nil)
-            }
-        }
+        }.value
     }
 
     // MARK: - L2: On-Demand ScreenCaptureKit Targeted Window Snapshot
 
     private func handleL2SnapshotRequest(requestId: String, targetApp: String?, reason: String) async {
         guard let client = client else { return }
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let bundleId = frontApp?.bundleIdentifier ?? ""
-        let pid = frontApp?.processIdentifier ?? 0
-        let axTitle = readAccessibilityTree(pid: pid).title
+        let visible = collectVisibleNonSensitiveWindows(axTrusted: AXIsProcessTrusted())
+        let chosen: VisibleWindowInfo?
+        if let q = targetApp?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !q.isEmpty {
+            chosen = visible.first(where: {
+                $0.appName.lowercased().contains(q)
+                    || $0.title.lowercased().contains(q)
+                    || (q.contains("ppt") && $0.appName.lowercased().contains("powerpoint"))
+            }) ?? visible.first
+        } else {
+            chosen = visible.first
+        }
 
-        if PrivacyFirewall.shouldRedact(bundleId: bundleId, windowTitle: axTitle) {
+        let pid: pid_t
+        let bundleId: String
+        let winTitle: String
+        let wid: CGWindowID?
+        if let c = chosen {
+            pid = c.pid
+            bundleId = c.bundleId
+            winTitle = c.title
+            wid = c.windowID
+        } else {
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            pid = frontApp?.processIdentifier ?? 0
+            bundleId = frontApp?.bundleIdentifier ?? ""
+            winTitle = readAccessibilityTree(pid: pid).title
+            wid = nil
+        }
+
+        if PrivacyFirewall.shouldRedact(bundleId: bundleId, windowTitle: winTitle) {
             client.sendWindowSnapshotReply(requestId: requestId, imageBase64: nil, redacted: true, error: "[隐私遮蔽]")
             return
         }
 
-        guard let cgImage = await captureWindowImage(pid: pid) else {
+        guard let cgImage = await captureWindowImage(pid: pid, windowID: wid) else {
             client.sendWindowSnapshotReply(
                 requestId: requestId,
                 imageBase64: nil,
@@ -285,17 +471,24 @@ final class DesktopPerceptionManager {
         )
     }
 
-    private func captureWindowImage(pid: pid_t) async -> CGImage? {
+    private func captureWindowImage(pid: pid_t, windowID: CGWindowID?) async -> CGImage? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            guard let targetWindow = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.frame.width > 120 && $0.frame.height > 80 }) else {
-                return nil
+            let targetWindow: SCWindow?
+            if let wid = windowID, wid != 0,
+               let exact = content.windows.first(where: { $0.windowID == wid && $0.frame.width > 120 && $0.frame.height > 80 }) {
+                targetWindow = exact
+            } else {
+                targetWindow = content.windows
+                    .filter { $0.owningApplication?.processID == pid && $0.frame.width > 120 && $0.frame.height > 80 }
+                    .max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
             }
-            let filter = SCContentFilter(desktopIndependentWindow: targetWindow)
+            guard let win = targetWindow else { return nil }
+            let filter = SCContentFilter(desktopIndependentWindow: win)
             let config = SCStreamConfiguration()
-            config.width = Int(min(targetWindow.frame.width, 1280))
-            config.height = Int(min(targetWindow.frame.height, 800))
+            config.width = Int(min(win.frame.width, 1440))
+            config.height = Int(min(win.frame.height, 960))
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         } catch {
             return nil
