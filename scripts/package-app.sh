@@ -88,10 +88,35 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-# Ad-hoc codesign so macOS Gatekeeper / Accessibility permissions bind smoothly
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# Prefer stable local self-signed identity ("DaFeiYu Dev") so macOS TCC permissions
+# (Accessibility / Screen Recording / Automation) persist across future rebuilds!
+SIGN_IDENTITY="${DAFEIYU_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  if security find-identity -p codesigning 2>/dev/null | grep -q '"DaFeiYu Dev"'; then
+    SIGN_IDENTITY="DaFeiYu Dev"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+echo "==> Signing $APP_DIR with identity: $SIGN_IDENTITY..."
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+
+# Sync to /Applications/大肥鱼.app when --install is passed or /Applications/大肥鱼.app already exists
+INSTALL_APP="/Applications/大肥鱼.app"
+if [[ "${1:-}" == "--install" || -d "$INSTALL_APP" ]]; then
+  echo "==> Syncing signed bundle to $INSTALL_APP..."
+  rm -rf "$INSTALL_APP"
+  ditto "$APP_DIR" "$INSTALL_APP"
+  codesign --verify --deep --strict "$INSTALL_APP"
+  echo "✅ Installed/Updated: $INSTALL_APP"
+fi
 
 echo ""
 echo "✅ Packaged standalone macOS app: $APP_DIR"
 echo "👉 Double-click it in Finder or launch directly with:"
-echo "   open \"$APP_DIR\""
+if [[ -d "$INSTALL_APP" ]]; then
+  echo "   open \"$INSTALL_APP\""
+else
+  echo "   open \"$APP_DIR\""
+fi
