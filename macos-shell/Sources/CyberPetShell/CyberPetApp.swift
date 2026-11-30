@@ -168,7 +168,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.openSettingsWindow(isOnboarding: false)
             }
         )
-        petPanel.contentView = NSHostingView(rootView: rootView)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.frame = NSRect(origin: .zero, size: NSSize(width: panelWidth, height: panelHeight))
+        petPanel.contentView = hosting
+        petPanel.setContentSize(NSSize(width: panelWidth, height: panelHeight))
         petPanel.orderFrontRegardless()
         self.panel = petPanel
 
@@ -365,7 +369,7 @@ private struct PetFloatingStageView: View {
             }
         }
         .padding(.bottom, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        .frame(width: 390, height: 640, alignment: .bottomTrailing)
         .background(Color.clear)
     }
 }

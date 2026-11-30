@@ -55,6 +55,8 @@ final class PetPanel: NSPanel {
         self.isMovableByWindowBackground = false
         self.hidesOnDeactivate = false
         self.ignoresMouseEvents = true
+        self.minSize = contentRect.size
+        self.maxSize = contentRect.size
 
         installAlphaClickThroughMonitors()
     }
