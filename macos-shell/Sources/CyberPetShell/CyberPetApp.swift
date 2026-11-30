@@ -11,6 +11,9 @@ struct CyberPetShellApp: App {
             Button("显示/收起输入框") {
                 appDelegate.toggleBubble()
             }
+            Button("💬 查看聊天历史记录…") {
+                appDelegate.openChatHistoryWindow()
+            }
             Button("🎯 重置大肥鱼位置") {
                 appDelegate.resetPetPosition()
             }
@@ -56,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var panel: PetPanel?
     private var settingsWindow: NSWindow?
+    private var chatHistoryWindow: NSWindow?
     private var perception: DesktopPerceptionManager?
     private var ghostOverlay: GhostCursorOverlayController?
     private var cancellables = Set<AnyCancellable>()
@@ -63,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let bubbleLocalState = EmotionBubbleLocalState()
     private let avatarLocalState = PetAvatarLocalState()
     private let settingsLocalState = SettingsLocalState()
+    private let chatHistoryLocalState = ChatHistoryLocalState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -118,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.avatarLocalState.triggerBounce(strength: 0.75)
                 self?.toggleBubble()
             },
+            onOpenChatHistory: { [weak self] in self?.openChatHistoryWindow() },
             onOpenSettings: { [weak self] in self?.openSettingsWindow(isOnboarding: false) },
             onSwitchModel: { [weak self] provider in
                 self?.client.sendCommand(["action": "switch_llm_provider", "provider": provider])
@@ -213,6 +219,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
+        client.bubbleAutoHideSecs = config.bubbleAutoHideSecs
+        config.$bubbleAutoHideSecs
+            .receive(on: RunLoop.main)
+            .sink { [weak self] secs in
+                self?.client.bubbleAutoHideSecs = secs
+            }
+            .store(in: &cancellables)
+
         client.$ghostCursor
             .receive(on: RunLoop.main)
             .sink { [weak ghost] state in
@@ -253,6 +267,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func feed(_ item: String) {
         spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 6.0)
         client.sendConsumable(item)
+    }
+
+    func openChatHistoryWindow() {
+        if let existing = chatHistoryWindow {
+            existing.title = "和\(config.petName)的聊天记录"
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "和\(config.petName)的聊天记录"
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.contentView = NSHostingView(
+            rootView: ChatHistoryWindowView(
+                client: client,
+                config: config,
+                spriteBank: spriteBank,
+                local: chatHistoryLocalState
+            )
+        )
+        self.chatHistoryWindow = win
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
     }
 
     func openSettingsWindow(isOnboarding: Bool) {

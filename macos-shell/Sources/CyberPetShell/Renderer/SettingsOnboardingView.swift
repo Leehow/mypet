@@ -371,6 +371,28 @@ struct SettingsOnboardingView: View {
                 Text("她会看你是不是正在疯狂敲字，等你歇口气的间隙凑过来分享小趣事或随口吐槽，不会抢走窗口焦点。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Divider()
+
+                HStack {
+                    Text(config.bubbleAutoHideSecs <= 0
+                         ? "气泡自动消失：常驻（手动关闭）"
+                         : "气泡自动消失：\(Int(config.bubbleAutoHideSecs)) 秒")
+                        .font(.subheadline)
+                    Spacer()
+                    Button("5秒") { config.bubbleAutoHideSecs = 5 }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("10秒") { config.bubbleAutoHideSecs = 10 }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("20秒") { config.bubbleAutoHideSecs = 20 }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("常驻") { config.bubbleAutoHideSecs = 0 }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                }
+                Slider(value: $config.bubbleAutoHideSecs, in: 0...60, step: 1)
+                Text("鼠标悬停在气泡上会自动暂停倒计时，点击气泡可永久钉住不消失。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .padding(12)
             .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))

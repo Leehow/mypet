@@ -1,0 +1,211 @@
+import SwiftUI
+
+@MainActor
+final class ChatHistoryLocalState: ObservableObject {
+    @Published var searchText: String = ""
+    @Published var draftReply: String = ""
+}
+
+/// Dedicated macOS window showing strictly host ↔ DaFeiYu chat history
+/// (excludes background self-activities like surfing, dreaming, tool forging, or config reloads).
+struct ChatHistoryWindowView: View {
+    @ObservedObject var client: StemUdsClient
+    @ObservedObject var config: ConfigManager
+    @ObservedObject var spriteBank: SpriteBank
+    @ObservedObject var local: ChatHistoryLocalState
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header + Search Bar
+            HStack(spacing: 10) {
+                if let img = spriteBank.sprite(for: .active_happy)?.image {
+                    Image(nsImage: img)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 34, height: 34)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("和\(config.petName)的聊天记录")
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                    Text("仅保留你们之间的对话，共 \(filteredMessages.count) 条")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("搜索聊天…", text: $local.searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .frame(width: 120)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+
+                Button("清空") {
+                    client.clearChatHistory()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(client.messages.isEmpty)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.blue.opacity(0.06))
+
+            Divider()
+
+            // Conversation List
+            if filteredMessages.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.secondary.opacity(0.5))
+                    Text(client.messages.isEmpty ? "还没有聊天记录呢，双击大肥鱼聊聊吧~" : "没有匹配「\(local.searchText)」的聊天记录")
+                        .font(.system(size: 13, design: .rounded))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(filteredMessages) { entry in
+                                chatRow(entry)
+                                    .id(entry.id)
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .onAppear {
+                        if let last = filteredMessages.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: client.messages.count) { _, _ in
+                        if let last = filteredMessages.last {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(last.id, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            // Quick Reply Input Bar
+            HStack(spacing: 8) {
+                TextField("继续跟\(config.petName)聊两句…", text: $local.draftReply)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13, design: .rounded))
+                    .onSubmit { sendDraft() }
+
+                Button(action: sendDraft) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(canSend ? Color.blue : Color.secondary.opacity(0.35))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.primary.opacity(0.03))
+        }
+        .frame(minWidth: 440, minHeight: 500)
+    }
+
+    private var filteredMessages: [ChatLogEntry] {
+        let q = local.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            return client.messages
+        }
+        return client.messages.filter { $0.text.lowercased().contains(q) }
+    }
+
+    private var canSend: Bool {
+        !local.draftReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func sendDraft() {
+        let text = local.draftReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        local.draftReply = ""
+        client.sendUserPrompt(text)
+    }
+
+    @ViewBuilder
+    private func chatRow(_ entry: ChatLogEntry) -> some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if entry.isUser {
+                Spacer(minLength: 56)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(entry.text)
+                        .font(.system(size: 13, design: .rounded))
+                        .lineSpacing(3)
+                        .foregroundStyle(.white)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 0.20, green: 0.54, blue: 0.96), Color(red: 0.30, green: 0.44, blue: 0.94)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        )
+                    Text(Self.timeFormatter.string(from: entry.timestamp))
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                if let img = spriteBank.sprite(for: PetEmotion.fromPoseHint(entry.mood, isSurfing: false))?.image {
+                    Image(nsImage: img)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 28, height: 28)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    inlineMarkdown(entry.text)
+                        .font(.system(size: 13, design: .rounded))
+                        .lineSpacing(3.5)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    Text(Self.timeFormatter.string(from: entry.timestamp))
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 48)
+            }
+        }
+    }
+
+    private func inlineMarkdown(_ raw: String) -> Text {
+        let opts = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attr = try? AttributedString(markdown: raw, options: opts) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+}

@@ -139,8 +139,8 @@ struct CapabilityTicket: Codable {
     var expires_at_unix: UInt64
 }
 
-struct ChatLogEntry: Identifiable, Equatable {
-    let id = UUID()
+struct ChatLogEntry: Identifiable, Equatable, Codable {
+    var id: UUID = UUID()
     let isUser: Bool
     let text: String
     let mood: String

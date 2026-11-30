@@ -24,14 +24,17 @@ final class StemUdsClient: ObservableObject {
     @Published var lastNotice: String?
     /// Live conversational facial expression pushed by BrainEngine / Jev (e.g., grumpy_tired when teased!)
     @Published var liveReactionMood: String?
-    /// True when the user clicked the floating bubble to pin it open past the 8s auto-hide timer
+    /// True when the user clicked the floating bubble to pin it open past the auto-hide timer
     @Published var isBubblePinned: Bool = false
-    /// True while the user's pointer is hovering over the floating bubble (pauses 8s auto-hide)
+    /// True while the user's pointer is hovering over the floating bubble (pauses auto-hide)
     @Published var isBubbleHovered: Bool = false
+    /// Configurable bubble auto-hide timeout in seconds (default 10s; <= 0 disables auto-hide)
+    var bubbleAutoHideSecs: Double = 10.0
 
     var onWindowSnapshotRequested: ((String, String?, String) -> Void)?
 
     private let socketPath: String
+    private let chatHistoryPath: String
     private nonisolated(unsafe) var fd: Int32 = -1
     private let readQueue = DispatchQueue(label: "cyberpet.uds.read", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "cyberpet.uds.write", qos: .userInitiated)
@@ -41,16 +44,18 @@ final class StemUdsClient: ObservableObject {
     private var reactionMoodResetWork: DispatchWorkItem?
 
     init(socketPath: String? = nil) {
+        let home = ProcessInfo.processInfo.environment["PET_HOME"]
+            ?? (NSHomeDirectory() + "/.pet")
+        self.chatHistoryPath = home + "/live/chat-history.json"
         if let custom = socketPath {
             self.socketPath = custom
         } else if let env = ProcessInfo.processInfo.environment["PET_STEM_SOCKET"], !env.isEmpty {
             self.socketPath = env
         } else {
-            let home = ProcessInfo.processInfo.environment["PET_HOME"]
-                ?? (NSHomeDirectory() + "/.pet")
             self.socketPath = home + "/run/stem.sock"
         }
-        scheduleBubbleAutoHide(after: 8.0, expectedMessageId: "welcome")
+        loadChatHistory()
+        scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: "welcome")
     }
 
     func start() {
@@ -73,13 +78,13 @@ final class StemUdsClient: ObservableObject {
         activeBubble = nil
     }
 
-    /// Hovering over the text bubble pauses the 8s auto-dismiss timer; leaving restarts 8s unless pinned.
+    /// Hovering over the text bubble pauses the auto-dismiss timer; leaving restarts it unless pinned.
     func setBubbleHovered(_ hovering: Bool) {
         isBubbleHovered = hovering
         if hovering {
             activityAutoHideWork?.cancel()
         } else if !isBubblePinned, let cur = activeBubble, (cur.mode == .reply || cur.mode == .activity) {
-            scheduleBubbleAutoHide(after: 8.0, expectedMessageId: cur.messageId)
+            scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: cur.messageId)
         }
     }
 
@@ -90,10 +95,41 @@ final class StemUdsClient: ObservableObject {
         activityAutoHideWork?.cancel()
     }
 
+    func clearChatHistory() {
+        messages.removeAll()
+        saveChatHistory()
+    }
+
+    private func appendUserChatEntry(_ entry: ChatLogEntry) {
+        messages.append(entry)
+        if messages.count > 200 {
+            messages.removeFirst(messages.count - 200)
+        }
+        saveChatHistory()
+    }
+
+    private func loadChatHistory() {
+        guard let data = FileManager.default.contents(atPath: chatHistoryPath) else { return }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        if let loaded = try? dec.decode([ChatLogEntry].self, from: data) {
+            self.messages = loaded
+        }
+    }
+
+    private func saveChatHistory() {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        if let data = try? enc.encode(messages) {
+            try? data.write(to: URL(fileURLWithPath: chatHistoryPath))
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: chatHistoryPath)
+        }
+    }
+
     // MARK: - Outbound Shell -> Stem -> Kernel Actions
 
     func sendUserPrompt(_ text: String, ticket: CapabilityTicket? = nil) {
-        messages.append(ChatLogEntry(
+        appendUserChatEntry(ChatLogEntry(
             isUser: true,
             text: text,
             mood: "user",
@@ -301,17 +337,24 @@ final class StemUdsClient: ObservableObject {
                 let surfUrl = msg["surf_url"] as? String
                 let trace = msg["tool_trace"] as? [String] ?? []
                 let isBackgroundMsg = trace.contains("autonomous_headless_surf") || trace.contains("proactive_companion")
+                // Strictly keep ONLY real host <-> DaFeiYu chat turns in chat history (exclude background self-actions, config/feed notices!)
+                let isSelfActivityOrSystem = trace.contains(where: { t in
+                    t == "autonomous_headless_surf"
+                        || t == "rem_dream_study"
+                        || t == "config.reload"
+                        || t.hasPrefix("llm.switch")
+                        || t.hasPrefix("consumable:")
+                })
                 if !text.isEmpty {
-                    self.messages.append(ChatLogEntry(
-                        isUser: false,
-                        text: text,
-                        mood: mood,
-                        surfUrl: surfUrl,
-                        toolTrace: trace,
-                        timestamp: Date()
-                    ))
-                    if self.messages.count > 60 {
-                        self.messages.removeFirst(self.messages.count - 60)
+                    if !isSelfActivityOrSystem {
+                        self.appendUserChatEntry(ChatLogEntry(
+                            isUser: false,
+                            text: text,
+                            mood: mood,
+                            surfUrl: surfUrl,
+                            toolTrace: trace,
+                            timestamp: Date()
+                        ))
                     }
                     // Never let a background surf/proactive event overwrite an active user conversation!
                     let userTurnActive = (self.activeBubble?.mode == .thinking || self.activeBubble?.mode == .streaming)
@@ -332,7 +375,7 @@ final class StemUdsClient: ObservableObject {
                             providerLabel: trace.first,
                             updatedAt: Date()
                         )
-                        self.scheduleBubbleAutoHide(after: 8.0, expectedMessageId: mid)
+                        self.scheduleBubbleAutoHide(after: self.bubbleAutoHideSecs, expectedMessageId: mid)
                     }
                 }
 
@@ -464,7 +507,7 @@ final class StemUdsClient: ObservableObject {
                 cur.mode = .reply
                 cur.updatedAt = Date()
                 activeBubble = cur
-                scheduleBubbleAutoHide(after: 8.0, expectedMessageId: messageId)
+                scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: messageId)
             }
 
         case "activity":
@@ -472,7 +515,7 @@ final class StemUdsClient: ObservableObject {
             if let cur = activeBubble, (cur.mode == .thinking || cur.mode == .streaming) {
                 return
             }
-            applyReactionMood(mood, durationSecs: 8.0)
+            applyReactionMood(mood, durationSecs: max(6.0, bubbleAutoHideSecs))
             isBubblePinned = false
             activeBubble = FloatingBubbleState(
                 messageId: messageId,
@@ -482,7 +525,7 @@ final class StemUdsClient: ObservableObject {
                 providerLabel: provider,
                 updatedAt: Date()
             )
-            scheduleBubbleAutoHide(after: 8.0, expectedMessageId: messageId)
+            scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: messageId)
 
         default:
             break
@@ -491,6 +534,7 @@ final class StemUdsClient: ObservableObject {
 
     private func scheduleBubbleAutoHide(after seconds: Double, expectedMessageId: String) {
         activityAutoHideWork?.cancel()
+        guard seconds > 0.5 else { return }
         guard !isBubbleHovered && !isBubblePinned else { return }
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in

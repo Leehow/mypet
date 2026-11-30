@@ -4,6 +4,21 @@ import Foundation
 struct ShellPrefs: Codable {
     var onboardingCompleted: Bool = false
     var petSize: Double = 210.0
+    /// Seconds before text bubbles auto-dismiss (default 10s; 0 = keep open until dismissed)
+    var bubbleAutoHideSecs: Double = 10.0
+
+    init(onboardingCompleted: Bool = false, petSize: Double = 210.0, bubbleAutoHideSecs: Double = 10.0) {
+        self.onboardingCompleted = onboardingCompleted
+        self.petSize = petSize
+        self.bubbleAutoHideSecs = bubbleAutoHideSecs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? false
+        self.petSize = try c.decodeIfPresent(Double.self, forKey: .petSize) ?? 210.0
+        self.bubbleAutoHideSecs = try c.decodeIfPresent(Double.self, forKey: .bubbleAutoHideSecs) ?? 10.0
+    }
 }
 
 /// Manages `~/.pet/live/config.toml`, `~/.pet/live/shell-prefs.json`, and Grok/OpenCode credential checks.
@@ -34,6 +49,7 @@ final class ConfigManager: ObservableObject {
     @Published var idleSurfEnabled: Bool = true
     @Published var surfIntervalSecs: Int = 240
     @Published var petSize: Double = 210.0
+    @Published var bubbleAutoHideSecs: Double = 10.0
 
     @Published var grokLoggedIn: Bool = false
     @Published var grokCliFound: Bool = false
@@ -120,6 +136,7 @@ final class ConfigManager: ObservableObject {
            let prefs = try? JSONDecoder().decode(ShellPrefs.self, from: data) {
             self.onboardingCompleted = prefs.onboardingCompleted
             self.petSize = max(140, min(300, prefs.petSize))
+            self.bubbleAutoHideSecs = max(0, min(60, prefs.bubbleAutoHideSecs))
         }
 
         guard let raw = try? String(contentsOfFile: configPath, encoding: .utf8) else {
@@ -134,7 +151,11 @@ final class ConfigManager: ObservableObject {
             self.onboardingCompleted = true
         }
 
-        let prefs = ShellPrefs(onboardingCompleted: onboardingCompleted, petSize: petSize)
+        let prefs = ShellPrefs(
+            onboardingCompleted: onboardingCompleted,
+            petSize: petSize,
+            bubbleAutoHideSecs: bubbleAutoHideSecs
+        )
         if let pData = try? JSONEncoder().encode(prefs) {
             try? pData.write(to: URL(fileURLWithPath: prefsPath))
         }
