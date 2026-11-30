@@ -1,0 +1,17 @@
+# Rust build artifacts
+kernel/target/
+**/*.rs.bk
+
+# Swift build artifacts
+macos-shell/.build/
+macos-shell/.swiftpm/
+macos-shell/CyberPet.app/
+
+# macOS metadata
+.DS_Store
+*.swp
+*.swo
+
+# Local runtime overrides
+.env
+.pet/

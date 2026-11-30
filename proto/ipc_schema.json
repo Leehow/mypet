@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CyberPetIpcEnvelope",
+  "type": "object",
+  "required": ["id", "ts_unix_ms", "message"],
+  "properties": {
+    "id": { "type": "string", "format": "uuid" },
+    "ts_unix_ms": { "type": "integer" },
+    "message": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "client_name", "version"],
+          "properties": {
+            "type": { "const": "hello" },
+            "client_name": { "type": "string" },
+            "version": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "event"],
+          "properties": {
+            "type": { "const": "organism_event" },
+            "event": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "snapshot"],
+          "properties": {
+            "type": { "const": "modulator_snapshot" },
+            "snapshot": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "assistant_message" },
+            "text": { "type": "string" },
+            "mood": { "type": "string" },
+            "somatic_tags": { "type": "array", "items": { "type": "string" } },
+            "surf_url": { "type": ["string", "null"] },
+            "tool_trace": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "active", "paused"],
+          "properties": {
+            "type": { "const": "surfing_status" },
+            "active": { "type": "boolean" },
+            "paused": { "type": "boolean" },
+            "current_url": { "type": ["string", "null"] },
+            "page_title": { "type": ["string", "null"] },
+            "summary": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "request_id", "kind", "title", "summary"],
+          "properties": {
+            "type": { "const": "sign_off_request" },
+            "request_id": { "type": "string" },
+            "kind": { "type": "string" },
+            "title": { "type": "string" },
+            "summary": { "type": "string" },
+            "diff_preview": { "type": ["string", "null"] },
+            "risk_level": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "request_id", "approved"],
+          "properties": {
+            "type": { "const": "sign_off_decision" },
+            "request_id": { "type": "string" },
+            "approved": { "type": "boolean" },
+            "note": { "type": ["string", "null"] }
+          }
+        }
+      ]
+    }
+  }
+}

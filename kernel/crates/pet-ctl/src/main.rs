@@ -1,0 +1,462 @@
+use anyhow::{bail, Context, Result};
+use pet_memory::MemoryStore;
+use pet_spine::{
+    read_frame, write_frame, CapabilityTicket, CommandAction, IpcEnvelope, KernelMessage,
+    OrganismEvent, PetPaths, ShellMessage,
+};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::net::UnixStream;
+use uuid::Uuid;
+
+fn print_usage() {
+    eprintln!(
+        r#"petctl — Cyber-Pet CLI for humans & Coding Agents (agy)
+
+Usage:
+  petctl [--json] <command> [args...]
+
+Live Control Commands (via ~/.pet/run/stem.sock):
+  status                                  Fetch live ModulatorSnapshot (ATP, cortisol, phase, tags)
+  chat <prompt> [--attach <path>]         Send prompt (optionally with Drag-to-Grant file ticket)
+  surf [url]                              Trigger built-in silent Headless Browser surfing
+  model <auto|grok-cli|opencode-go|...>   Live-switch LLM engine (Grok 4.7 / OpenCode DeepSeek V4.1 Flash)
+        [--model <id>] [--reasoning <lvl>]
+  feed <americano_coffee|hot_cocoa|heat_patch|snack>
+  pet [intensity]                         Pet the organism (default 1.0)
+  sleep | wake                            Force NREM sleep or wake up
+  hormone-day <1..28>                     Set hormone cycle day for debugging
+  overtime <hours>                        Set temporary duty overtime window
+  evolve <target_crate> <description>     Trigger Crucible self-evolution surgery
+  signoff <request_id> <approve|reject>   Approve or reject a pending Sign-Off Slip
+  watch                                   Stream live KernelMessage NDJSON events from stem.sock
+
+Offline / Direct SQLite Inspection (~/.pet/live/memory.db):
+  memory search <query>                   Run hybrid FTS5 + dense vector RRF search
+  memory tools                            List harvested CLI + DreamForge script/Wasm tools
+  memory cases                            List Crucible self-evolution clinical cases
+"#
+    );
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut json_mode = false;
+    let mut args = Vec::new();
+    for a in raw_args {
+        if a == "--json" {
+            json_mode = true;
+        } else {
+            args.push(a);
+        }
+    }
+
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print_usage();
+        return Ok(());
+    }
+
+    let paths = PetPaths::from_env_or_default();
+
+    // Direct SQLite memory inspection commands (work even while daemon is offline)
+    if args[0] == "memory" {
+        let store = MemoryStore::open(&paths.memory_db())?;
+        match args.get(1).map(String::as_str) {
+            Some("search") => {
+                let query = args[2..].join(" ");
+                let hits = store.search_semantic_facts(&query, 10)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&hits)?);
+                } else {
+                    for h in hits {
+                        println!("[{}] ({:.4}) {}: {}", h.category, h.rrf_score, h.subject, h.content);
+                    }
+                }
+            }
+            Some("tools") => {
+                let tools = store.list_tools()?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&tools)?);
+                } else {
+                    for t in tools {
+                        println!(
+                            "{:<22} tier={:<14} atp={:<4.1} calls={:<4} avg={}ms  {}",
+                            t.name, t.active_tier, t.stamina_cost, t.call_count, t.avg_latency_ms, t.description
+                        );
+                    }
+                }
+            }
+            Some("cases") => {
+                let cases = store.list_evolution_cases(20)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&cases)?);
+                } else {
+                    for c in cases {
+                        println!(
+                            "{} crate={} pain={} surgeon={} status={}",
+                            c.case_id, c.target_crate, c.pain_kind, c.surgeon_agent, c.status
+                        );
+                    }
+                }
+            }
+            _ => print_usage(),
+        }
+        return Ok(());
+    }
+
+    // Connect to Ring 0 pet-stem socket
+    let sock_path = paths.stem_socket();
+    let mut stream = UnixStream::connect(&sock_path).await.with_context(|| {
+        format!(
+            "cannot connect to `{}` — start pet-stem first (e.g. ./scripts/dev.sh)",
+            sock_path.display()
+        )
+    })?;
+
+    // Handshake
+    write_frame(
+        &mut stream,
+        &IpcEnvelope::new(ShellMessage::Hello {
+            client_name: "petctl".to_string(),
+            version: "0.1.0".to_string(),
+        }),
+    )
+    .await?;
+
+    match args[0].as_str() {
+        "status" => {
+            let snap = wait_for_message(&mut stream, Duration::from_secs(5), |m| {
+                matches!(m, KernelMessage::ModulatorSnapshot { .. })
+            })
+            .await?;
+            if let Some(KernelMessage::ModulatorSnapshot { snapshot }) = snap {
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&snapshot)?);
+                } else {
+                    println!(
+                        "Phase: {:?} | Pose: {} | OnDuty: {}\nATP: {:.1}/{:.1} | SleepDrive: {:.0}% | Cortisol: {:.0}% | Irritability: {:.0}% | Curiosity: {:.0}%\nHormone: {} | ReactBudget: {} steps | Somatic: {:?}",
+                        snapshot.lifecycle_phase,
+                        snapshot.avatar_pose_hint,
+                        snapshot.on_duty,
+                        snapshot.stamina,
+                        snapshot.stamina_cap,
+                        snapshot.sleep_drive * 100.0,
+                        snapshot.cortisol_stress * 100.0,
+                        snapshot.irritability * 100.0,
+                        snapshot.curiosity_drive * 100.0,
+                        snapshot.hormone_phase,
+                        snapshot.max_react_steps,
+                        snapshot.somatic_tags
+                    );
+                }
+            } else {
+                bail!("timed out waiting for ModulatorSnapshot");
+            }
+        }
+
+        "chat" => {
+            let mut prompt_parts = Vec::new();
+            let mut attached_paths = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--attach" {
+                    if let Some(p) = args.get(i + 1) {
+                        attached_paths.push(PathBuf::from(p));
+                        i += 2;
+                        continue;
+                    }
+                }
+                prompt_parts.push(args[i].clone());
+                i += 1;
+            }
+            let text = prompt_parts.join(" ");
+            if text.is_empty() {
+                bail!("usage: petctl chat <prompt> [--attach <path>]");
+            }
+            let ticket = if attached_paths.is_empty() {
+                None
+            } else {
+                Some(CapabilityTicket {
+                    ticket_id: Uuid::new_v4().to_string(),
+                    granted_paths: attached_paths,
+                    read_only: true,
+                    allow_network: false,
+                    expires_at_unix: chrono::Utc::now().timestamp().max(0) as u64 + 1800,
+                })
+            };
+            send_event(
+                &mut stream,
+                OrganismEvent::UserPrompt {
+                    text,
+                    attached_ticket: ticket,
+                },
+            )
+            .await?;
+
+            let reply = wait_for_message(&mut stream, Duration::from_secs(120), |m| {
+                matches!(m, KernelMessage::AssistantMessage { .. })
+            })
+            .await?;
+            if let Some(msg) = reply {
+                print_kernel_msg(&msg, json_mode)?;
+            } else {
+                bail!("timed out waiting for AssistantMessage");
+            }
+        }
+
+        "surf" => {
+            let url = args.get(1).cloned();
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::TriggerSilentSurf { url }),
+            )
+            .await?;
+            // Wait for completion SurfingStatus (active == false)
+            let done = wait_for_message(&mut stream, Duration::from_secs(30), |m| {
+                matches!(m, KernelMessage::SurfingStatus { active: false, .. })
+            })
+            .await?;
+            if let Some(msg) = done {
+                print_kernel_msg(&msg, json_mode)?;
+            } else {
+                println!("{{\"status\":\"surfing_started\"}}");
+            }
+        }
+
+        "model" => {
+            let provider = args
+                .get(1)
+                .cloned()
+                .context("usage: petctl model <auto|grok-cli|opencode-go|openai|ollama|offline>")?;
+            let mut model = None;
+            let mut reasoning = None;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--model" {
+                    model = args.get(i + 1).cloned();
+                    i += 2;
+                } else if args[i] == "--reasoning" {
+                    reasoning = args.get(i + 1).cloned();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::SwitchLlmProvider {
+                    provider,
+                    model,
+                    reasoning_effort: reasoning,
+                }),
+            )
+            .await?;
+            if let Some(msg) = wait_for_message(&mut stream, Duration::from_secs(5), |m| {
+                matches!(m, KernelMessage::AssistantMessage { .. })
+            })
+            .await?
+            {
+                print_kernel_msg(&msg, json_mode)?;
+            }
+        }
+
+        "feed" => {
+            let item_id = args
+                .get(1)
+                .cloned()
+                .context("usage: petctl feed <americano_coffee|hot_cocoa|heat_patch|snack>")?;
+            send_event(&mut stream, OrganismEvent::ConsumableFed { item_id }).await?;
+            if let Some(msg) = wait_for_message(&mut stream, Duration::from_secs(5), |m| {
+                matches!(m, KernelMessage::AssistantMessage { .. })
+            })
+            .await?
+            {
+                print_kernel_msg(&msg, json_mode)?;
+            }
+        }
+
+        "pet" => {
+            let intensity: f32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+            send_event(&mut stream, OrganismEvent::UserPetted { intensity }).await?;
+            println!("{{\"ok\":true,\"event\":\"user_petted\",\"intensity\":{intensity}}}");
+        }
+
+        "sleep" => {
+            send_event(&mut stream, OrganismEvent::Command(CommandAction::TriggerSleep)).await?;
+            println!("{{\"ok\":true,\"action\":\"trigger_sleep\"}}");
+        }
+
+        "wake" => {
+            send_event(&mut stream, OrganismEvent::Command(CommandAction::TriggerWake)).await?;
+            println!("{{\"ok\":true,\"action\":\"trigger_wake\"}}");
+        }
+
+        "hormone-day" => {
+            let day: u32 = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .context("usage: petctl hormone-day <1..28>")?;
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::SetHormoneDay { day }),
+            )
+            .await?;
+            println!("{{\"ok\":true,\"hormone_day\":{day}}}");
+        }
+
+        "overtime" => {
+            let hours: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let until = chrono::Utc::now().timestamp().max(0) as u64 + hours * 3600;
+            send_event(
+                &mut stream,
+                OrganismEvent::ScheduleUpdated {
+                    duty_windows: vec![],
+                    overtime_until: Some(until),
+                },
+            )
+            .await?;
+            println!("{{\"ok\":true,\"overtime_until\":{until}}}");
+        }
+
+        "evolve" => {
+            let target_crate = args
+                .get(1)
+                .cloned()
+                .context("usage: petctl evolve <target_crate> <description>")?;
+            let description = args[2..].join(" ");
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::TriggerEvolution {
+                    target_crate,
+                    description,
+                }),
+            )
+            .await?;
+            if let Some(msg) = wait_for_message(&mut stream, Duration::from_secs(15), |m| {
+                matches!(m, KernelMessage::EvolutionStatus { .. })
+            })
+            .await?
+            {
+                print_kernel_msg(&msg, json_mode)?;
+            }
+        }
+
+        "signoff" => {
+            let request_id = args
+                .get(1)
+                .cloned()
+                .context("usage: petctl signoff <request_id> <approve|reject>")?;
+            let decision = args.get(2).map(String::as_str).unwrap_or("reject");
+            let approved = matches!(decision, "approve" | "yes" | "true");
+            write_frame(
+                &mut stream,
+                &IpcEnvelope::new(ShellMessage::SignOffDecision {
+                    request_id: request_id.clone(),
+                    approved,
+                    note: Some("decided via petctl".to_string()),
+                }),
+            )
+            .await?;
+            println!("{{\"ok\":true,\"request_id\":\"{request_id}\",\"approved\":{approved}}}");
+        }
+
+        "watch" => {
+            while let Some(env) = read_frame::<_, IpcEnvelope<KernelMessage>>(&mut stream).await? {
+                if json_mode {
+                    println!("{}", serde_json::to_string(&env)?);
+                } else {
+                    print_kernel_msg(&env.message, false)?;
+                }
+            }
+        }
+
+        _ => print_usage(),
+    }
+
+    Ok(())
+}
+
+async fn send_event(stream: &mut UnixStream, event: OrganismEvent) -> Result<()> {
+    write_frame(
+        stream,
+        &IpcEnvelope::new(ShellMessage::OrganismEvent { event }),
+    )
+    .await
+}
+
+async fn wait_for_message<F>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    predicate: F,
+) -> Result<Option<KernelMessage>>
+where
+    F: Fn(&KernelMessage) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        match tokio::time::timeout(remaining, read_frame::<_, IpcEnvelope<KernelMessage>>(stream)).await {
+            Ok(Ok(Some(env))) => {
+                if predicate(&env.message) {
+                    return Ok(Some(env.message));
+                }
+            }
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+fn print_kernel_msg(msg: &KernelMessage, json_mode: bool) -> Result<()> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(msg)?);
+        return Ok(());
+    }
+    match msg {
+        KernelMessage::AssistantMessage {
+            text,
+            mood,
+            tool_trace,
+            ..
+        } => {
+            println!("[{mood}] {text}");
+            if !tool_trace.is_empty() {
+                println!("  trace: {}", tool_trace.join(" · "));
+            }
+        }
+        KernelMessage::SurfingStatus {
+            active,
+            paused,
+            current_url,
+            page_title,
+            summary,
+        } => {
+            println!(
+                "[surf active={active} paused={paused}] {:?} {:?} — {}",
+                current_url,
+                page_title,
+                summary.as_deref().unwrap_or("")
+            );
+        }
+        KernelMessage::EvolutionStatus {
+            case_id,
+            stage,
+            target_crate,
+            message,
+        } => {
+            println!("[evolve {case_id} {stage} {target_crate}] {message}");
+        }
+        KernelMessage::StemNotice { level, message } => {
+            println!("[stem:{level}] {message}");
+        }
+        other => {
+            println!("{}", serde_json::to_string(other)?);
+        }
+    }
+    Ok(())
+}

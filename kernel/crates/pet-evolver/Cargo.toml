@@ -1,0 +1,17 @@
+[package]
+name = "pet-evolver"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+pet-guard.workspace = true
+pet-memory.workspace = true
+pet-spine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

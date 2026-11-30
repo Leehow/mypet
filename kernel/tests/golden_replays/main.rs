@@ -1,0 +1,567 @@
+//! Ring 0 Locked Golden Regression Test Suite (`kernel/tests/golden_replays/main.rs`).
+//! Enforced read-only inside `pet-crucible` so self-evolution surgeries cannot weaken regression checks.
+
+use pet_brain::{BrainEngine, ChatMessage, LlmClient, ResolvedProvider};
+use pet_endocrine::EndocrineEngine;
+use pet_guard::{
+    apfs_clone, generate_crucible_profile, generate_workbench_profile, is_ring0_protected_path,
+    run_in_sandbox, CrucibleSandboxConfig, WorkbenchSandboxConfig,
+};
+use pet_limbs::{DreamForge, LimbSystem, SilentHeadlessBrowser};
+use pet_memory::{MemoryMissDiagnosis, MemoryStore, WorkingMemory};
+use pet_spine::{
+    BloodBlackboard, CommandAction, HeadlessBrowserConfig, LifecyclePhase, LlmConfig, MockBody,
+    NeuralBus, OrganismEvent, PetConfig, PetPaths, StateHandoffBundle, TimeWindow,
+};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+fn temp_pet_paths(tag: &str) -> PetPaths {
+    let dir = std::env::temp_dir().join(format!("cyberpet-test-{tag}-{}", Uuid::new_v4()));
+    let paths = PetPaths::from_root(dir);
+    paths.ensure_layout().expect("create temp pet layout");
+    paths
+}
+
+#[test]
+fn golden_endocrine_two_process_duty_hormone_and_diet() {
+    let mut cfg = PetConfig::default();
+    cfg.hormone_cycle.enabled = true;
+    cfg.hormone_cycle.initial_day = 14; // Ovulatory peak
+
+    let mut engine = EndocrineEngine::from_config(&cfg);
+    let now = 1_764_480_000_u64;
+
+    // 1. Ovulatory phase elevates stamina_cap above 100
+    let snap_ov = engine.tick(1.0, now, &[]);
+    assert_eq!(snap_ov.hormone_phase, "ovulatory");
+    assert!(
+        snap_ov.stamina_cap > 105.0,
+        "ovulatory stamina_cap expected >105, got {}",
+        snap_ov.stamina_cap
+    );
+
+    // 2. Switch to menstrual phase (day 2): stamina_cap drops 20-25% & pain tags appear
+    let snap_men = engine.tick(
+        1.0,
+        now + 1,
+        &[OrganismEvent::Command(CommandAction::SetHormoneDay { day: 2 })],
+    );
+    assert_eq!(snap_men.hormone_phase, "menstrual");
+    assert!(
+        snap_men.stamina_cap <= 82.0,
+        "menstrual stamina_cap expected <=82, got {}",
+        snap_men.stamina_cap
+    );
+    assert!(snap_men
+        .somatic_tags
+        .iter()
+        .any(|t| t.contains("小腹坠胀微倦")));
+
+    // 3. Feed hot cocoa -> soothes irritability and removes abdominal pain tag
+    let snap_cocoa = engine.tick(
+        1.0,
+        now + 2,
+        &[OrganismEvent::ConsumableFed {
+            item_id: "hot_cocoa".to_string(),
+        }],
+    );
+    assert!(snap_cocoa.irritability < snap_men.irritability);
+    assert!(!snap_cocoa
+        .somatic_tags
+        .iter()
+        .any(|t| t == "小腹坠胀微倦"));
+
+    // 4. Exhaust ATP while on duty (overtime) -> stays awake with elevated cortisol instead of sleeping
+    let snap_overtime = engine.tick(
+        1.0,
+        now + 3,
+        &[
+            OrganismEvent::ScheduleUpdated {
+                duty_windows: vec![TimeWindow {
+                    weekday: 0,
+                    start_minute_of_day: 0,
+                    end_minute_of_day: 1439,
+                }],
+                overtime_until: Some(now + 3600),
+            },
+            OrganismEvent::MetabolicBill {
+                source_limb: "desktop_cua".to_string(),
+                stamina_spent: 70.0,
+                tokens_used: 4000,
+                success: false,
+                duration_ms: 900,
+            },
+        ],
+    );
+    assert!(snap_overtime.on_duty);
+    assert!(
+        snap_overtime.cortisol_stress > 0.25,
+        "expected elevated overtime cortisol_stress > 0.25, got {}",
+        snap_overtime.cortisol_stress
+    );
+
+    // 5. Feed americano coffee -> suppresses sleep_drive
+    let sleep_before_coffee = snap_overtime.sleep_drive;
+    let snap_coffee = engine.tick(
+        1.0,
+        now + 4,
+        &[OrganismEvent::ConsumableFed {
+            item_id: "americano_coffee".to_string(),
+        }],
+    );
+    assert!(
+        snap_coffee.sleep_drive < sleep_before_coffee
+            || snap_coffee
+                .somatic_tags
+                .iter()
+                .any(|t| t.contains("咖啡因"))
+    );
+
+    // 6. Force sleep then interrupt with UserPrompt -> 15 min sleep inertia (起床气)
+    let snap_sleep = engine.tick(
+        1.0,
+        now + 5,
+        &[OrganismEvent::Command(CommandAction::TriggerSleep)],
+    );
+    assert_eq!(snap_sleep.lifecycle_phase, LifecyclePhase::NremConsolidating);
+
+    let snap_wake = engine.tick(
+        1.0,
+        now + 6,
+        &[OrganismEvent::UserPrompt {
+            text: "醒醒干活！".to_string(),
+            attached_ticket: None,
+        }],
+    );
+    assert_eq!(snap_wake.lifecycle_phase, LifecyclePhase::ActiveWork);
+    assert!(snap_wake.sleep_inertia_secs >= 890);
+
+    // 7. StateHandoffBundle round-trip preserves exact physiological state
+    let (core_val, glands) = engine.export_states();
+    let bundle = StateHandoffBundle {
+        schema_version: 1,
+        exported_at_unix: now + 6,
+        endocrine_core: core_val,
+        gland_states: glands,
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&bundle).expect("serialize handoff");
+    let restored_bundle: StateHandoffBundle =
+        serde_json::from_str(&json).expect("deserialize handoff");
+    let mut engine2 = EndocrineEngine::from_config(&cfg);
+    engine2.import_states(
+        restored_bundle.endocrine_core,
+        &restored_bundle.gland_states,
+    );
+    let snap2 = engine2.tick(0.0, now + 6, &[]);
+    assert_eq!(snap2.hormone_phase, snap_wake.hormone_phase);
+    assert!((snap2.stamina - snap_wake.stamina).abs() < 0.5);
+}
+
+#[test]
+fn golden_4d_hybrid_memory_rrf_and_nrem_consolidation() {
+    let store = MemoryStore::open_in_memory().expect("open in-memory db");
+
+    store
+        .upsert_semantic_fact(
+            "preference",
+            "Rust 错误处理",
+            "宿主在二进制 crate 中偏好 anyhow，在库 crate 中偏好 thiserror，且禁用 unwrap()",
+            1.0,
+            None,
+        )
+        .unwrap();
+    store
+        .upsert_semantic_fact(
+            "project",
+            "Cyber-Pet",
+            "采用 SwiftUI 躯壳 + Rust 多 Crate 守护进程，通过 stem.sock 通信",
+            1.0,
+            None,
+        )
+        .unwrap();
+
+    let hits = store.search_semantic_facts("thiserror unwrap", 5).unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].subject, "Rust 错误处理");
+
+    let hits_zh = store.search_semantic_facts("stem.sock SwiftUI", 5).unwrap();
+    assert!(!hits_zh.is_empty());
+    assert_eq!(hits_zh[0].subject, "Cyber-Pet");
+
+    assert_eq!(
+        store.diagnose_memory_miss("thiserror").unwrap(),
+        MemoryMissDiagnosis::PresentInTopK
+    );
+    assert_eq!(
+        store.diagnose_memory_miss("never_told_secret_xyz").unwrap(),
+        MemoryMissDiagnosis::NotIngested
+    );
+
+    store
+        .record_episode(
+            "成功用 Wasmtime 把 Python 脚本提速 50 倍被主人猛夸",
+            "full trace payload ...",
+            0.92,
+        )
+        .unwrap();
+    store
+        .record_episode("发呆看了两秒桌面壁纸", "trivial trace", 0.15)
+        .unwrap();
+
+    let report = store.consolidate_nrem().unwrap();
+    assert_eq!(report.processed_episodes, 2);
+    assert_eq!(report.promoted_facts, 1);
+    assert_eq!(report.folded_summaries, 1);
+
+    let promoted = store.search_semantic_facts("Wasmtime 提速", 5).unwrap();
+    assert!(!promoted.is_empty());
+}
+
+#[tokio::test]
+async fn golden_ring0_guard_apfs_clone_and_seatbelt_policies() {
+    let paths = temp_pet_paths("guard");
+
+    assert!(is_ring0_protected_path("kernel/crates/pet-stem/src/main.rs"));
+    assert!(is_ring0_protected_path("kernel/crates/pet-spine/src/ipc.rs"));
+    assert!(is_ring0_protected_path("kernel/crates/pet-guard/src/seatbelt.rs"));
+    assert!(is_ring0_protected_path("kernel/tests/golden_replays/main.rs"));
+    assert!(!is_ring0_protected_path("kernel/crates/pet-memory/src/store.rs"));
+    assert!(!is_ring0_protected_path("kernel/crates/pet-brain/src/brain.rs"));
+
+    let src_file = paths.live_dir().join("sample.db");
+    let dst_file = paths.crucible_cases_dir().join("shadow.db");
+    std::fs::write(&src_file, b"cyber-pet-apfs-cow-payload").unwrap();
+    let _method = apfs_clone(&src_file, &dst_file).expect("apfs_clone");
+    assert_eq!(std::fs::read(&dst_file).unwrap(), b"cyber-pet-apfs-cow-payload");
+
+    let run_dir = paths.workbench_runs_dir().join("test-run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let wb_profile = generate_workbench_profile(&WorkbenchSandboxConfig {
+        paths: paths.clone(),
+        run_dir: run_dir.clone(),
+        repo_root: None,
+        ticket: None,
+        allow_network: false,
+    });
+    assert!(wb_profile.contains("(deny file-read* file-write*"));
+    assert!(wb_profile.contains("(deny network-outbound)"));
+
+    let denied_read = run_in_sandbox(
+        &wb_profile,
+        "/bin/cat",
+        &[src_file.to_string_lossy().to_string()],
+        &run_dir,
+        &[],
+        false,
+    )
+    .await
+    .expect("run seatbelt read test");
+    if denied_read.used_seatbelt {
+        assert_ne!(
+            denied_read.exit_code, 0,
+            "Workbench Seatbelt MUST block reading live_dir!"
+        );
+    }
+
+    let wt_dir = paths.crucible_cases_dir().join("wt");
+    let locked_ring0 = wt_dir.join("kernel/crates/pet-stem");
+    std::fs::create_dir_all(&locked_ring0).unwrap();
+    let cr_profile = generate_crucible_profile(&CrucibleSandboxConfig {
+        paths: paths.clone(),
+        case_dir: paths.crucible_cases_dir(),
+        worktree_dir: wt_dir.clone(),
+        allow_network: false,
+    });
+    assert!(cr_profile.contains("pet-stem"));
+    assert!(cr_profile.contains("golden_replays"));
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn golden_dreamforge_script_trace_to_real_wasmtime_promotion() {
+    let paths = temp_pet_paths("forge");
+    let store = MemoryStore::open(&paths.memory_db()).unwrap();
+    let forge = DreamForge::new(paths.clone(), store.clone(), None).unwrap();
+
+    let py_code = r#"
+import json, sys
+data = json.loads(sys.argv[1])
+print(json.dumps({"doubled": int(data["n"]) * 2}, separators=(",", ":")))
+"#;
+    forge
+        .register_draft_script("double_num", "Doubles an integer input", "python", py_code, "{}")
+        .unwrap();
+
+    for n in [3, 21, 50] {
+        let res = forge
+            .run_tool("double_num", &serde_json::json!({"n": n}), None)
+            .await
+            .expect("run python draft script");
+        assert!(res.success, "python stderr: {}", res.stderr);
+        assert_eq!(res.stdout.trim(), format!("{{\"doubled\":{}}}", n * 2));
+    }
+
+    let cands = store.dreamforge_candidates(3).unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].name, "double_num");
+
+    let rust_wasm_src = r#"
+#[no_mangle]
+pub extern "C" fn alloc(len: i32) -> i32 {
+    let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr as i32
+}
+
+#[no_mangle]
+pub extern "C" fn run(ptr: i32, len: i32) -> i64 {
+    let input = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let s = std::str::from_utf8(input).unwrap_or("");
+    let n: i64 = s
+        .split("\"n\":")
+        .nth(1)
+        .map(|tail| {
+            tail.trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect::<String>()
+        })
+        .and_then(|num| num.parse::<i64>().ok())
+        .unwrap_or(0);
+    let out = format!("{{\"doubled\":{}}}", n * 2);
+    let bytes = out.into_bytes();
+    let out_len = bytes.len() as u64;
+    let out_ptr = bytes.as_ptr() as u64;
+    std::mem::forget(bytes);
+    ((out_ptr << 32) | (out_len & 0xffff_ffff)) as i64
+}
+"#;
+
+    let report = forge
+        .forge_rust_to_wasm("double_num", rust_wasm_src)
+        .await
+        .expect("forge rust to wasm");
+    assert!(report.upgraded, "DreamForge report: {}", report.message);
+    assert_eq!(report.traces_checked, 3);
+    assert_eq!(report.traces_matched, 3);
+
+    let wasm_res = forge
+        .run_tool("double_num", &serde_json::json!({"n": 100}), None)
+        .await
+        .expect("run promoted wasm tool");
+    assert!(wasm_res.success);
+    assert_eq!(wasm_res.limb_name, "dream_forge_wasm");
+    assert_eq!(wasm_res.stdout.trim(), "{\"doubled\":200}");
+    assert!((wasm_res.stamina_cost - 0.4).abs() < 0.01);
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn golden_headless_browser_privacy_guard_and_silent_cdp_browsing() {
+    let paths = temp_pet_paths("browser");
+    let cfg = HeadlessBrowserConfig::default();
+
+    let guarded = SilentHeadlessBrowser::new(paths.clone(), cfg.clone());
+    assert!(guarded.validate_url("file:///etc/passwd").is_err());
+    assert!(guarded.validate_url("https://my.1password.com/vault").is_err());
+    assert!(guarded.validate_url("http://169.254.169.254/latest/meta-data").is_err());
+    assert!(guarded.validate_url("https://news.ycombinator.com/").is_ok());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"<!doctype html><html><head><title>Cyber-Pet Silent Surf Test</title></head><body><h1>Hello From Headless Viewport</h1><p id="dyn">Static</p><a href="https://blog.rust-lang.org/">Rust Official Blog Updates</a><script>document.getElementById('dyn').innerText = 'JS_HYDRATED_OK';</script></body></html>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+    });
+
+    let browser = SilentHeadlessBrowser::new(paths.clone(), cfg).with_allow_loopback(true);
+    let url = format!("http://127.0.0.1:{port}/");
+    let digest = browser
+        .navigate_and_extract(&url)
+        .await
+        .expect("silent headless navigate");
+
+    assert_eq!(digest.title, "Cyber-Pet Silent Surf Test");
+    assert!(digest.text_excerpt.contains("Hello From Headless Viewport"));
+    if digest.backend == "cdp_headless_chrome" {
+        assert!(
+            digest.text_excerpt.contains("JS_HYDRATED_OK"),
+            "Expected live CDP JS execution, got: {}",
+            digest.text_excerpt
+        );
+    }
+    assert!(!digest.links.is_empty());
+
+    browser.shutdown().await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn golden_brain_nociceptor_and_memory_integration() {
+    let paths = temp_pet_paths("brain");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let bus = NeuralBus::new(64);
+    let mut pain_rx = bus.subscribe_normal();
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let working = Arc::new(Mutex::new(WorkingMemory::default()));
+    let brain = BrainEngine::new(
+        cfg,
+        blackboard,
+        bus,
+        memory.clone(),
+        working,
+        limbs,
+        body,
+    );
+
+    let r1 = brain
+        .handle_user_prompt("记住我喜欢用 uv 跑 Python 脚本", None)
+        .await
+        .unwrap();
+    assert!(r1.tool_trace.iter().any(|t| t == "memory.upsert_semantic_fact"));
+
+    let r2 = brain
+        .handle_user_prompt("我喜欢用什么跑 Python？", None)
+        .await
+        .unwrap();
+    assert!(r2.text.contains("uv"));
+
+    let r3 = brain
+        .handle_user_prompt("我之前说过量子烤面包机配置你怎么又忘了", None)
+        .await
+        .unwrap();
+    assert!(r3.text.contains("痛觉探针"));
+
+    let mut saw_pain = false;
+    while let Ok(pe) = pain_rx.try_recv() {
+        if matches!(pe.event, OrganismEvent::PainSignal { .. }) {
+            saw_pain = true;
+        }
+    }
+    assert!(saw_pain, "Expected Nociceptor to emit PainSignal onto NeuralBus");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn golden_llm_grok_and_opencode_deepseek_v41_flash_providers() {
+    // 1. Verify Grok CLI provider resolution (matches chatcoc: grok-4.7-build-fast, reasoning_effort=low)
+    let mut grok_cfg = LlmConfig::default();
+    grok_cfg.provider = "grok-cli".to_string();
+    let grok_client = LlmClient::new(grok_cfg.clone());
+    assert_eq!(
+        grok_client.resolve_provider(&grok_cfg, false),
+        ResolvedProvider::GrokCli {
+            model: "grok-4.7-build-fast".to_string(),
+            reasoning_effort: Some("low".to_string()),
+        }
+    );
+
+    // 2. Verify OpenCode Go DeepSeek V4.1 Flash resolution (reasoning_effort=none)
+    let mut oc_cfg = LlmConfig::default();
+    oc_cfg.provider = "opencode-go".to_string();
+    oc_cfg.opencode_api_key = "test-opencode-key".to_string();
+    let oc_client = LlmClient::new(oc_cfg.clone());
+    assert_eq!(
+        oc_client.resolve_provider(&oc_cfg, false),
+        ResolvedProvider::OpenCodeGo {
+            model: "deepseek-v4.1-flash".to_string(),
+            reasoning_effort: Some("none".to_string()),
+            api_key: "test-opencode-key".to_string(),
+        }
+    );
+
+    // 3. Verify live provider hot-switching (grok <-> opencode-go)
+    let r = grok_client.switch_provider("deepseek", None, None);
+    assert!(r.active_provider.contains("opencode-go"));
+    assert!(r.active_provider.contains("deepseek-v4.1-flash"));
+
+    // 4. Verify SSE streaming chat completion parsing (no temperature/top_p sent!) against local mock SSE server
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sse_server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = vec![0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(!req_text.contains("\"temperature\""));
+            assert!(!req_text.contains("\"top_p\""));
+            assert!(req_text.contains("\"stream\":true"));
+            assert!(req_text.contains("\"reasoning_effort\":\"none\""));
+
+            let sse_body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"，我是 DeepSeek V4.1 Flash!\"}}],\"usage\":{\"total_tokens\":42}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut mock_cfg = LlmConfig::default();
+    mock_cfg.provider = "ollama".to_string();
+    mock_cfg.base_url = format!("http://127.0.0.1:{port}/v1");
+    mock_cfg.model = "deepseek-v4.1-flash".to_string();
+    mock_cfg.reasoning_effort = "none".to_string();
+
+    let sse_client = LlmClient::new(mock_cfg);
+    let comp = sse_client
+        .complete(
+            &[ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+            }],
+            false,
+        )
+        .await
+        .expect("sse complete")
+        .expect("non-empty completion");
+
+    assert_eq!(comp.content, "你好，我是 DeepSeek V4.1 Flash!");
+    assert_eq!(comp.tokens_used, 42);
+    sse_server.await.unwrap();
+}
