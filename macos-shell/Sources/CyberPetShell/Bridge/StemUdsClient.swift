@@ -22,6 +22,8 @@ final class StemUdsClient: ObservableObject {
     @Published var pendingSignOff: PendingSignOff?
     @Published var ghostCursor: GhostCursorState = GhostCursorState()
     @Published var lastNotice: String?
+    /// Live conversational facial expression pushed by BrainEngine / Jev (e.g., grumpy_tired when teased!)
+    @Published var liveReactionMood: String?
 
     var onWindowSnapshotRequested: ((String, String?, String) -> Void)?
 
@@ -32,6 +34,7 @@ final class StemUdsClient: ObservableObject {
     private let writeLock = NSLock()
     private nonisolated(unsafe) var running = false
     private var activityAutoHideWork: DispatchWorkItem?
+    private var reactionMoodResetWork: DispatchWorkItem?
 
     init(socketPath: String? = nil) {
         if let custom = socketPath {
@@ -266,13 +269,15 @@ final class StemUdsClient: ObservableObject {
                 let kind = msg["kind"] as? String ?? ""
                 let delta = msg["delta"] as? String ?? ""
                 let provider = msg["provider"] as? String
-                self.handleStreamEvent(messageId: mid, kind: kind, delta: delta, provider: provider)
+                let mood = msg["mood"] as? String
+                self.handleStreamEvent(messageId: mid, kind: kind, delta: delta, mood: mood, provider: provider)
 
             case "assistant_message":
                 let text = msg["text"] as? String ?? ""
                 let mood = msg["mood"] as? String ?? "active_happy"
                 let surfUrl = msg["surf_url"] as? String
                 let trace = msg["tool_trace"] as? [String] ?? []
+                let isBackgroundMsg = trace.contains("autonomous_headless_surf") || trace.contains("proactive_companion")
                 if !text.isEmpty {
                     self.messages.append(ChatLogEntry(
                         isUser: false,
@@ -285,6 +290,12 @@ final class StemUdsClient: ObservableObject {
                     if self.messages.count > 60 {
                         self.messages.removeFirst(self.messages.count - 60)
                     }
+                    // Never let a background surf/proactive event overwrite an active user conversation!
+                    let userTurnActive = (self.activeBubble?.mode == .thinking || self.activeBubble?.mode == .streaming)
+                    if isBackgroundMsg && userTurnActive {
+                        return
+                    }
+                    self.applyReactionMood(mood, durationSecs: 10.0)
                     // Ensure bubble shows final text if not already streamed
                     if self.activeBubble == nil || self.activeBubble?.mode == .thinking {
                         self.activityAutoHideWork?.cancel()
@@ -337,7 +348,7 @@ final class StemUdsClient: ObservableObject {
                 let text = msg["message"] as? String ?? ""
                 if !text.isEmpty {
                     self.lastNotice = text
-                    self.handleStreamEvent(messageId: "notice-\(UUID().uuidString)", kind: "activity", delta: text, provider: nil)
+                    self.handleStreamEvent(messageId: "notice-\(UUID().uuidString)", kind: "activity", delta: text, mood: nil, provider: nil)
                 }
 
             default:
@@ -346,9 +357,30 @@ final class StemUdsClient: ObservableObject {
         }
     }
 
-    private func handleStreamEvent(messageId: String, kind: String, delta: String, provider: String?) {
+    private func applyReactionMood(_ rawMood: String?, durationSecs: Double = 10.0) {
+        guard let m = rawMood, !m.isEmpty else { return }
+        reactionMoodResetWork?.cancel()
+        liveReactionMood = m
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.liveReactionMood = nil
+            }
+        }
+        reactionMoodResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + durationSecs, execute: work)
+    }
+
+    private func handleStreamEvent(messageId: String, kind: String, delta: String, mood: String?, provider: String?) {
+        let isProactive = (provider == "proactive")
+        let userTurnBusy = (activeBubble?.mode == .thinking || activeBubble?.mode == .streaming) && activeBubble?.providerLabel != "proactive"
+        if isProactive && userTurnBusy {
+            // Never let a background proactive nudge hijack an in-flight user conversation!
+            return
+        }
+
         switch kind {
         case "thinking_start":
+            applyReactionMood(mood, durationSecs: 14.0)
             activityAutoHideWork?.cancel()
             activeBubble = FloatingBubbleState(
                 messageId: messageId,
@@ -360,6 +392,7 @@ final class StemUdsClient: ObservableObject {
             )
 
         case "thinking_summary":
+            applyReactionMood(mood, durationSecs: 14.0)
             if var cur = activeBubble, cur.messageId == messageId, cur.mode == .thinking {
                 cur.thoughtText = delta
                 if let p = provider { cur.providerLabel = p }
@@ -378,6 +411,7 @@ final class StemUdsClient: ObservableObject {
             }
 
         case "text_delta":
+            applyReactionMood(mood, durationSecs: 12.0)
             activityAutoHideWork?.cancel()
             if var cur = activeBubble, cur.messageId == messageId {
                 cur.mode = .streaming
@@ -396,6 +430,7 @@ final class StemUdsClient: ObservableObject {
             }
 
         case "done":
+            applyReactionMood(mood, durationSecs: 10.0)
             if var cur = activeBubble, cur.messageId == messageId {
                 cur.mode = .reply
                 cur.updatedAt = Date()
@@ -407,6 +442,7 @@ final class StemUdsClient: ObservableObject {
             if let cur = activeBubble, (cur.mode == .thinking || cur.mode == .streaming) {
                 return
             }
+            applyReactionMood(mood, durationSecs: 7.5)
             activeBubble = FloatingBubbleState(
                 messageId: messageId,
                 mode: .activity,

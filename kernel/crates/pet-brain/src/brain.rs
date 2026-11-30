@@ -68,6 +68,10 @@ pub struct BrainEngine {
     /// Communication Attunement (0.0 = wants quiet/busy, 0.55 = balanced, 1.0 = eager to chat):
     /// Adapts BOTH reply verbosity AND proactive reach-out frequency to the host's live chat energy!
     host_chat_receptivity: Arc<StdRwLock<f32>>,
+    /// Monotonic host dialog turn sequence: prevents background proactive/surf tasks from ever
+    /// colliding with or overwriting an active user conversation!
+    dialog_turn_seq: Arc<AtomicU64>,
+    proactive_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 impl BrainEngine {
@@ -128,6 +132,8 @@ impl BrainEngine {
             proactive_in_flight: Arc::new(AtomicBool::new(false)),
             proactive_enabled: AtomicBool::new(proactive_enabled),
             host_chat_receptivity: Arc::new(StdRwLock::new(0.55)),
+            dialog_turn_seq: Arc::new(AtomicU64::new(0)),
+            proactive_cancel: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -280,6 +286,12 @@ impl BrainEngine {
         ticket: Option<CapabilityTicket>,
     ) -> Result<BrainReply> {
         let msg_id = Uuid::new_v4().to_string();
+        // Bump dialog generation & immediately cancel any in-flight background proactive chat or surfing
+        // so background agents can NEVER hijack or race with the host's live conversation!
+        let my_turn_seq = self.dialog_turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(tok) = self.proactive_cancel.lock().await.take() {
+            tok.cancel();
+        }
         let replied_after_proactive = self.unanswered_proactive_count.load(Ordering::SeqCst) > 0;
         self.record_host_interaction();
         let was_surfing = self.preempt_background_surfing().await;
@@ -289,6 +301,15 @@ impl BrainEngine {
         ));
 
         let now = chrono::Utc::now().timestamp().max(0) as u64;
+        // Read PRIOR dialog history ONLY (user/assistant turns — NEVER inject `desktop` OCR events as fake user messages!)
+        let prior_dialog: Vec<(String, String)> = {
+            let wm = self.working.lock().await;
+            wm.recent(16)
+                .into_iter()
+                .filter(|e| e.source == "user" || e.source == "assistant")
+                .map(|e| (e.source, e.text))
+                .collect()
+        };
         self.working
             .lock()
             .await
@@ -307,11 +328,7 @@ impl BrainEngine {
             .await;
         let chat_receptivity =
             self.update_chat_receptivity(&triage.engagement, replied_after_proactive);
-        let active_mood = if triage.used_remote_jev {
-            triage.instant_mood.clone()
-        } else {
-            snap.avatar_pose_hint.clone()
-        };
+        let active_mood = resolve_instant_dialog_mood(prompt, &triage.instant_mood, &snap.avatar_pose_hint);
 
         // T=0ms: Immediately show floating thought bubble with Jev reflex expression!
         let initial_thought = if was_surfing {
@@ -587,20 +604,20 @@ impl BrainEngine {
             schedule_note.as_deref(),
             chat_receptivity,
         );
-        let recent_wm = self.working.lock().await.recent(8);
+        // Use STRICTLY prior dialog turns (`user` / `assistant`) — NEVER mix `desktop` OCR or background agent logs as user messages!
         let mut messages = vec![ChatMessage {
             role: "system".to_string(),
             content: system_prompt,
         }];
-        for entry in recent_wm {
-            let role = if entry.source == "assistant" {
-                "assistant"
-            } else {
-                "user"
-            };
+        let skip = prior_dialog.len().saturating_sub(8);
+        for (src, text) in prior_dialog.into_iter().skip(skip) {
             messages.push(ChatMessage {
-                role: role.to_string(),
-                content: entry.text,
+                role: if src == "assistant" {
+                    "assistant".to_string()
+                } else {
+                    "user".to_string()
+                },
+                content: text,
             });
         }
         messages.push(ChatMessage {
@@ -623,7 +640,7 @@ impl BrainEngine {
             let llm_t = self.llm.clone();
             let prompt_owned = prompt.to_string();
             let msg_id_t = msg_id.clone();
-            let mood_t = snap.avatar_pose_hint.clone();
+            let mood_t = active_mood.clone();
             let arrived_t = first_text_arrived.clone();
             let cancel_t = thought_cancel.clone();
             let mem_hint = recalled_facts.first().map(|f| f.subject.clone());
@@ -677,7 +694,7 @@ impl BrainEngine {
         let body_stream = self.body.clone();
         let llm_stream = self.llm.clone();
         let msg_id_stream = msg_id.clone();
-        let mood_stream = snap.avatar_pose_hint.clone();
+        let mood_stream = active_mood.clone();
         let arrived_stream = first_text_arrived.clone();
         let cancel_stream = thought_cancel.clone();
         let prompt_for_summary = prompt.to_string();
@@ -742,7 +759,11 @@ impl BrainEngine {
         let llm_res = self
             .llm
             .complete_streaming(&messages, prefer_fast, Some(chunk_tx))
-            .await?;
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "complete_streaming error; degrading gracefully");
+                None
+            });
         thought_cancel.cancel();
         let _ = forward_task.await;
 
@@ -778,10 +799,25 @@ impl BrainEngine {
             ),
         };
 
+        // If a newer user turn preempted us while waiting, drop stale output cleanly
+        if self.dialog_turn_seq.load(Ordering::SeqCst) != my_turn_seq {
+            return Ok(BrainReply {
+                text: reply_text,
+                mood: active_mood,
+                somatic_tags: snap.somatic_tags,
+                surf_url,
+                tool_trace,
+            });
+        }
+
+        let final_mood = infer_reply_emotion(prompt, &reply_text, &active_mood);
+        let mut snap_with_mood = snap.clone();
+        snap_with_mood.avatar_pose_hint = final_mood;
+
         self.stream_and_finalize(
             &msg_id,
             reply_text,
-            &snap,
+            &snap_with_mood,
             surf_url,
             tool_trace,
             total_stamina_burned,
@@ -1116,17 +1152,9 @@ impl BrainEngine {
                                 mood: Some("surfing_idle".to_string()),
                                 provider: None,
                             }).await;
-
-                            let snap_now = blackboard.latest();
-                            if snap_now.focus_guard < 0.70 {
-                                let _ = body.emit(KernelMessage::AssistantMessage {
-                                    text: format!("刚在外面世界自己逛了一圈（{}）：{}", topic_hint, discovery.highlight_summary),
-                                    mood: "surfing_idle".to_string(),
-                                    somatic_tags: snap_now.somatic_tags,
-                                    surf_url: url,
-                                    tool_trace: vec!["autonomous_headless_surf".to_string()],
-                                }).await;
-                            }
+                            // Note: Keep background autonomous surfing strictly in the `activity` channel
+                            // (never emit `AssistantMessage` here so it NEVER hijacks host conversations!).
+                            let _ = &blackboard;
                         }
                         Err(e) => {
                             if let Ok(mut g) = current_activity.write() {
@@ -1211,6 +1239,10 @@ impl BrainEngine {
         if self.proactive_in_flight.swap(true, Ordering::SeqCst) {
             return None;
         }
+        let turn_seq_before = self.dialog_turn_seq.load(Ordering::SeqCst);
+        let cancel_tok = CancellationToken::new();
+        *self.proactive_cancel.lock().await = Some(cancel_tok.clone());
+
         self.last_proactive_chat_unix.store(now, Ordering::SeqCst);
         if !force {
             let prev_unanswered = self.unanswered_proactive_count.fetch_add(1, Ordering::SeqCst);
@@ -1289,22 +1321,36 @@ impl BrainEngine {
             },
         ];
 
-        let line = match self.llm.complete(&messages, true).await {
-            Ok(Some(comp)) if !comp.content.trim().is_empty() => {
-                comp.content.trim().trim_matches('"').trim_matches('「').trim_matches('」').to_string()
+        let line_opt = tokio::select! {
+            _ = cancel_tok.cancelled() => None,
+            res = self.llm.complete(&messages, true) => {
+                let s = match res {
+                    Ok(Some(comp)) if !comp.content.trim().is_empty() => {
+                        comp.content.trim().trim_matches('"').trim_matches('「').trim_matches('」').to_string()
+                    }
+                    _ => pick_warm_local_opener(hour, snap.stamina, &desktop_glance, now),
+                };
+                Some(s)
             }
-            _ => pick_warm_local_opener(hour, snap.stamina, &desktop_glance, now),
         };
 
+        *self.proactive_cancel.lock().await = None;
         self.proactive_in_flight.store(false, Ordering::SeqCst);
 
-        let mood = if snap.stamina < 35.0 {
+        // If host spoke while we were generating a proactive nudge, silently drop it!
+        if !force && self.dialog_turn_seq.load(Ordering::SeqCst) != turn_seq_before {
+            return None;
+        }
+        let line = line_opt?;
+
+        let base_mood = if snap.stamina < 35.0 {
             "grumpy_tired"
         } else if hour >= 23 || hour <= 4 {
             "drowsy_blinking"
         } else {
             "active_happy"
         };
+        let mood = infer_reply_emotion("", &line, base_mood);
 
         let msg_id = format!("proactive-{}", Uuid::new_v4());
         self.set_activity(format!("刚主动找主人搭话：「{}」", line.chars().take(20).collect::<String>()));
@@ -1624,6 +1670,89 @@ fn summarize_browser_json(raw: &str) -> String {
         return format!("《{title}》\n{excerpt}");
     }
     raw.chars().take(260).collect()
+}
+
+/// Picks DaFeiYu's immediate facial reaction when the host speaks (combines Jev System-1 + explicit tone cues).
+pub fn resolve_instant_dialog_mood(prompt: &str, jev_mood: &str, baseline_mood: &str) -> String {
+    let p = prompt.to_lowercase();
+    if ["傻", "笨", "蠢", "滚", "讨厌", "气死", "坏鱼", "废", "垃圾", "骂", "烦死"]
+        .iter()
+        .any(|k| p.contains(k))
+    {
+        return "grumpy_tired".to_string();
+    }
+    if ["白米饭", "吃饭", "投喂", "可爱", "喜欢你", "真棒", "聪明", "夸", "抱抱", "贴贴"]
+        .iter()
+        .any(|k| p.contains(k))
+    {
+        return "eating_happy".to_string();
+    }
+    if ["加班", "崩溃", "头秃", "bug", "报错", "赶工"]
+        .iter()
+        .any(|k| p.contains(k))
+    {
+        return "stressed_overtime".to_string();
+    }
+    if ["好困", "困了", "睡觉", "晚安", "熬夜"]
+        .iter()
+        .any(|k| p.contains(k))
+    {
+        return "drowsy_blinking".to_string();
+    }
+    if !jev_mood.is_empty() && jev_mood != "active_happy" {
+        return jev_mood.to_string();
+    }
+    if baseline_mood.is_empty() || baseline_mood == "idle_daydream" || baseline_mood == "idle_curious" {
+        "active_happy".to_string()
+    } else {
+        baseline_mood.to_string()
+    }
+}
+
+/// Infers DaFeiYu's expressive sprite emotion directly from her own generated reply text + user prompt!
+/// Ensures that when she replies grumpily ("被骂了😤 / 哼 / 我哪儿傻了"), her face genuinely puffs up (`grumpy_tired`)!
+pub fn infer_reply_emotion(prompt: &str, reply: &str, fallback: &str) -> String {
+    let r = reply.to_lowercase();
+    let p = prompt.to_lowercase();
+
+    // 1. Grumpy / puffed-cheek / indignant / teased
+    if ["😤", "💢", "😠", "😡", "哼", "被骂", "哪儿傻", "死个明白", "生气", "不服", "欺负", "鼓脸", "才不傻", "坏主人", "咬你", "委屈", "饿啦", "没吃饱"]
+        .iter()
+        .any(|k| r.contains(k))
+        || ["傻", "笨", "蠢", "讨厌", "坏鱼"].iter().any(|k| p.contains(k))
+    {
+        return "grumpy_tired".to_string();
+    }
+    // 2. Stressed / overtime empathy
+    if ["黑眼圈", "加班", "硬撑", "压力", "崩溃", "头大", "😰", "🤯"]
+        .iter()
+        .any(|k| r.contains(k))
+    {
+        return "stressed_overtime".to_string();
+    }
+    // 3. Sleepy / late-night cozy
+    if ["好困", "打哈欠", "眯一会儿", "早点睡", "晚安", "😴", "💤", "困啦", "熬夜"]
+        .iter()
+        .any(|k| r.contains(k))
+    {
+        return "drowsy_blinking".to_string();
+    }
+    // 4. Delighted / eating / affectionate
+    if ["🍚", "白米饭", "嘿嘿", "开心", "贴贴", "抱抱", "真好", "太棒", "✨", "😋", "🥰", "♥"]
+        .iter()
+        .any(|k| r.contains(k))
+    {
+        return "eating_happy".to_string();
+    }
+    // 5. Surfing / researching / reading articles
+    if ["冲浪", "逛网", "文章", "论文", "网页", "查了一下", "刷到"]
+        .iter()
+        .any(|k| r.contains(k))
+    {
+        return "surfing_idle".to_string();
+    }
+
+    fallback.to_string()
 }
 
 fn summarize_surf_json(raw: &str) -> String {

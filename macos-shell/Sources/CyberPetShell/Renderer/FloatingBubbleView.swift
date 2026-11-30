@@ -59,6 +59,14 @@ struct FloatingBubbleView: View {
                         .foregroundStyle(Color(red: 0.25, green: 0.52, blue: 0.92))
                 }
             }
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

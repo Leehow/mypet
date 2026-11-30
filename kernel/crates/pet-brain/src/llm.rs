@@ -471,7 +471,8 @@ impl LlmClient {
         }
     }
 
-    /// Real-time SSE streaming completion forwarding every `TextDelta` & `ReasoningDelta` immediately.
+    /// Real-time SSE streaming completion forwarding every `TextDelta` & `ReasoningDelta` immediately,
+    /// with automatic cross-provider failover (`opencode-go` <-> `grok-cli`) if one endpoint stalls or errors!
     pub async fn complete_streaming(
         &self,
         messages: &[ChatMessage],
@@ -479,9 +480,58 @@ impl LlmClient {
         chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<LlmStreamChunk>>,
     ) -> Result<Option<LlmCompletion>> {
         let cfg = self.config.read().unwrap().clone();
-        let resolved = self.resolve_provider(&cfg, prefer_fast);
-        self.complete_with_resolved(resolved, messages, chunk_tx, 1024)
+        let primary = self.resolve_provider(&cfg, prefer_fast);
+        if let Ok(Some(comp)) = self
+            .complete_with_resolved(primary.clone(), messages, chunk_tx.clone(), 1024)
             .await
+        {
+            return Ok(Some(comp));
+        }
+
+        // Seamless automatic failover when the primary remote provider stalls or has a transient network error
+        if normalize_provider_alias(&cfg.provider) != "offline" {
+            let backup = match primary {
+                ResolvedProvider::OpenCodeGo { .. } if grok_token().is_ok() => {
+                    Some(ResolvedProvider::GrokCli {
+                        model: if cfg.grok_model.is_empty() {
+                            DEFAULT_GROK_MODEL.to_string()
+                        } else {
+                            cfg.grok_model.clone()
+                        },
+                        reasoning_effort: Some(if cfg.grok_reasoning.is_empty() {
+                            "low".to_string()
+                        } else {
+                            cfg.grok_reasoning.clone()
+                        }),
+                    })
+                }
+                ResolvedProvider::GrokCli { .. } => {
+                    resolve_opencode_api_key(&cfg).map(|api_key| ResolvedProvider::OpenCodeGo {
+                        model: if cfg.opencode_model.is_empty() {
+                            DEFAULT_OPENCODE_MODEL.to_string()
+                        } else {
+                            cfg.opencode_model.clone()
+                        },
+                        reasoning_effort: Some(if cfg.opencode_reasoning.is_empty() {
+                            "none".to_string()
+                        } else {
+                            cfg.opencode_reasoning.clone()
+                        }),
+                        api_key,
+                    })
+                }
+                _ => None,
+            };
+
+            if let Some(alt) = backup {
+                tracing::warn!("Primary LLM stalled/failed; failing over seamlessly to backup provider");
+                return self
+                    .complete_with_resolved(alt, messages, chunk_tx, 1024)
+                    .await;
+            }
+        }
+
+        Ok(None)
     }
 
     async fn complete_with_resolved(
@@ -580,10 +630,14 @@ impl LlmClient {
             rb = rb.header(k, v);
         }
 
-        let resp = match rb.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(provider = %provider_tag, error = %e, "LLM transport failed; falling back");
+        let resp = match tokio::time::timeout(Duration::from_secs(18), rb.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::warn!(provider = %provider_tag, error = %e, "LLM transport failed; failing over");
+                return Ok(None);
+            }
+            Err(_) => {
+                tracing::warn!(provider = %provider_tag, "LLM response headers timed out after 18s; failing over");
                 return Ok(None);
             }
         };
@@ -631,8 +685,17 @@ impl LlmClient {
         } else {
             let mut stream = resp.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
-            while let Some(chunk_res) = stream.next().await {
-                let chunk = match chunk_res {
+            loop {
+                let next_chunk =
+                    match tokio::time::timeout(Duration::from_secs(25), stream.next()).await {
+                        Ok(Some(res)) => res,
+                        Ok(None) => break,
+                        Err(_) => {
+                            tracing::warn!(provider = %provider_tag, "SSE stream stalled for 25s; ending stream");
+                            break;
+                        }
+                    };
+                let chunk = match next_chunk {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::warn!(provider = %provider_tag, error = %e, "SSE stream error");

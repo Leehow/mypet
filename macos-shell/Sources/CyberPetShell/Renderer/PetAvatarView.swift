@@ -121,8 +121,8 @@ struct PetAvatarView: View {
         if let forced = spriteBank.temporaryOverride {
             return forced
         }
-        if client.activeBubble?.mode == .thinking {
-            return .active_happy
+        if let liveMood = client.liveReactionMood, !liveMood.isEmpty {
+            return PetEmotion.fromPoseHint(liveMood, isSurfing: false)
         }
         return PetEmotion.fromPoseHint(client.snapshot.avatar_pose_hint, isSurfing: client.surfing.active)
     }

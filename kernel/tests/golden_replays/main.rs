@@ -927,5 +927,15 @@ async fn golden_conversational_schedule_and_proactive_companion() {
     let r_quiet = brain.update_chat_receptivity("wants_quiet", false);
     assert!(r_quiet < 0.35, "Expected wants_quiet to sharply lower receptivity, got {r_quiet}");
 
+    // 4. Expressive mood inference triggers grumpy puffed-cheek sprite when teased/annoyed!
+    assert_eq!(
+        pet_brain::infer_reply_emotion("你真傻", "哎哟，一上来就被骂了？😤 我哪儿傻了", "active_happy"),
+        "grumpy_tired"
+    );
+    assert_eq!(
+        pet_brain::infer_reply_emotion("请你吃白米饭", "嘿嘿最爱干饭啦 🍚", "active_happy"),
+        "eating_happy"
+    );
+
     let _ = std::fs::remove_dir_all(&paths.root);
 }
