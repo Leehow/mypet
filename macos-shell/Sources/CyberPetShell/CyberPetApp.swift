@@ -91,6 +91,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 petSize: CGFloat(self.config.petSize)
             )
         }
+        petPanel.onDismissInputBar = { [weak self] in
+            Task { @MainActor in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    self?.expansionStore.isExpanded = false
+                    self?.bubbleLocalState.showExtrasDrawer = false
+                }
+            }
+        }
 
         let contextActions = PetContextActions(
             onToggleInput: { [weak self] in self?.toggleBubble() },
@@ -139,17 +147,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.panel = petPanel
 
         // Sync UI overlay flags to PetPanel pixel hit-testing
-        Publishers.CombineLatest3(expansionStore.$isExpanded, client.$activeBubble, client.$pendingSignOff)
-            .receive(on: RunLoop.main)
-            .sink { [weak petPanel] expanded, bubble, signOff in
-                petPanel?.inputBarVisible = expanded
-                petPanel?.hasFloatingBubble = (bubble != nil)
-                petPanel?.hasSignOffCard = (signOff != nil)
-                if expanded {
-                    petPanel?.makeKey()
-                }
+        Publishers.CombineLatest4(
+            expansionStore.$isExpanded,
+            bubbleLocalState.$showExtrasDrawer,
+            client.$activeBubble,
+            client.$pendingSignOff
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak petPanel] expanded, drawerOpen, bubble, signOff in
+            petPanel?.inputBarVisible = expanded
+            petPanel?.extrasDrawerOpen = drawerOpen
+            petPanel?.hasFloatingBubble = (bubble != nil)
+            petPanel?.hasSignOffCard = (signOff != nil)
+            if expanded {
+                petPanel?.makeKey()
             }
-            .store(in: &cancellables)
+        }
+        .store(in: &cancellables)
 
         config.$petSize
             .receive(on: RunLoop.main)

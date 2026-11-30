@@ -19,12 +19,16 @@ final class PetPanel: NSPanel {
     }
     var hasFloatingBubble: Bool = false
     var hasSignOffCard: Bool = false
+    var extrasDrawerOpen: Bool = false
     var petDisplaySize: CGFloat = 210
 
     var alphaLookup: ((NSPoint, CGSize) -> CGFloat)?
+    var onDismissInputBar: (() -> Void)?
 
     private var globalMouseMonitor: Any?
+    private var globalClickMonitor: Any?
     private var localMouseMonitor: Any?
+    private var localClickMonitor: Any?
 
     init(contentRect: NSRect) {
         super.init(
@@ -52,16 +56,55 @@ final class PetPanel: NSPanel {
 
     override var canBecomeMain: Bool { false }
 
+    override func cancelOperation(_ sender: Any?) {
+        if inputBarVisible {
+            onDismissInputBar?()
+        }
+    }
+
     private func installAlphaClickThroughMonitors() {
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged, .rightMouseDown]
         ) { [weak self] _ in
             self?.updateClickThroughForCurrentMouse()
         }
+        // Dismiss input bar when user clicks anywhere outside Cyber-Pet (desktop / other apps)
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            guard let self = self, self.inputBarVisible, !self.contextMenuOpen else { return }
+            let screenPt = NSEvent.mouseLocation
+            if !self.frame.contains(screenPt) {
+                self.onDismissInputBar?()
+            }
+        }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged]
         ) { [weak self] event in
             self?.updateClickThroughForCurrentMouse()
+            return event
+        }
+        // Also dismiss input bar if user clicks transparent empty area inside the panel frame or presses Esc
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .keyDown]
+        ) { [weak self] event in
+            guard let self = self, self.inputBarVisible, !self.contextMenuOpen else { return event }
+            if event.type == .keyDown && event.keyCode == 53 { // Escape
+                self.onDismissInputBar?()
+                return nil
+            }
+            if event.type == .leftMouseDown {
+                let screenPt = NSEvent.mouseLocation
+                let localPt = NSPoint(x: screenPt.x - self.frame.minX, y: screenPt.y - self.frame.minY)
+                let maxInputY: CGFloat = self.extrasDrawerOpen ? 260 : 60
+                let inInputRegion = localPt.y <= maxInputY && localPt.x >= self.frame.width - 336
+                let petShifted = NSPoint(x: localPt.x, y: localPt.y - 58)
+                let inPet = (self.alphaLookup?(petShifted, self.frame.size) ?? 0.0) > 0.05
+                let inBubble = self.hasFloatingBubble && localPt.y >= (58 + self.petDisplaySize - 10)
+                if !inInputRegion && !inPet && !inBubble {
+                    self.onDismissInputBar?()
+                }
+            }
             return event
         }
     }
@@ -85,8 +128,9 @@ final class PetPanel: NSPanel {
 
         let localPt = NSPoint(x: screenPt.x - frame.minX, y: screenPt.y - frame.minY)
 
-        // Interactive input bar sits at the bottom when open
-        if inputBarVisible && localPt.y <= 340 {
+        // Interactive input bar sits at the bottom when open (exact pill/drawer height — transparent rest stays click-through!)
+        let maxInputY: CGFloat = extrasDrawerOpen ? 260 : 62
+        if inputBarVisible && localPt.y <= maxInputY && localPt.x >= frame.width - 336 {
             if self.ignoresMouseEvents {
                 self.ignoresMouseEvents = false
             }
@@ -114,6 +158,8 @@ final class PetPanel: NSPanel {
 
     deinit {
         if let g = globalMouseMonitor { NSEvent.removeMonitor(g) }
+        if let gc = globalClickMonitor { NSEvent.removeMonitor(gc) }
         if let l = localMouseMonitor { NSEvent.removeMonitor(l) }
+        if let lc = localClickMonitor { NSEvent.removeMonitor(lc) }
     }
 }
