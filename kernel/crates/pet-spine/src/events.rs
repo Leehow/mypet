@@ -58,6 +58,8 @@ pub enum CommandAction {
     QueryCurrentStatus,
     /// Trigger a proactive casual conversation starter from DaFeiYu
     TriggerProactiveChat,
+    /// Trigger a full REM Dream cycle (upgrade hot sandbox tools + slow deep synthesis of host artifacts)
+    TriggerDreamAnalysis,
 }
 
 /// Neural Event Bus payload routed across three priorities.

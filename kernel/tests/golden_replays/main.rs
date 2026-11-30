@@ -939,3 +939,135 @@ async fn golden_conversational_schedule_and_proactive_companion() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[tokio::test]
+async fn golden_weighted_curiosity_sandbox_tool_forging_and_rem_dream() {
+    use pet_memory::HostArtifactRecord;
+
+    let paths = temp_pet_paths("dream-study");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let bus = NeuralBus::new(64);
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let working = Arc::new(Mutex::new(WorkingMemory::default()));
+    let brain = BrainEngine::new(
+        cfg,
+        blackboard.clone(),
+        bus,
+        memory.clone(),
+        working,
+        limbs,
+        body,
+    );
+
+    // 1. Seed 3 host study files (biology note, Cryo-ET note, and generic README) inside temp workspace
+    let notes_dir = paths.root.join("host_notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let f_bio = notes_dir.join("fibroblast_skin_notes.md");
+    let f_cryo = notes_dir.join("cryoet_subtomogram.md");
+    let f_misc = notes_dir.join("misc_memo.md");
+    std::fs::write(&f_bio, "# Fibroblast Heterogeneity in Skin\nSingle-cell transcriptomics reveals distinct dermal fibroblast lineages during wound healing.").unwrap();
+    std::fs::write(&f_cryo, "# Cryo-ET Subtomogram Averaging\nHigh-resolution in situ cellular tomography using motion correction and 3D CTF refinement.").unwrap();
+    std::fs::write(&f_misc, "# Shopping Memo\nBuy milk and notebooks.").unwrap();
+
+    for (p, kind, title, domain) in [
+        (&f_bio, "research_note_md", "Fibroblast Skin Notes", "biology"),
+        (&f_cryo, "research_note_md", "Cryo-ET Subtomogram Notes", "cryo_em"),
+        (&f_misc, "code_project", "Misc Memo", "general_research"),
+    ] {
+        memory
+            .upsert_host_artifact(&HostArtifactRecord {
+                path: p.to_string_lossy().to_string(),
+                kind: kind.to_string(),
+                title: title.to_string(),
+                domain: domain.to_string(),
+                mtime_unix: 1_764_500_000,
+                size_bytes: 120,
+                excerpt: String::new(),
+                summary: String::new(),
+                analyzed_stage: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+    }
+
+    // 2. Subjective weighted curiosity MUST score biology/Cryo-ET higher than generic shopping memo!
+    let snap = blackboard.latest();
+    let top = brain
+        .dream_study
+        .pick_weighted_host_target(&snap)
+        .expect("should pick highest-weighted host artifact");
+    assert!(
+        top.artifact.domain == "biology" || top.artifact.domain == "cryo_em",
+        "Expected biology/cryo_em to outscore generic memo, got {:?}",
+        top.artifact.domain
+    );
+    assert!(top.needs_new_tool, "Should detect missing markdown reader tool before forging");
+
+    // 3. Study all 3 artifacts -> 1st invents `inspect_markdown_file` inside Seatbelt DreamForge,
+    //    2nd & 3rd reuse it and accumulate 3 daytime golden traces!
+    let mut invented_count = 0usize;
+    for _ in 0..3 {
+        let cand = brain
+            .dream_study
+            .pick_weighted_host_target(&snap)
+            .expect("next unstudied artifact");
+        let out = brain
+            .dream_study
+            .study_artifact_with_sandbox_tool(&cand.artifact, "haoli")
+            .await
+            .expect("sandbox tool study");
+        assert_eq!(out.tool_used, "inspect_markdown_file");
+        if out.invented_new_tool {
+            invented_count += 1;
+        }
+    }
+    assert_eq!(invented_count, 1, "Should invent the sandbox tool ONCE and reuse it thereafter");
+
+    // Verify FTS5 host artifact search + tool call count & golden traces
+    let found = memory.search_host_artifacts("Fibroblast", 5).unwrap();
+    assert!(!found.is_empty(), "Expected FTS5 search to find Fibroblast note");
+    let tool_before = memory
+        .get_tool_by_name("inspect_markdown_file")
+        .unwrap()
+        .expect("self-invented tool must be registered");
+    assert_eq!(tool_before.active_tier, "draft_script");
+    assert_eq!(tool_before.call_count, 3);
+    assert_eq!(memory.list_golden_traces(&tool_before.tool_id).unwrap().len(), 3);
+
+    // 4. REM Dream Cycle upgrades hot tool (`draft_script` -> `upgraded_script`) & synthesizes artifacts (`stage 1 -> 2`)!
+    let dream = brain.run_rem_dream_study().await.expect("run REM dream study");
+    assert!(
+        !dream.tools_upgraded.is_empty(),
+        "Expected REM DreamForge to upgrade frequently-used `inspect_markdown_file`"
+    );
+    assert_eq!(dream.artifacts_synthesized, 3);
+    assert!(!dream.dream_insight.is_empty());
+
+    let tool_after = memory
+        .get_tool_by_name("inspect_markdown_file")
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool_after.active_tier, "upgraded_script");
+    assert!(tool_after.stamina_cost < tool_before.stamina_cost);
+
+    let (total, indexed, dreamed) = memory.host_artifact_stats().unwrap();
+    assert_eq!((total, indexed, dreamed), (3, 3, 3));
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

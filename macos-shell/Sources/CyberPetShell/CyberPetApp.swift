@@ -333,12 +333,23 @@ private struct PetFloatingStageView: View {
             }
 
             // Live Thought / SSE Speech / Activity Bubble floating directly above DaFeiYu's head!
+            // Auto-hides 8s after appearing unless hovered or clicked to pin!
             if let bubble = client.activeBubble {
-                FloatingBubbleView(bubble: bubble) {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        client.dismissBubble()
+                FloatingBubbleView(
+                    bubble: bubble,
+                    isPinned: client.isBubblePinned,
+                    onHoverChanged: { hovering in
+                        client.setBubbleHovered(hovering)
+                    },
+                    onPinBubble: {
+                        client.pinBubble()
+                    },
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            client.dismissBubble()
+                        }
                     }
-                }
+                )
                 .padding(.trailing, 8)
                 .transition(.scale(scale: 0.90, anchor: .bottomTrailing).combined(with: .opacity))
             }
@@ -370,6 +381,7 @@ private struct PetFloatingStageView: View {
         }
         .padding(.bottom, 6)
         .frame(width: 390, height: 640, alignment: .bottomTrailing)
+        .animation(.easeOut(duration: 0.24), value: client.activeBubble?.messageId)
         .background(Color.clear)
     }
 }

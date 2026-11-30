@@ -113,6 +113,21 @@ pub struct KnowledgeHole {
     pub source_ring: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostArtifactRecord {
+    pub path: String,
+    pub kind: String,
+    pub title: String,
+    pub domain: String,
+    pub mtime_unix: i64,
+    pub size_bytes: i64,
+    pub excerpt: String,
+    pub summary: String,
+    /// 0 = cataloged, 1 = excerpt & KG indexed, 2 = deep REM dream synthesized
+    pub analyzed_stage: i64,
+    pub updated_at: i64,
+}
+
 /// Thread-safe handle to Cyber-Pet's single-file WAL SQLite 4D memory database.
 #[derive(Clone)]
 pub struct MemoryStore {
@@ -271,6 +286,47 @@ impl MemoryStore {
 
             CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges(src_name);
             CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges(dst_name);
+
+            -- 7. Deep Host Artifact Index (Papers, Biology Notes, Research & Code Projects) + FTS5
+            CREATE TABLE IF NOT EXISTS host_artifacts (
+                path TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                mtime_unix INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                excerpt TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                analyzed_stage INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS host_artifacts_fts USING fts5(
+                title,
+                domain,
+                excerpt,
+                summary,
+                content='host_artifacts',
+                content_rowid='rowid',
+                tokenize='unicode61'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS host_artifacts_ai AFTER INSERT ON host_artifacts BEGIN
+                INSERT INTO host_artifacts_fts(rowid, title, domain, excerpt, summary)
+                VALUES (new.rowid, new.title, new.domain, new.excerpt, new.summary);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS host_artifacts_ad AFTER DELETE ON host_artifacts BEGIN
+                INSERT INTO host_artifacts_fts(host_artifacts_fts, rowid, title, domain, excerpt, summary)
+                VALUES ('delete', old.rowid, old.title, old.domain, old.excerpt, old.summary);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS host_artifacts_au AFTER UPDATE ON host_artifacts BEGIN
+                INSERT INTO host_artifacts_fts(host_artifacts_fts, rowid, title, domain, excerpt, summary)
+                VALUES ('delete', old.rowid, old.title, old.domain, old.excerpt, old.summary);
+                INSERT INTO host_artifacts_fts(rowid, title, domain, excerpt, summary)
+                VALUES (new.rowid, new.title, new.domain, new.excerpt, new.summary);
+            END;
             "#,
         )
         .context("initialize SQLite memory schema")?;
@@ -339,19 +395,21 @@ impl MemoryStore {
             SELECT id, category, subject, content, confidence, source_episode_id, updated_at
             FROM semantic_facts
             WHERE category IN (
-                'self_identity', 'identity', 'host_habitat', 'project',
+                'self_identity', 'identity', 'research', 'dream_insight', 'host_habitat', 'project',
                 'preference', 'own_opinion', 'personal_interest'
             )
             ORDER BY
                 CASE category
                     WHEN 'identity' THEN 1
-                    WHEN 'project' THEN 2
-                    WHEN 'host_habitat' THEN 3
-                    WHEN 'own_opinion' THEN 4
-                    WHEN 'personal_interest' THEN 5
-                    WHEN 'preference' THEN 6
-                    WHEN 'self_identity' THEN 7
-                    ELSE 8
+                    WHEN 'research' THEN 2
+                    WHEN 'dream_insight' THEN 3
+                    WHEN 'project' THEN 4
+                    WHEN 'host_habitat' THEN 5
+                    WHEN 'own_opinion' THEN 6
+                    WHEN 'personal_interest' THEN 7
+                    WHEN 'preference' THEN 8
+                    WHEN 'self_identity' THEN 9
+                    ELSE 10
                 END ASC,
                 updated_at DESC
             LIMIT ?1
@@ -1257,6 +1315,224 @@ impl MemoryStore {
         let edges: i64 = conn.query_row("SELECT COUNT(*) FROM kg_edges", [], |r| r.get(0))?;
         Ok((entities.max(0) as usize, edges.max(0) as usize))
     }
+
+    // ---- Dimension 6: Deep Host Artifact Index & Dream Study Queue ----
+
+    /// Registers or refreshes a host paper/note/project in the study queue.
+    /// Preserves existing deep excerpts & `analyzed_stage` if the file's mtime has not changed!
+    pub fn upsert_host_artifact(&self, rec: &HostArtifactRecord) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO host_artifacts (
+                path, kind, title, domain, mtime_unix, size_bytes, excerpt, summary, analyzed_stage, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(path) DO UPDATE SET
+                kind = excluded.kind,
+                title = excluded.title,
+                domain = excluded.domain,
+                size_bytes = excluded.size_bytes,
+                excerpt = CASE
+                    WHEN host_artifacts.mtime_unix = excluded.mtime_unix AND length(host_artifacts.excerpt) > 0
+                    THEN host_artifacts.excerpt
+                    ELSE excluded.excerpt
+                END,
+                summary = CASE
+                    WHEN host_artifacts.mtime_unix = excluded.mtime_unix AND length(host_artifacts.summary) > 0
+                    THEN host_artifacts.summary
+                    ELSE excluded.summary
+                END,
+                analyzed_stage = CASE
+                    WHEN host_artifacts.mtime_unix = excluded.mtime_unix
+                    THEN MAX(host_artifacts.analyzed_stage, excluded.analyzed_stage)
+                    ELSE excluded.analyzed_stage
+                END,
+                mtime_unix = excluded.mtime_unix,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                rec.path,
+                rec.kind,
+                rec.title,
+                rec.domain,
+                rec.mtime_unix,
+                rec.size_bytes,
+                rec.excerpt,
+                rec.summary,
+                rec.analyzed_stage,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_host_artifact_analysis(
+        &self,
+        path: &str,
+        excerpt: &str,
+        summary: &str,
+        stage: i64,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            UPDATE host_artifacts
+            SET excerpt = CASE WHEN length(?2) > 0 THEN ?2 ELSE excerpt END,
+                summary = CASE WHEN length(?3) > 0 THEN ?3 ELSE summary END,
+                analyzed_stage = MAX(analyzed_stage, ?4),
+                updated_at = ?5
+            WHERE path = ?1
+            "#,
+            params![path, excerpt, summary, stage, now],
+        )?;
+        Ok(())
+    }
+
+    /// Lists artifacts currently at `exact_stage` (0 = awaiting deep reading, 1 = indexed & awaiting REM dream synthesis).
+    pub fn list_host_artifacts_at_stage(
+        &self,
+        exact_stage: i64,
+        limit: usize,
+    ) -> Result<Vec<HostArtifactRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT path, kind, title, domain, mtime_unix, size_bytes, excerpt, summary, analyzed_stage, updated_at
+            FROM host_artifacts
+            WHERE analyzed_stage = ?1
+            ORDER BY
+                CASE kind
+                    WHEN 'paper_pdf' THEN 1
+                    WHEN 'research_note_md' THEN 2
+                    WHEN 'code_project' THEN 3
+                    ELSE 4
+                END ASC,
+                mtime_unix DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![exact_stage, limit as i64], row_to_artifact)?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Hybrid FTS5 + CJK bigram search over the host's indexed papers, notes, and projects.
+    pub fn search_host_artifacts(&self, query: &str, limit: usize) -> Result<Vec<HostArtifactRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let q_lower = query.trim().to_lowercase();
+        let mut scores: HashMap<String, f64> = HashMap::new();
+
+        // 1. FTS5 BM25 leg
+        let fts_q = sanitize_fts_query(query);
+        if !fts_q.is_empty() {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT a.path
+                FROM host_artifacts_fts fts
+                JOIN host_artifacts a ON a.rowid = fts.rowid
+                WHERE host_artifacts_fts MATCH ?1
+                ORDER BY bm25(host_artifacts_fts) ASC
+                LIMIT 20
+                "#,
+            )?;
+            if let Ok(rows) = stmt.query_map(params![fts_q], |r| r.get::<_, String>(0)) {
+                for (rank, p_res) in rows.enumerate() {
+                    if let Ok(p) = p_res {
+                        *scores.entry(p).or_insert(0.0) += 1.5 / (20.0 + rank as f64);
+                    }
+                }
+            }
+        }
+
+        // 2. CJK bigrams + ASCII tokens leg
+        let terms = extract_query_terms(&q_lower);
+        if !terms.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT path, lower(title), lower(domain), lower(excerpt), lower(summary) FROM host_artifacts",
+            )?;
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            }) {
+                for (path, title, domain, excerpt, summary) in rows.flatten() {
+                    let mut sc = 0.0_f64;
+                    for (term, weight) in &terms {
+                        if title.contains(term) {
+                            sc += 2.2 * weight;
+                        } else if summary.contains(term) || domain.contains(term) {
+                            sc += 1.4 * weight;
+                        } else if excerpt.contains(term) {
+                            sc += 0.9 * weight;
+                        }
+                    }
+                    if sc > 0.0 {
+                        *scores.entry(path).or_insert(0.0) += sc;
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(String, f64)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.truncate(limit);
+
+        let mut out = Vec::with_capacity(ranked.len());
+        let mut get_stmt = conn.prepare(
+            r#"
+            SELECT path, kind, title, domain, mtime_unix, size_bytes, excerpt, summary, analyzed_stage, updated_at
+            FROM host_artifacts WHERE path = ?1
+            "#,
+        )?;
+        for (path, _) in ranked {
+            if let Ok(rec) = get_stmt.query_row(params![path], row_to_artifact) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns `(total_cataloged, excerpt_indexed_or_higher, dream_synthesized)`.
+    pub fn host_artifact_stats(&self) -> Result<(usize, usize, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM host_artifacts", [], |r| r.get(0))?;
+        let indexed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM host_artifacts WHERE analyzed_stage >= 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let dreamed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM host_artifacts WHERE analyzed_stage >= 2",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((
+            total.max(0) as usize,
+            indexed.max(0) as usize,
+            dreamed.max(0) as usize,
+        ))
+    }
+}
+
+fn row_to_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostArtifactRecord> {
+    Ok(HostArtifactRecord {
+        path: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        domain: row.get(3)?,
+        mtime_unix: row.get(4)?,
+        size_bytes: row.get(5)?,
+        excerpt: row.get(6)?,
+        summary: row.get(7)?,
+        analyzed_stage: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
 }
 
 fn row_to_tool(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvolvableToolRecord> {
@@ -1314,7 +1590,10 @@ fn extract_query_terms(q_lower: &str) -> Vec<(String, f64)> {
         || q_lower.contains("我的项目")
         || q_lower.contains("主人");
     if asks_about_host {
-        for anchor in ["主人", "项目", "技术栈", "开发", "identity", "project", "host_habitat"] {
+        for anchor in [
+            "主人", "项目", "技术栈", "开发", "论文", "研究", "生物", "电镜",
+            "identity", "research", "project", "host_habitat",
+        ] {
             if seen.insert(anchor.to_string()) {
                 terms.push((anchor.to_string(), 1.35));
             }

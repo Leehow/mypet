@@ -234,8 +234,8 @@ async fn main() -> Result<()> {
                         let _ = tick_brain.nociceptor.audit_chronic_health();
                     }
                     LifecyclePhase::RemDreaming => {
-                        tracing::info!("Entered REM dream: scanning DreamForge candidates");
-                        let msg = "✨ 进入 REM 梦境：检查有没有常用脚本可以淬火打铁成 Wasm…";
+                        tracing::info!("Entered REM dream: upgrading hot sandbox tools & synthesizing host artifacts");
+                        let msg = "✨ 进入 REM 深度梦境：升级高频自研沙盒工具，并慢慢分析主人的论文与项目…";
                         tick_brain.set_activity(msg);
                         let _ = tick_body
                             .emit(KernelMessage::StreamEvent {
@@ -246,9 +246,17 @@ async fn main() -> Result<()> {
                                 provider: None,
                             })
                             .await;
-                        if let Ok(cands) = tick_memory.dreamforge_candidates(5) {
-                            tracing::info!(count = cands.len(), "DreamForge REM candidates queued");
-                        }
+                        let dream_b = tick_brain.clone();
+                        tokio::spawn(async move {
+                            match dream_b.run_rem_dream_study().await {
+                                Ok(out) => tracing::info!(
+                                    upgraded = out.tools_upgraded.len(),
+                                    synthesized = out.artifacts_synthesized,
+                                    "REM dream cycle completed"
+                                ),
+                                Err(e) => tracing::warn!(error = %e, "REM dream cycle failed"),
+                            }
+                        });
                     }
                     LifecyclePhase::IdleBored => {
                         let msg = "🫧 摸鱼发呆中，等会儿自己琢磨点新东西或逛逛外面世界~";
@@ -290,12 +298,21 @@ async fn main() -> Result<()> {
                 prev_phase = snap.lifecycle_phase;
             }
 
-            // Newborn Epistemic Curiosity (Self -> Family/Host -> External Web):
-            // High uncertainty drives gentle self/host discovery early even in ActiveWork;
-            // external web surfing only happens in IdleBored after Rings 1 & 2 are known!
+            // Weighted Epistemic Curiosity:
+            // - Self -> Host/Habitat discovery -> Weighted host artifact study (forging sandbox tools as needed!)
+            // - Independent high-entropy web foraging in IdleBored
             let ep = tick_brain.curiosity.evaluate_uncertainty();
-            if ep.self_uncertainty > 0.30 || ep.host_uncertainty > 0.30 || snap.lifecycle_phase == LifecyclePhase::IdleBored {
-                tick_brain.maybe_run_curiosity_step(None).await;
+            let (art_total, art_indexed, _) = tick_memory.host_artifact_stats().unwrap_or((0, 0, 0));
+            let has_unstudied_host = art_total == 0 || art_indexed < art_total;
+            if ep.self_uncertainty > 0.30
+                || ep.host_uncertainty > 0.30
+                || has_unstudied_host
+                || snap.lifecycle_phase == LifecyclePhase::IdleBored
+            {
+                let cb = tick_brain.clone();
+                tokio::spawn(async move {
+                    cb.maybe_run_curiosity_step(None).await;
+                });
             }
 
             // Proactive Human Warmth: when quiet/bored and awake, naturally reach out to chat!
@@ -417,6 +434,37 @@ async fn main() -> Result<()> {
                     let b = handler_brain.clone();
                     tokio::spawn(async move {
                         let _ = b.maybe_initiate_proactive_chat(true).await;
+                    });
+                }
+                OrganismEvent::Command(CommandAction::TriggerDreamAnalysis) => {
+                    let b = handler_brain.clone();
+                    let body_d = handler_body.clone();
+                    tokio::spawn(async move {
+                        match b.run_rem_dream_study().await {
+                            Ok(out) => {
+                                let text = if out.tools_upgraded.is_empty() {
+                                    out.dream_insight
+                                } else {
+                                    format!(
+                                        "🔧 梦里升级了工具：{}\n\n{}",
+                                        out.tools_upgraded.join("；"),
+                                        out.dream_insight
+                                    )
+                                };
+                                let _ = body_d
+                                    .emit(KernelMessage::AssistantMessage {
+                                        text,
+                                        mood: "dreaming_rem".to_string(),
+                                        somatic_tags: vec!["REM梦境深析".to_string()],
+                                        surf_url: None,
+                                        tool_trace: vec!["rem_dream_study".to_string()],
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "TriggerDreamAnalysis failed");
+                            }
+                        }
                     });
                 }
                 OrganismEvent::Command(CommandAction::TriggerSilentSurf { url }) => {

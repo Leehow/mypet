@@ -65,7 +65,9 @@ impl LimbSystem {
             self.forge.execute(req).await?
         } else if let Some(tool) = self.memory.get_tool_by_name(&name)? {
             match tool.active_tier.as_str() {
-                "compiled_wasm" | "draft_script" => self.forge.execute(req).await?,
+                "compiled_wasm" | "draft_script" | "upgraded_script" => {
+                    self.forge.execute(req).await?
+                }
                 _ => self.execute_harvester_checked(req).await?,
             }
         } else {

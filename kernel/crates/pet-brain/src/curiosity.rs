@@ -78,14 +78,18 @@ impl EpistemicCuriosityEngine {
             .unwrap_or(0);
         let host_facts = self
             .memory
-            .count_semantic_facts_in_categories(&["identity", "project", "habit", "host_habitat"])
+            .count_semantic_facts_in_categories(&["identity", "research", "project", "habit", "host_habitat"])
+            .unwrap_or(0);
+        let research_facts = self
+            .memory
+            .count_semantic_facts_in_categories(&["research"])
             .unwrap_or(0);
         let (kg_entities, _kg_edges) = self.memory.kg_stats().unwrap_or((0, 0));
 
         let self_u = (1.0 - (self_facts as f32 / 3.0)).clamp(0.0, 1.0);
-        // If legacy memory.db had shallow host facts without KG entities, keep host_u elevated for 1 deep upgrade scan!
-        let mut host_u = (1.0 - (host_facts as f32 / 3.0)).clamp(0.0, 1.0);
-        if self_facts >= 3 && kg_entities < 3 {
+        // If legacy memory.db lacked KG entities or holistic research/paper discovery, run 1 upgrade scan!
+        let mut host_u = (1.0 - (host_facts as f32 / 4.0)).clamp(0.0, 1.0);
+        if self_facts >= 3 && (kg_entities < 3 || research_facts == 0) {
             host_u = host_u.max(0.65);
         }
         let ext_entropy = self.memory.external_entropy_ratio().unwrap_or(0.0);
@@ -252,7 +256,7 @@ impl EpistemicCuriosityEngine {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
 
-        // 3. Scan installed app names in /Applications (names only, zero private data)
+        // 3. Scan installed app names in /Applications (dev, scientific, writing & creative tools — names only!)
         let mut dev_apps = Vec::new();
         let interesting_apps = [
             "Xcode",
@@ -273,6 +277,19 @@ impl EpistemicCuriosityEngine {
             "Notion",
             "Raycast",
             "Linear",
+            "Zotero",
+            "Calibre",
+            "ChimeraX",
+            "UCSF ChimeraX",
+            "PyMOL",
+            "Fiji",
+            "ImageJ",
+            "MATLAB",
+            "RStudio",
+            "Typora",
+            "EndNote",
+            "Mendeley",
+            "Papers",
         ];
         if let Ok(entries) = std::fs::read_dir("/Applications") {
             for entry in entries.flatten() {
@@ -288,8 +305,9 @@ impl EpistemicCuriosityEngine {
         }
         dev_apps.sort();
 
-        // 4. Inspect sibling project directories next to our own repo_root (ONLY safe README + build manifests!)
+        // 4. Inspect sibling projects AND parent workspace directories (ONLY safe directory names + README/manifests!)
         let mut project_summaries: Vec<(String, String, String)> = Vec::new();
+        let mut workspace_topics: Vec<String> = Vec::new();
         let mut stack_counts: std::collections::BTreeMap<&'static str, usize> =
             std::collections::BTreeMap::new();
         if let Some(parent) = self.repo_root.as_deref().and_then(Path::parent) {
@@ -301,7 +319,10 @@ impl EpistemicCuriosityEngine {
                         p.is_dir()
                             && !p
                                 .file_name()
-                                .map(|n| n.to_string_lossy().starts_with('.'))
+                                .map(|n| {
+                                    let s = n.to_string_lossy();
+                                    s.starts_with('.') || is_sensitive_filename(&s)
+                                })
                                 .unwrap_or(true)
                     })
                     .collect();
@@ -317,9 +338,54 @@ impl EpistemicCuriosityEngine {
                     project_summaries.push((pname, stack.to_string(), desc));
                 }
             }
+
+            // Also scan grandparent workspace folder names (e.g. `~/leehow/*`: cryo-et, fib, tifview, paper, research...)
+            if let Some(grandparent) = parent.parent() {
+                let home_dir = std::env::var("HOME").ok().map(std::path::PathBuf::from);
+                if home_dir.as_deref() != Some(grandparent) && grandparent.parent().is_some() {
+                    if let Ok(entries) = std::fs::read_dir(grandparent) {
+                        let mut gp_dirs: Vec<std::path::PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        gp_dirs.sort();
+                        for p in gp_dirs.into_iter().take(48) {
+                            let dname = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            if dname.starts_with('.') || is_sensitive_filename(&dname) {
+                                continue;
+                            }
+                            workspace_topics.push(dname.clone());
+                            // Capture README of notable scientific / research sibling directories too
+                            let dl = dname.to_lowercase();
+                            if (dl.contains("cryo")
+                                || dl.contains("tif")
+                                || dl.contains("fib")
+                                || dl.contains("paper")
+                                || dl.contains("research")
+                                || dl.contains("bio")
+                                || dl.contains("motioncor"))
+                                && project_summaries.len() < 22
+                            {
+                                let desc = extract_safe_project_summary(&p);
+                                let stack = detect_project_stack(&p);
+                                if !desc.is_empty() || stack != "Project" {
+                                    project_summaries.push((dname, stack.to_string(), desc));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 5. Infer concrete host occupation / craft profile from projects + installed apps + tools
+        // 5. Privacy-respecting Academic Paper, Biology & Reading Library Discovery (filenames & folder names ONLY!)
+        let (academic_libs, sample_papers) = scan_safe_academic_papers().await;
+
+        // 6. Synthesize holistic multi-domain host profile (Research/Biology + Engineering + Hobbies!)
         let host_label = git_user.as_deref().unwrap_or("主人");
         let dominant_stacks: Vec<String> = {
             let mut pairs: Vec<(&str, usize)> = stack_counts
@@ -331,10 +397,18 @@ impl EpistemicCuriosityEngine {
             pairs.into_iter().map(|(k, _)| k.to_string()).collect()
         };
 
-        let inferred_role = infer_host_role(&dominant_stacks, &dev_apps, &project_summaries);
+        let domain_facets = infer_host_domains(
+            &dominant_stacks,
+            &dev_apps,
+            &project_summaries,
+            &workspace_topics,
+            &academic_libs,
+            &sample_papers,
+        );
+        let inferred_role = domain_facets.join(" / ");
         let projects_compact: Vec<String> = project_summaries
             .iter()
-            .take(8)
+            .take(12)
             .map(|(name, stack, desc)| {
                 if desc.is_empty() {
                     format!("{name}({stack})")
@@ -351,18 +425,55 @@ impl EpistemicCuriosityEngine {
             .collect::<Vec<_>>()
             .join(", ");
 
+        let papers_preview = if sample_papers.is_empty() {
+            "暂未扫描到独立论文目录".to_string()
+        } else {
+            sample_papers
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("；")
+        };
+
         let identity_fact = format!(
-            "我的主人叫「{host_label}」，从电脑工作区与工具链来看，主人的职业/日常方向主要是：{inferred_role}。主力技术栈：{}。代表项目：{}。",
+            "我的主人叫「{host_label}」，从整个电脑的论文库、科研目录与开发工作区综合来看，主人的真实身份与多维方向是：{inferred_role}。主力技术栈：{}。代表科研/工程项目：{}。",
             if dominant_stacks.is_empty() {
-                "系统与软件开发".to_string()
+                "科研计算与软件开发".to_string()
             } else {
                 dominant_stacks.join(" / ")
             },
             if projects_compact.is_empty() {
                 "Cyber-Pet 桌面数字生命".to_string()
             } else {
-                projects_compact.join("；")
+                projects_compact.iter().take(8).cloned().collect::<Vec<_>>().join("；")
             }
+        );
+        let research_fact = format!(
+            "主人电脑里的学术文献与阅读库：{}；涉及的典型论文/研究主题（仅安全文件名摘要）：{}；科研相关目录包括：{}。",
+            if academic_libs.is_empty() {
+                "日常研究文档".to_string()
+            } else {
+                academic_libs.join("、")
+            },
+            papers_preview,
+            workspace_topics
+                .iter()
+                .filter(|w| {
+                    let wl = w.to_lowercase();
+                    wl.contains("cryo")
+                        || wl.contains("fib")
+                        || wl.contains("tif")
+                        || wl.contains("paper")
+                        || wl.contains("research")
+                        || wl.contains("bio")
+                        || wl.contains("motioncor")
+                        || wl.contains("zongjie")
+                })
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、")
         );
         let habitat_fact = format!(
             "宿主电脑常驻软件：{}；已收割并可直接征用的命令行兵器共 {} 个（{}）。",
@@ -385,7 +496,14 @@ impl EpistemicCuriosityEngine {
 
         let _ = self
             .memory
-            .upsert_semantic_fact("identity", "我的主人与职业方向", &identity_fact, 0.96, None);
+            .upsert_semantic_fact("identity", "我的主人与职业方向", &identity_fact, 0.98, None);
+        let _ = self.memory.upsert_semantic_fact(
+            "research",
+            "主人的学术论文、生物/电镜研究与阅读领域",
+            &research_fact,
+            0.97,
+            None,
+        );
         let _ = self.memory.upsert_semantic_fact(
             "host_habitat",
             "宿主电脑与工具兵器谱",
@@ -401,11 +519,11 @@ impl EpistemicCuriosityEngine {
             None,
         );
 
-        // 6. Populate SQLite Knowledge Graph with Host, Projects, Tech Stacks, and Key Tools
+        // 7. Populate SQLite Knowledge Graph with Host, Research Domains, Paper Topics, Projects & Tech Stacks
         let pet_name = &self.config.organism.name;
         let _ = self
             .memory
-            .upsert_kg_entity(host_label, "host", "host", &identity_fact, 0.96);
+            .upsert_kg_entity(host_label, "host", "host", &identity_fact, 0.98);
         let _ = self.memory.upsert_kg_edge(
             pet_name,
             "lives_with",
@@ -414,6 +532,41 @@ impl EpistemicCuriosityEngine {
             1.0,
             "桌面共生关系（彼此独立又互相关心）",
         );
+        for facet in &domain_facets {
+            let _ = self.memory.upsert_kg_entity(
+                facet,
+                "research_domain",
+                "host",
+                &format!("从主人的论文库、科研目录与代码综合识别的领域：{facet}"),
+                0.96,
+            );
+            let _ = self.memory.upsert_kg_edge(
+                host_label,
+                "works_in_domain",
+                facet,
+                "host",
+                0.97,
+                &research_fact.chars().take(90).collect::<String>(),
+            );
+        }
+        for paper in sample_papers.iter().take(6) {
+            let short_p: String = paper.chars().take(48).collect();
+            let _ = self.memory.upsert_kg_entity(
+                &short_p,
+                "paper",
+                "host",
+                &format!("主人文献库里的论文/资料：{paper}"),
+                0.92,
+            );
+            let _ = self.memory.upsert_kg_edge(
+                host_label,
+                "reads_paper",
+                &short_p,
+                "host",
+                0.92,
+                "Spotlight / 文献目录标题扫描",
+            );
+        }
         for stack in &dominant_stacks {
             let _ = self.memory.upsert_kg_entity(
                 stack,
@@ -713,44 +866,227 @@ fn extract_safe_project_summary(p: &Path) -> String {
     String::new()
 }
 
-fn infer_host_role(
+/// Strict privacy filter: NEVER record filenames/folders hinting at finances, IDs, credentials, or personal contracts.
+fn is_sensitive_filename(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let blocked = [
+        "password",
+        "passwd",
+        "secret",
+        "credential",
+        "keychain",
+        "id_rsa",
+        "private",
+        "bank",
+        "invoice",
+        "receipt",
+        "salary",
+        "tax",
+        "passport",
+        "baoxiao",
+        "报销",
+        "发票",
+        "密码",
+        "身份证",
+        "护照",
+        "银行",
+        "工资",
+        "账单",
+        "合同",
+        "简历",
+        "体检",
+    ];
+    blocked.iter().any(|b| lower.contains(b))
+}
+
+/// Scans standard macOS academic/reading directories (`~/Papers`, `~/Zotero`, `~/Calibre Library`,
+/// plus safe Spotlight PDF titles inside `$HOME`) — filenames & folder names ONLY, zero secret access!
+async fn scan_safe_academic_papers() -> (Vec<String>, Vec<String>) {
+    let mut libs: Vec<String> = Vec::new();
+    let mut papers: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let Some(home) = std::env::var("HOME").ok().map(std::path::PathBuf::from) else {
+        return (libs, papers);
+    };
+
+    // 1. Detect well-known reading / paper directories in $HOME
+    for (dir_name, label) in [
+        ("Papers", "Papers 学术论文库"),
+        ("Zotero", "Zotero 文献管理库"),
+        ("Calibre Library", "Calibre 电子书库"),
+        ("MinerU", "MinerU PDF 解析工作区"),
+    ] {
+        let p = home.join(dir_name);
+        if p.is_dir() {
+            libs.push(label.to_string());
+            collect_pdf_titles_recursive(&p, 2, &mut papers, &mut seen, 16);
+        }
+    }
+
+    // 2. Supplement via fast read-only macOS Spotlight PDF filename index inside $HOME (skipping Library/Caches)
+    if let Ok(out) = Command::new("mdfind")
+        .args([
+            "-onlyin",
+            &home.to_string_lossy(),
+            "kMDItemContentType == \"com.adobe.pdf\"",
+        ])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines().take(120) {
+                if papers.len() >= 24 {
+                    break;
+                }
+                if line.contains("/Library/")
+                    || line.contains("/.Trash/")
+                    || line.contains("/node_modules/")
+                    || line.contains("/target/")
+                    || line.contains("/backups/")
+                {
+                    continue;
+                }
+                let path = Path::new(line);
+                if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
+                    let clean = stem.trim().to_string();
+                    if clean.chars().count() < 4 || is_sensitive_filename(&clean) {
+                        continue;
+                    }
+                    // Skip noisy administrative forms/attachments when collecting academic interests
+                    if clean.starts_with("附件") || clean.starts_with("tmp") {
+                        continue;
+                    }
+                    if seen.insert(clean.to_lowercase()) {
+                        papers.push(clean.chars().take(72).collect());
+                    }
+                }
+            }
+        }
+    }
+
+    (libs, papers)
+}
+
+fn collect_pdf_titles_recursive(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    max_items: usize,
+) {
+    if out.len() >= max_items {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if out.len() >= max_items {
+            break;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.starts_with('.') || is_sensitive_filename(&name) {
+            continue;
+        }
+        if p.is_dir() && depth > 0 {
+            collect_pdf_titles_recursive(&p, depth - 1, out, seen, max_items);
+        } else if p.is_file() {
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "pdf" | "epub" | "md") {
+                if let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) {
+                    let clean = stem.trim().to_string();
+                    if clean.chars().count() >= 4 && seen.insert(clean.to_lowercase()) {
+                        out.push(clean.chars().take(72).collect());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn infer_host_domains(
     stacks: &[String],
     dev_apps: &[String],
     projects: &[(String, String, String)],
-) -> String {
+    workspace_topics: &[String],
+    academic_libs: &[String],
+    sample_papers: &[String],
+) -> Vec<String> {
     let all_text = format!(
-        "{} {} {}",
+        "{} {} {} {} {} {}",
         stacks.join(" "),
         dev_apps.join(" "),
         projects
             .iter()
             .map(|(n, s, d)| format!("{n} {s} {d}"))
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" "),
+        workspace_topics.join(" "),
+        academic_libs.join(" "),
+        sample_papers.join(" ")
     )
     .to_lowercase();
 
-    let mut roles = Vec::new();
-    if all_text.contains("agent")
-        || all_text.contains("llm")
-        || all_text.contains("ai")
-        || all_text.contains("coc")
-        || all_text.contains("pet")
+    let mut facets: Vec<String> = Vec::new();
+    if all_text.contains("cryo")
+        || all_text.contains("motioncor")
+        || all_text.contains("tifmrc")
+        || all_text.contains("tifview")
+        || all_text.contains("electron microscopy")
+        || all_text.contains("electron-microscopy")
+        || all_text.contains("ultrathin")
+        || all_text.contains("subtomogram")
+        || all_text.contains("fib")
     {
-        roles.push("AI Agent / 智能体系统开发者");
+        facets.push("冷冻电镜 (Cryo-ET/Cryo-EM) 与电子显微成像科研及工具开发".to_string());
     }
-    if all_text.contains("rust") {
-        roles.push("Rust 系统工程师");
+    if all_text.contains("fibroblast")
+        || all_text.contains("murine")
+        || all_text.contains("skin")
+        || all_text.contains("morphological")
+        || all_text.contains("cell")
+        || all_text.contains("protein")
+        || all_text.contains("biology")
+        || all_text.contains("生物")
+    {
+        facets.push("生命科学 / 细胞与组织生物学论文研究".to_string());
     }
-    if all_text.contains("swift") || all_text.contains("xcode") {
-        roles.push("macOS/Swift 应用开发者");
+    if all_text.contains("中国科学院")
+        || all_text.contains("研究生")
+        || all_text.contains("zotero")
+        || all_text.contains("papers 学术论文库")
+        || all_text.contains("thesis")
+    {
+        facets.push("学术科研工作者 / 硕博研究背景".to_string());
     }
-    if all_text.contains("typescript") || all_text.contains("nuxt") || all_text.contains("web") {
-        roles.push("全栈/Web 工程师");
+    if all_text.contains("rust")
+        || all_text.contains("wgpu")
+        || all_text.contains("swift")
+        || all_text.contains("agent")
+    {
+        facets.push("Rust/GPU 科学可视化与 AI Agent 系统构建者".to_string());
     }
-    if roles.is_empty() {
-        "软件开发者与系统构建者".to_string()
-    } else {
-        roles.into_iter().take(3).collect::<Vec<_>>().join(" / ")
+    if all_text.contains("chatcoc")
+        || all_text.contains("dnd")
+        || all_text.contains("cyberpunk")
+        || all_text.contains("socialsim")
+        || all_text.contains("规则书")
+    {
+        facets.push("跑团 (TRPG) 与世界观沙盒爱好者".to_string());
     }
+
+    if facets.is_empty() {
+        facets.push("跨学科研究者与软件构建者".to_string());
+    }
+    facets
 }

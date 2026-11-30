@@ -24,6 +24,10 @@ final class StemUdsClient: ObservableObject {
     @Published var lastNotice: String?
     /// Live conversational facial expression pushed by BrainEngine / Jev (e.g., grumpy_tired when teased!)
     @Published var liveReactionMood: String?
+    /// True when the user clicked the floating bubble to pin it open past the 8s auto-hide timer
+    @Published var isBubblePinned: Bool = false
+    /// True while the user's pointer is hovering over the floating bubble (pauses 8s auto-hide)
+    @Published var isBubbleHovered: Bool = false
 
     var onWindowSnapshotRequested: ((String, String?, String) -> Void)?
 
@@ -46,7 +50,7 @@ final class StemUdsClient: ObservableObject {
                 ?? (NSHomeDirectory() + "/.pet")
             self.socketPath = home + "/run/stem.sock"
         }
-        scheduleActivityFade(after: 7.0, expectedMessageId: "welcome")
+        scheduleBubbleAutoHide(after: 8.0, expectedMessageId: "welcome")
     }
 
     func start() {
@@ -64,7 +68,26 @@ final class StemUdsClient: ObservableObject {
 
     func dismissBubble() {
         activityAutoHideWork?.cancel()
+        isBubblePinned = false
+        isBubbleHovered = false
         activeBubble = nil
+    }
+
+    /// Hovering over the text bubble pauses the 8s auto-dismiss timer; leaving restarts 8s unless pinned.
+    func setBubbleHovered(_ hovering: Bool) {
+        isBubbleHovered = hovering
+        if hovering {
+            activityAutoHideWork?.cancel()
+        } else if !isBubblePinned, let cur = activeBubble, (cur.mode == .reply || cur.mode == .activity) {
+            scheduleBubbleAutoHide(after: 8.0, expectedMessageId: cur.messageId)
+        }
+    }
+
+    /// Clicking the text bubble pins it open until manually dismissed (`×`) or a new message arrives.
+    func pinBubble() {
+        guard activeBubble != nil else { return }
+        isBubblePinned = true
+        activityAutoHideWork?.cancel()
     }
 
     // MARK: - Outbound Shell -> Stem -> Kernel Actions
@@ -298,15 +321,18 @@ final class StemUdsClient: ObservableObject {
                     self.applyReactionMood(mood, durationSecs: 10.0)
                     // Ensure bubble shows final text if not already streamed
                     if self.activeBubble == nil || self.activeBubble?.mode == .thinking {
+                        let mid = "msg-\(UUID().uuidString)"
+                        self.isBubblePinned = false
                         self.activityAutoHideWork?.cancel()
                         self.activeBubble = FloatingBubbleState(
-                            messageId: "msg-\(UUID().uuidString)",
+                            messageId: mid,
                             mode: .reply,
                             thoughtText: self.activeBubble?.thoughtText,
                             contentText: text,
                             providerLabel: trace.first,
                             updatedAt: Date()
                         )
+                        self.scheduleBubbleAutoHide(after: 8.0, expectedMessageId: mid)
                     }
                 }
 
@@ -381,6 +407,7 @@ final class StemUdsClient: ObservableObject {
         switch kind {
         case "thinking_start":
             applyReactionMood(mood, durationSecs: 14.0)
+            isBubblePinned = false
             activityAutoHideWork?.cancel()
             activeBubble = FloatingBubbleState(
                 messageId: messageId,
@@ -399,6 +426,7 @@ final class StemUdsClient: ObservableObject {
                 cur.updatedAt = Date()
                 activeBubble = cur
             } else if activeBubble == nil || activeBubble?.mode != .streaming {
+                isBubblePinned = false
                 activityAutoHideWork?.cancel()
                 activeBubble = FloatingBubbleState(
                     messageId: messageId,
@@ -419,6 +447,7 @@ final class StemUdsClient: ObservableObject {
                 cur.updatedAt = Date()
                 activeBubble = cur
             } else {
+                isBubblePinned = false
                 activeBubble = FloatingBubbleState(
                     messageId: messageId,
                     mode: .streaming,
@@ -435,6 +464,7 @@ final class StemUdsClient: ObservableObject {
                 cur.mode = .reply
                 cur.updatedAt = Date()
                 activeBubble = cur
+                scheduleBubbleAutoHide(after: 8.0, expectedMessageId: messageId)
             }
 
         case "activity":
@@ -442,7 +472,8 @@ final class StemUdsClient: ObservableObject {
             if let cur = activeBubble, (cur.mode == .thinking || cur.mode == .streaming) {
                 return
             }
-            applyReactionMood(mood, durationSecs: 7.5)
+            applyReactionMood(mood, durationSecs: 8.0)
+            isBubblePinned = false
             activeBubble = FloatingBubbleState(
                 messageId: messageId,
                 mode: .activity,
@@ -451,19 +482,24 @@ final class StemUdsClient: ObservableObject {
                 providerLabel: provider,
                 updatedAt: Date()
             )
-            scheduleActivityFade(after: 7.5, expectedMessageId: messageId)
+            scheduleBubbleAutoHide(after: 8.0, expectedMessageId: messageId)
 
         default:
             break
         }
     }
 
-    private func scheduleActivityFade(after seconds: Double, expectedMessageId: String) {
+    private func scheduleBubbleAutoHide(after seconds: Double, expectedMessageId: String) {
         activityAutoHideWork?.cancel()
+        guard !isBubbleHovered && !isBubblePinned else { return }
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                if self?.activeBubble?.messageId == expectedMessageId && self?.activeBubble?.mode == .activity {
-                    self?.activeBubble = nil
+                guard let self = self else { return }
+                guard !self.isBubbleHovered && !self.isBubblePinned else { return }
+                if let cur = self.activeBubble,
+                   cur.messageId == expectedMessageId,
+                   (cur.mode == .reply || cur.mode == .activity) {
+                    self.activeBubble = nil
                 }
             }
         }

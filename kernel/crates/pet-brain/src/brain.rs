@@ -1,10 +1,11 @@
 use crate::curiosity::{CuriosityRing, EpistemicCuriosityEngine};
+use crate::dream_study::{DreamStudyEngine, RemDreamOutcome};
 use crate::jev::JevClient;
 use crate::llm::{ChatMessage, LlmClient, LlmStreamChunk};
 use crate::nociceptor::MetacognitiveNociceptor;
 use anyhow::Result;
 use pet_limbs::LimbSystem;
-use pet_memory::{KgEdge, MemoryStore, SemanticFact, WorkingMemory};
+use pet_memory::{HostArtifactRecord, KgEdge, MemoryStore, SemanticFact, WorkingMemory};
 use pet_spine::{
     BloodBlackboard, BodyBridge, CapabilityTicket, KernelMessage, LifecyclePhase, LimbCallRequest,
     ModulatorSnapshot, NeuralBus, OrganismEvent, PetConfig,
@@ -51,6 +52,7 @@ pub struct BrainEngine {
     jev: Arc<JevClient>,
     pub nociceptor: MetacognitiveNociceptor,
     pub curiosity: Arc<EpistemicCuriosityEngine>,
+    pub dream_study: Arc<DreamStudyEngine>,
     surf_stack: Arc<Mutex<PreemptibleSurfStack>>,
     surf_cancel: Arc<Mutex<Option<CancellationToken>>>,
     surf_seed_cursor: AtomicUsize,
@@ -59,6 +61,7 @@ pub struct BrainEngine {
     /// Suppresses autonomous idle surfing while the host is actively conversing
     host_active_until_unix: AtomicU64,
     last_curiosity_step_unix: AtomicU64,
+    curiosity_in_flight: AtomicBool,
     /// Proactive companionship initiative state (respectful adaptive backoff)
     last_host_interaction_unix: AtomicU64,
     last_proactive_chat_unix: AtomicU64,
@@ -104,6 +107,14 @@ impl BrainEngine {
             memory.clone(),
             limbs.clone(),
             body.clone(),
+            repo_root.clone(),
+        ));
+        let dream_study = Arc::new(DreamStudyEngine::new(
+            memory.clone(),
+            limbs.clone(),
+            body.clone(),
+            bus.clone(),
+            llm.clone(),
             repo_root,
         ));
         let now_boot = chrono::Utc::now().timestamp().max(0) as u64;
@@ -120,12 +131,14 @@ impl BrainEngine {
             jev,
             nociceptor,
             curiosity,
+            dream_study,
             surf_stack: Arc::new(Mutex::new(PreemptibleSurfStack::default())),
             surf_cancel: Arc::new(Mutex::new(None)),
             surf_seed_cursor: AtomicUsize::new(0),
             current_activity: Arc::new(StdRwLock::new("刚苏醒，在桌面上东张西望打量新世界~".to_string())),
             host_active_until_unix: AtomicU64::new(0),
             last_curiosity_step_unix: AtomicU64::new(0),
+            curiosity_in_flight: AtomicBool::new(false),
             last_host_interaction_unix: AtomicU64::new(now_boot),
             last_proactive_chat_unix: AtomicU64::new(now_boot),
             unanswered_proactive_count: AtomicUsize::new(0),
@@ -193,6 +206,8 @@ impl BrainEngine {
         let snap = self.blackboard.latest();
         let activity = self.current_activity();
         let (kg_ent, kg_edges) = self.memory.kg_stats().unwrap_or((0, 0));
+        let (art_total, art_indexed, art_dreamed) =
+            self.memory.host_artifact_stats().unwrap_or((0, 0, 0));
         let ext_pct = (self.memory.external_entropy_ratio().unwrap_or(0.0) * 100.0).round() as i32;
         let active_surf = self.surf_stack.lock().await.active_url.clone();
 
@@ -203,20 +218,72 @@ impl BrainEngine {
         };
 
         let mood_line = format!(
-            "心境：{} · 体力 {:.0}% · 独立熵值 {}% · 知识图谱 {}/{}",
+            "心境：{} · 体力 {:.0}% · 图谱 {}/{} · 精读 {}/{} (梦析 {}) · 独立熵 {}%",
             if snap.lovheim_affect.is_empty() {
                 "平静好奇"
             } else {
                 snap.lovheim_affect.as_str()
             },
             snap.stamina,
-            ext_pct,
             kg_ent,
-            kg_edges
+            kg_edges,
+            art_indexed,
+            art_total,
+            art_dreamed,
+            ext_pct
         );
 
         let bubble = format!("{headline}\n{mood_line}");
         self.emit_activity(bubble, Some(&snap.avatar_pose_hint)).await;
+    }
+
+    /// Runs a full REM sleep cycle: upgrades hot self-invented sandbox tools (replaying golden traces)
+    /// and slowly synthesizes indexed host papers/notes/projects into cross-domain dream insights!
+    pub async fn run_rem_dream_study(&self) -> Result<RemDreamOutcome> {
+        let host_label = self.resolve_host_label();
+        let (total, indexed, _) = self.memory.host_artifact_stats().unwrap_or((0, 0, 0));
+        if total == 0 {
+            let _ = self.dream_study.catalog_host_artifacts().await;
+        }
+        // If nothing is indexed yet for dreaming, study up to 2 highest-weight host artifacts first via sandbox tools!
+        if indexed == 0 {
+            let snap = self.blackboard.latest();
+            for _ in 0..2 {
+                if let Some(cand) = self.dream_study.pick_weighted_host_target(&snap) {
+                    let _ = self
+                        .dream_study
+                        .study_artifact_with_sandbox_tool(&cand.artifact, &host_label)
+                        .await;
+                }
+            }
+        }
+        self.set_activity("🌙 正在 REM 梦境里升级沙盒工具并慢慢分析你的论文与项目…");
+        let outcome = self.dream_study.run_rem_dream_cycle(&host_label).await?;
+        self.set_activity(format!(
+            "🌙 刚做完梦：深析了 {} 份资料{}",
+            outcome.artifacts_synthesized,
+            if outcome.tools_upgraded.is_empty() {
+                String::new()
+            } else {
+                format!("，升级了 {} 个自研工具", outcome.tools_upgraded.len())
+            }
+        ));
+        Ok(outcome)
+    }
+
+    fn resolve_host_label(&self) -> String {
+        if let Ok(facts) = self.memory.list_core_persona_facts(4) {
+            if let Some(id_fact) = facts.iter().find(|f| f.category == "identity") {
+                if let Some(after) = id_fact.content.split('「').nth(1) {
+                    if let Some(name) = after.split('」').next() {
+                        if !name.trim().is_empty() {
+                            return name.trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+        "主人".to_string()
     }
 
     pub fn reload_llm_config(&self, cfg: pet_spine::LlmConfig) -> crate::llm::ProviderReadiness {
@@ -364,7 +431,7 @@ impl BrainEngine {
         let mut surf_url: Option<String> = None;
 
         // 3. Retrieve Core Self/Host Persona + Hybrid Recalled Facts + 1-2 Hop Knowledge Graph Subgraph!
-        let core_facts = self.memory.list_core_persona_facts(10).unwrap_or_default();
+        let mut core_facts = self.memory.list_core_persona_facts(10).unwrap_or_default();
         let mut recalled_facts = self.memory.search_semantic_facts(prompt, 6).unwrap_or_default();
         // If user asks about themselves/projects and search returned sparse matches, ensure identity/project facts rank in recalled_facts too
         if triage.intent == "host_profile_query" {
@@ -377,6 +444,7 @@ impl BrainEngine {
             }
         }
         let kg_edges = self.memory.expand_kg_subgraph(prompt, 12).unwrap_or_default();
+        let matched_artifacts = self.memory.search_host_artifacts(prompt, 4).unwrap_or_default();
         let candidate_tools = self.memory.search_tools(prompt, 5).unwrap_or_default();
 
         let lower = prompt.to_lowercase();
@@ -448,6 +516,15 @@ impl BrainEngine {
                     .upsert_semantic_fact("preference", &subject, content, 1.0, None);
                 tool_trace.push("memory.upsert_semantic_fact".to_string());
             }
+        }
+
+        // On-demand host & papers re-exploration if host invites DaFeiYu to look more carefully!
+        if (lower.contains("再看看") || lower.contains("重新了解") || lower.contains("去看看"))
+            && (lower.contains("电脑") || lower.contains("论文") || lower.contains("了解我"))
+        {
+            let _ = self.curiosity.explore_host_and_habitat().await;
+            core_facts = self.memory.list_core_persona_facts(10).unwrap_or_default();
+            tool_trace.push("curiosity.explore_host_and_habitat".to_string());
         }
 
         // Direct URL browsing via built-in silent headless browser
@@ -598,6 +675,7 @@ impl BrainEngine {
             &core_facts,
             &recalled_facts,
             &kg_edges,
+            &matched_artifacts,
             if include_tools { &candidate_tools } else { &[] },
             triage.sycophancy_risk,
             ext_entropy,
@@ -920,6 +998,16 @@ impl BrainEngine {
         if now < self.host_active_until_unix.load(Ordering::SeqCst) {
             return;
         }
+        if self.curiosity_in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        struct FlagGuard<'a>(&'a AtomicBool);
+        impl Drop for FlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = FlagGuard(&self.curiosity_in_flight);
 
         let scores = self.curiosity.evaluate_uncertainty();
         match scores.next_ring {
@@ -940,17 +1028,59 @@ impl BrainEngine {
                     return;
                 }
                 self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
-                self.set_activity("正在悄悄探索新家：了解主人做什么项目和本机工具…");
+                self.set_activity("正在悄悄探索新家：了解主人的论文、科研方向、项目和本机工具…");
                 if let Ok(summary) = self.curiosity.explore_host_and_habitat().await {
+                    let _ = self.dream_study.catalog_host_artifacts().await;
                     self.set_activity(summary);
                 }
             }
             CuriosityRing::ExternalWorldWeb => {
                 let snap = self.blackboard.latest();
+                // Ensure host study queue is cataloged even on existing databases
+                let (art_total, art_indexed, _) =
+                    self.memory.host_artifact_stats().unwrap_or((0, 0, 0));
+                if art_total == 0 {
+                    let _ = self.dream_study.catalog_host_artifacts().await;
+                }
+
+                // Weighted Subjective Curiosity:
+                // When unstudied host papers/notes exist, DaFeiYu can gently study 1 item every ~75s even in ActiveWork
+                // (using self-forged sandbox tools in DreamForge!); once caught up, outside-world foraging runs in IdleBored!
+                let prev = self.last_curiosity_step_unix.load(Ordering::SeqCst);
+                if let Some(weighted_host) = self.dream_study.pick_weighted_host_target(&snap) {
+                    let study_cadence = if art_indexed < 6 { 45 } else { 120 };
+                    if now.saturating_sub(prev) < study_cadence {
+                        return;
+                    }
+                    self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
+                    let host_label = self.resolve_host_label();
+                    self.set_activity(format!(
+                        "📖 好奇心爆棚（权重 {:.2}），正用沙盒工具研究主人的「{}」…",
+                        weighted_host.total_weight,
+                        weighted_host.artifact.title.chars().take(20).collect::<String>()
+                    ));
+                    match self
+                        .dream_study
+                        .study_artifact_with_sandbox_tool(&weighted_host.artifact, &host_label)
+                        .await
+                    {
+                        Ok(out) => {
+                            self.set_activity(format!(
+                                "📖 刚用 `{}` 细读完「{}」，攒了新概念等做梦慢慢琢磨~",
+                                out.tool_used,
+                                out.artifact_title.chars().take(20).collect::<String>()
+                            ));
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "curiosity artifact study skipped");
+                        }
+                    }
+                    return;
+                }
+
                 if !matches!(snap.lifecycle_phase, LifecyclePhase::IdleBored) {
                     return;
                 }
-                let prev = self.last_curiosity_step_unix.load(Ordering::SeqCst);
                 let cadence = self.config.headless_browser.surf_interval_secs.max(180);
                 if now.saturating_sub(prev) < cadence {
                     return;
@@ -1440,6 +1570,7 @@ impl BrainEngine {
         core_facts: &[SemanticFact],
         recalled_facts: &[SemanticFact],
         kg_edges: &[KgEdge],
+        matched_artifacts: &[HostArtifactRecord],
         tools: &[pet_memory::EvolvableToolRecord],
         sycophancy_risk: f64,
         external_entropy_ratio: f32,
@@ -1483,6 +1614,28 @@ impl BrainEngine {
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
+        };
+
+        let artifacts_block = if matched_artifacts.is_empty() {
+            String::new()
+        } else {
+            let list = matched_artifacts
+                .iter()
+                .map(|a| {
+                    format!(
+                        "- 《{}》 [{}]: {}",
+                        a.title,
+                        a.domain,
+                        if !a.summary.is_empty() {
+                            a.summary.chars().take(180).collect::<String>()
+                        } else {
+                            a.excerpt.chars().take(180).collect::<String>()
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("\n【从主人论文/笔记索引里翻到的相关内容】\n{list}")
         };
 
         let tools_block = if tools.is_empty() {
@@ -1533,7 +1686,7 @@ impl BrainEngine {
              - 体感关键词: {:?}\n\
              【心里的长期记忆（自己、主人与独立兴趣）】\n{}\n\
              【当前话题补充记忆】\n{}\n\
-             【知识图谱关联】\n{}{tools_block}",
+             【知识图谱关联】\n{}{artifacts_block}{tools_block}",
             self.config.organism.name,
             self.config.organism.archetype,
             snap.lovheim_affect,

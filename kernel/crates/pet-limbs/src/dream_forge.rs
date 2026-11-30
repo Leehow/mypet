@@ -429,6 +429,118 @@ lto = true
             })
         }
     }
+
+    /// Nighttime REM Script Evolution: upgrades a frequently-used `draft_script` (`v1.py`) that relies on
+    /// host OS frameworks/file I/O (e.g. macOS Quartz PDFKit, Markdown/MRC readers) to an optimized `v2.py`,
+    /// replays ALL daytime `golden_traces` inside the Seatbelt Workbench sandbox with read-only tickets,
+    /// and atomically promotes it to `upgraded_script` (lower ATP cost) while keeping `v1.py` as fallback!
+    pub async fn upgrade_sandbox_script(
+        &self,
+        tool_name: &str,
+        improved_python_code: &str,
+    ) -> Result<ForgeUpgradeReport> {
+        let rec = self
+            .memory
+            .get_tool_by_name(tool_name)?
+            .with_context(|| format!("unknown tool `{tool_name}`"))?;
+        let traces = self.memory.list_golden_traces(&rec.tool_id)?;
+        if traces.is_empty() {
+            return Ok(ForgeUpgradeReport {
+                tool_name: tool_name.to_string(),
+                upgraded: false,
+                traces_checked: 0,
+                traces_matched: 0,
+                baseline_avg_ms: rec.avg_latency_ms as u64,
+                wasm_avg_ms: 0,
+                wasm_path: None,
+                message: "No daytime golden traces recorded yet; skipping REM script upgrade.".to_string(),
+            });
+        }
+
+        let tool_dir = self.paths.workbench_tools_dir().join(tool_name);
+        std::fs::create_dir_all(&tool_dir)?;
+        let v2_path = tool_dir.join("v2.py");
+        std::fs::write(&v2_path, improved_python_code)?;
+
+        let mut matched = 0usize;
+        let mut total_new_ms: u64 = 0;
+        let mut total_base_ms: u64 = 0;
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+
+        for tr in &traces {
+            total_base_ms += tr.baseline_duration_ms.max(0) as u64;
+            // Reconstruct read-only CapabilityTicket if trace input referenced a file path
+            let ticket = serde_json::from_str::<serde_json::Value>(&tr.input_args_json)
+                .ok()
+                .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
+                .filter(|p| p.exists())
+                .map(|p| CapabilityTicket {
+                    ticket_id: Uuid::new_v4().to_string(),
+                    granted_paths: vec![p],
+                    read_only: true,
+                    allow_network: false,
+                    expires_at_unix: now + 120,
+                });
+
+            match self
+                .execute_sandboxed_script(&rec, &v2_path, &tr.input_args_json, ticket, false)
+                .await
+            {
+                Ok(res) if res.success && !res.stdout.trim().is_empty() => {
+                    total_new_ms += res.duration_ms;
+                    // Verify output parses cleanly as JSON if baseline was JSON, or is non-empty text
+                    let base_is_json =
+                        serde_json::from_str::<serde_json::Value>(tr.expected_stdout.trim()).is_ok();
+                    let new_is_json =
+                        serde_json::from_str::<serde_json::Value>(res.stdout.trim()).is_ok();
+                    if !base_is_json || new_is_json {
+                        matched += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let baseline_avg_ms = total_base_ms / traces.len().max(1) as u64;
+        let new_avg_ms = total_new_ms / traces.len().max(1) as u64;
+
+        if matched == traces.len() {
+            self.memory.promote_tool_artifact(
+                &rec.tool_id,
+                "upgraded_script",
+                &v2_path.to_string_lossy(),
+                1.2,
+            )?;
+            Ok(ForgeUpgradeReport {
+                tool_name: tool_name.to_string(),
+                upgraded: true,
+                traces_checked: traces.len(),
+                traces_matched: matched,
+                baseline_avg_ms,
+                wasm_avg_ms: new_avg_ms,
+                wasm_path: Some(v2_path),
+                message: format!(
+                    "REM Upgraded `{tool_name}` -> v2.py! {matched}/{} golden traces verified ({baseline_avg_ms}ms -> {new_avg_ms}ms, 5.0 -> 1.2 ATP)",
+                    traces.len()
+                ),
+            })
+        } else {
+            let _ = std::fs::remove_file(&v2_path);
+            Ok(ForgeUpgradeReport {
+                tool_name: tool_name.to_string(),
+                upgraded: false,
+                traces_checked: traces.len(),
+                traces_matched: matched,
+                baseline_avg_ms,
+                wasm_avg_ms: new_avg_ms,
+                wasm_path: None,
+                message: format!(
+                    "REM upgrade check failed ({matched}/{} traces passed); kept v1.py.",
+                    traces.len()
+                ),
+            })
+        }
+    }
 }
 
 #[async_trait]

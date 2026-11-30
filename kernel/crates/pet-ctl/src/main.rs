@@ -117,6 +117,43 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            Some("artifacts") => {
+                let query = args[2..].join(" ");
+                let (total, indexed, dreamed) = store.host_artifact_stats()?;
+                let list = if query.trim().is_empty() {
+                    let mut all = store.list_host_artifacts_at_stage(2, 10)?;
+                    all.extend(store.list_host_artifacts_at_stage(1, 10)?);
+                    all.extend(store.list_host_artifacts_at_stage(0, 10)?);
+                    all
+                } else {
+                    store.search_host_artifacts(&query, 15)?
+                };
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "total": total,
+                            "indexed": indexed,
+                            "dream_synthesized": dreamed,
+                            "artifacts": list,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Host Artifacts: total={total} | indexed={indexed} | dream_synthesized={dreamed}"
+                    );
+                    for a in list {
+                        println!(
+                            "  [stage={} | {} | {}] {} — {}",
+                            a.analyzed_stage,
+                            a.kind,
+                            a.domain,
+                            a.title,
+                            a.summary.chars().take(72).collect::<String>()
+                        );
+                    }
+                }
+            }
             Some("cases") => {
                 let cases = store.list_evolution_cases(20)?;
                 if json_mode {
@@ -336,6 +373,21 @@ async fn main() -> Result<()> {
             )
             .await?;
             if let Some(msg) = wait_for_message(&mut stream, Duration::from_secs(30), |m| {
+                matches!(m, KernelMessage::AssistantMessage { .. })
+            })
+            .await?
+            {
+                print_kernel_msg(&msg, json_mode)?;
+            }
+        }
+
+        "dream" => {
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::TriggerDreamAnalysis),
+            )
+            .await?;
+            if let Some(msg) = wait_for_message(&mut stream, Duration::from_secs(90), |m| {
                 matches!(m, KernelMessage::AssistantMessage { .. })
             })
             .await?

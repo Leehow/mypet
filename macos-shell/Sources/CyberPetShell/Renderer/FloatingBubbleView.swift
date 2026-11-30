@@ -6,6 +6,9 @@ import SwiftUI
 /// - `.activity`: subtle translucent card showing what DaFeiYu is doing right now
 struct FloatingBubbleView: View {
     let bubble: FloatingBubbleState
+    var isPinned: Bool = false
+    var onHoverChanged: (Bool) -> Void = { _ in }
+    var onPinBubble: () -> Void = {}
     var onDismiss: () -> Void
 
     var body: some View {
@@ -30,6 +33,14 @@ struct FloatingBubbleView: View {
             }
         }
         .frame(maxWidth: 336, alignment: .trailing)
+        .onHover { hovering in
+            onHoverChanged(hovering)
+        }
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                onPinBubble()
+            }
+        )
     }
 
     // MARK: - 1. Dotted Thought Bubble (While Thinking + Live Fast-Model Summary)
@@ -106,6 +117,11 @@ struct FloatingBubbleView: View {
                         .foregroundStyle(Color(red: 0.22, green: 0.52, blue: 0.95))
                 }
                 Spacer(minLength: 8)
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(Color.blue.opacity(0.65))
+                }
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .bold))
