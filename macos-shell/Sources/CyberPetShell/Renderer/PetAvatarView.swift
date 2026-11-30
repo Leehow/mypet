@@ -108,44 +108,13 @@ struct PetAvatarView: View {
                 .allowsHitTesting(false)
             }
 
-            // Native AppKit Right-Click NSMenu catcher mounted OUTSIDE TimelineView -> zero flicker!
+            // Native AppKit Mouse/Drag/Click/Right-Click/Drop catcher mounted OUTSIDE TimelineView!
+            // Uses global screen coordinates (NSEvent.mouseLocation) + PetPanel drag lock -> buttery drag, zero flicker!
             RightClickMenuBridge(actions: contextActions)
                 .frame(width: petSize, height: petSize)
         }
         .frame(width: petSize, height: petSize)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            // Double-click DaFeiYu to open / toggle the sleek minimal glass input bar!
-            localState.triggerBounce(strength: 0.75)
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                isExpanded.toggle()
-            }
-        }
-        .onTapGesture(count: 1) {
-            // Single-click pops up what DaFeiYu is currently doing & feeling right now!
-            localState.triggerBounce(strength: 0.95)
-            client.sendCommand(["action": "query_current_status"])
-        }
-        .gesture(
-            DragGesture(minimumDistance: 5)
-                .onChanged { value in
-                    let dx = value.translation.width - localState.lastDragTranslation.width
-                    let dy = value.translation.height - localState.lastDragTranslation.height
-                    localState.lastDragTranslation = value.translation
-                    onDragWindowDelta(CGSize(width: dx, height: dy))
-                }
-                .onEnded { _ in
-                    localState.lastDragTranslation = .zero
-                }
-        )
-        .onDrop(of: [UTType.fileURL], isTargeted: $localState.isDropTargeted) { providers in
-            DragGrantReceiver.handleDroppedProviders(providers) { ticket, paths in
-                guard let tk = ticket, !paths.isEmpty else { return }
-                let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
-                client.sendUserPrompt("大肥鱼帮我看看拖给你的文件：\(names)", ticket: tk)
-            }
-            return true
-        }
     }
 
     private func resolveActiveEmotion() -> PetEmotion {

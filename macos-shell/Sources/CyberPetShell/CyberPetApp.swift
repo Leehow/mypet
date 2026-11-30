@@ -11,7 +11,10 @@ struct CyberPetShellApp: App {
             Button("显示/收起输入框") {
                 appDelegate.toggleBubble()
             }
-            Button("⚙ 设置与账号登录 (Grok / OpenCode)…") {
+            Button("🎯 重置大肥鱼位置") {
+                appDelegate.resetPetPosition()
+            }
+            Button("⚙ 设置与账号登录 (Grok / OpenCode / Jev)…") {
                 appDelegate.openSettingsWindow(isOnboarding: false)
             }
             Divider()
@@ -74,13 +77,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ghost = GhostCursorOverlayController(client: client)
         self.ghostOverlay = ghost
 
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let panelWidth: CGFloat = 390
         let panelHeight: CGFloat = 640
         // Keep generous clearance above macOS Dock so the minimal input capsule is never clipped!
         let origin = NSPoint(
-            x: screenFrame.maxX - panelWidth - 28,
-            y: screenFrame.minY + 92
+            x: screenFrame.maxX - panelWidth - 40,
+            y: screenFrame.minY + 120
         )
         let petPanel = PetPanel(contentRect: NSRect(origin: origin, size: NSSize(width: panelWidth, height: panelHeight)))
         petPanel.petDisplaySize = CGFloat(config.petSize)
@@ -103,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let contextActions = PetContextActions(
             onInspectActivity: { [weak self] in
-                self?.avatarLocalState.triggerBounce(strength: 0.9)
+                self?.avatarLocalState.triggerBounce(strength: 0.95)
                 self?.client.sendCommand(["action": "query_current_status"])
             },
             onPet: { [weak self] in
@@ -111,7 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 3.5)
                 self?.client.sendPetted(intensity: 0.9)
             },
-            onToggleInput: { [weak self] in self?.toggleBubble() },
+            onToggleInput: { [weak self] in
+                self?.avatarLocalState.triggerBounce(strength: 0.75)
+                self?.toggleBubble()
+            },
             onOpenSettings: { [weak self] in self?.openSettingsWindow(isOnboarding: false) },
             onSwitchModel: { [weak self] provider in
                 self?.client.sendCommand(["action": "switch_llm_provider", "provider": provider])
@@ -127,9 +133,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onSleep: { [weak self] in self?.client.sendCommand(["action": "trigger_sleep"]) },
             onWake: { [weak self] in self?.client.sendCommand(["action": "trigger_wake"]) },
             onOvertime: { [weak self] in self?.client.sendOvertime(hours: 1) },
+            onResetPosition: { [weak self] in self?.resetPetPosition() },
             onQuit: { NSApp.terminate(nil) },
             onMenuStateChanged: { [weak petPanel] isOpen in
                 petPanel?.contextMenuOpen = isOpen
+            },
+            onDropTargetedChanged: { [weak self] targeted in
+                Task { @MainActor in
+                    self?.avatarLocalState.isDropTargeted = targeted
+                }
+            },
+            onFilesDropped: { [weak self] ticket, paths in
+                let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
+                self?.client.sendUserPrompt("大肥鱼帮我看看拖给你的文件：\(names)", ticket: ticket)
             }
         )
 
@@ -215,6 +231,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
             expansionStore.isExpanded.toggle()
         }
+    }
+
+    func resetPetPosition() {
+        guard let p = panel else { return }
+        let vis = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        p.setFrameOrigin(NSPoint(
+            x: vis.maxX - p.frame.width - 40,
+            y: vis.minY + 120
+        ))
+        p.orderFrontRegardless()
     }
 
     func feed(_ item: String) {

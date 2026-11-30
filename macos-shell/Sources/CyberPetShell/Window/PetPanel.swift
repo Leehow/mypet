@@ -17,6 +17,15 @@ final class PetPanel: NSPanel {
             }
         }
     }
+    var isDraggingPet: Bool = false {
+        didSet {
+            if isDraggingPet {
+                self.ignoresMouseEvents = false
+            } else {
+                updateClickThroughForCurrentMouse()
+            }
+        }
+    }
     var hasFloatingBubble: Bool = false
     var hasSignOffCard: Bool = false
     var extrasDrawerOpen: Bool = false
@@ -56,6 +65,12 @@ final class PetPanel: NSPanel {
 
     override var canBecomeMain: Bool { false }
 
+    /// Allow the transparent 640px bubble headroom above DaFeiYu to extend past the top screen edge
+    /// so DaFeiYu herself can be dragged freely anywhere on the display (instead of getting trapped near the bottom!).
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     override func cancelOperation(_ sender: Any?) {
         if inputBarVisible {
             onDismissInputBar?()
@@ -88,7 +103,7 @@ final class PetPanel: NSPanel {
         localClickMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .keyDown]
         ) { [weak self] event in
-            guard let self = self, self.inputBarVisible, !self.contextMenuOpen else { return event }
+            guard let self = self, self.inputBarVisible, !self.contextMenuOpen, !self.isDraggingPet else { return event }
             if event.type == .keyDown && event.keyCode == 53 { // Escape
                 self.onDismissInputBar?()
                 return nil
@@ -110,7 +125,7 @@ final class PetPanel: NSPanel {
     }
 
     func updateClickThroughForCurrentMouse() {
-        if contextMenuOpen || hasSignOffCard {
+        if contextMenuOpen || hasSignOffCard || isDraggingPet {
             if self.ignoresMouseEvents {
                 self.ignoresMouseEvents = false
             }

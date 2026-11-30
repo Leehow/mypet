@@ -13,12 +13,18 @@ struct PetContextActions {
     var onSleep: () -> Void
     var onWake: () -> Void
     var onOvertime: () -> Void
+    var onResetPosition: () -> Void
     var onQuit: () -> Void
     var onMenuStateChanged: (Bool) -> Void
+    var onDropTargetedChanged: (Bool) -> Void
+    var onFilesDropped: (CapabilityTicket, [String]) -> Void
 }
 
-/// Zero-flicker native AppKit right-click NSMenu bridge mounted OUTSIDE TimelineView.
-/// Locks `PetPanel.contextMenuOpen = true` while open so pixel click-through NEVER interferes!
+/// Native AppKit interaction overlay mounted OUTSIDE TimelineView:
+/// - Smooth global-screen-coordinate window dragging (ZERO SwiftUI `.local` feedback jitter & locks `PetPanel.isDraggingPet`)
+/// - Crisp single-click (inspect current activity) vs double-click (toggle minimal input capsule)
+/// - Zero-flicker native AppKit right-click `NSMenu` (locks `PetPanel.contextMenuOpen`)
+/// - Native macOS Drag-to-Grant file drop (`CapabilityTicket`)
 struct RightClickMenuBridge: NSViewRepresentable {
     let actions: PetContextActions
 
@@ -39,18 +45,130 @@ struct RightClickMenuBridge: NSViewRepresentable {
     final class RightClickCatcherView: NSView {
         weak var coordinator: Coordinator?
 
-        override func hitTest(_ point: NSPoint) -> NSView? {
-            // Only intercept right-click events; let left-click, double-click, drag & file drops reach SwiftUI below!
-            if let event = NSApp.currentEvent, event.type == .rightMouseDown {
-                return self
+        private var dragStartMouseScreen: NSPoint = .zero
+        private var dragStartWindowOrigin: NSPoint = .zero
+        private var didDrag: Bool = false
+        private var singleClickWork: DispatchWorkItem?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            registerForDraggedTypes([.fileURL])
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            registerForDraggedTypes([.fileURL])
+        }
+
+        /// CRITICAL for `.nonactivatingPanel`: lets first click/drag start immediately without needing focus!
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            dragStartMouseScreen = NSEvent.mouseLocation
+            dragStartWindowOrigin = window?.frame.origin ?? .zero
+            didDrag = false
+            if let panel = window as? PetPanel {
+                panel.isDraggingPet = true
             }
-            return nil
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let win = window else { return }
+            let cur = NSEvent.mouseLocation
+            let dx = cur.x - dragStartMouseScreen.x
+            let dy = cur.y - dragStartMouseScreen.y
+            if !didDrag && hypot(dx, dy) >= 4.0 {
+                didDrag = true
+                singleClickWork?.cancel()
+            }
+            guard didDrag else { return }
+
+            var nextOrigin = NSPoint(
+                x: dragStartWindowOrigin.x + dx,
+                y: dragStartWindowOrigin.y + dy
+            )
+            // Keep DaFeiYu's sprite comfortably reachable inside the desktop bounding union across displays
+            let screensUnion = NSScreen.screens.reduce(NSRect.null) { $0.union($1.visibleFrame) }
+            if !screensUnion.isNull {
+                let petSize = (win as? PetPanel)?.petDisplaySize ?? 210
+                let minX = screensUnion.minX - (win.frame.width - petSize)
+                let maxX = screensUnion.maxX - petSize * 0.45
+                let minY = screensUnion.minY - 12
+                let maxY = screensUnion.maxY - petSize * 0.65
+                nextOrigin.x = min(max(nextOrigin.x, minX), maxX)
+                nextOrigin.y = min(max(nextOrigin.y, minY), maxY)
+            }
+            win.setFrameOrigin(nextOrigin)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            if let panel = window as? PetPanel {
+                panel.isDraggingPet = false
+            }
+            if didDrag {
+                didDrag = false
+                return
+            }
+
+            if event.clickCount >= 2 {
+                singleClickWork?.cancel()
+                singleClickWork = nil
+                coordinator?.actions.onToggleInput()
+            } else if event.clickCount == 1 {
+                singleClickWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.coordinator?.actions.onInspectActivity()
+                }
+                singleClickWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+            }
         }
 
         override func rightMouseDown(with event: NSEvent) {
             guard let coord = coordinator else { return }
             let menu = coord.buildMenu()
             NSMenu.popUpContextMenu(menu, with: event, for: self)
+        }
+
+        // MARK: - Native Drag-to-Grant File Drop
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            let hasFiles = sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+            if hasFiles {
+                coordinator?.actions.onDropTargetedChanged(true)
+                return .copy
+            }
+            return []
+        }
+
+        override func draggingExited(_ sender: NSDraggingInfo?) {
+            coordinator?.actions.onDropTargetedChanged(false)
+        }
+
+        override func draggingEnded(_ sender: NSDraggingInfo) {
+            coordinator?.actions.onDropTargetedChanged(false)
+        }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            coordinator?.actions.onDropTargetedChanged(false)
+            guard let urls = sender.draggingPasteboard.readObjects(
+                forClasses: [NSURL.self],
+                options: [.urlReadingFileURLsOnly: true]
+            ) as? [URL], !urls.isEmpty else {
+                return false
+            }
+            let paths = urls.map { $0.path }
+            let ticket = CapabilityTicket(
+                ticket_id: UUID().uuidString.lowercased(),
+                granted_paths: paths,
+                read_only: true,
+                allow_network: false,
+                expires_at_unix: UInt64(Date().timeIntervalSince1970) + 1800
+            )
+            coordinator?.actions.onFilesDropped(ticket, paths)
+            return true
         }
     }
 
@@ -113,6 +231,7 @@ struct RightClickMenuBridge: NSViewRepresentable {
             schedRoot.submenu = schedMenu
             menu.addItem(schedRoot)
 
+            menu.addItem(makeItem("🎯 重置大肥鱼位置", action: #selector(resetPos)))
             menu.addItem(.separator())
             menu.addItem(makeItem("退出大肥鱼", action: #selector(quitApp)))
             return menu
@@ -154,6 +273,7 @@ struct RightClickMenuBridge: NSViewRepresentable {
         @objc private func triggerSleep() { actions.onSleep() }
         @objc private func triggerWake() { actions.onWake() }
         @objc private func triggerOvertime() { actions.onOvertime() }
+        @objc private func resetPos() { actions.onResetPosition() }
         @objc private func quitApp() { actions.onQuit() }
     }
 }
