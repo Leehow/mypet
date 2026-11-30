@@ -118,6 +118,11 @@ async fn main() -> Result<()> {
     let working = Arc::new(Mutex::new(WorkingMemory::default()));
 
     let repo_root = resolve_repo_root(&config);
+    let sandbox_repo_guard = if repo_root.join("kernel/Cargo.toml").exists() {
+        Some(repo_root.clone())
+    } else {
+        None
+    };
     let cua_yield_flag = Arc::new(AtomicBool::new(false));
     let limbs = Arc::new(LimbSystem::new(
         paths.clone(),
@@ -125,7 +130,7 @@ async fn main() -> Result<()> {
         bus.clone(),
         body.clone(),
         config.headless_browser.clone(),
-        Some(repo_root.clone()),
+        sandbox_repo_guard,
         cua_yield_flag.clone(),
     )?);
 
@@ -408,6 +413,7 @@ async fn main() -> Result<()> {
                             somatic_tags: vec!["干饭开心".to_string()],
                             surf_url: None,
                             tool_trace: vec![format!("consumable:{item_id}")],
+                            image_paths: Vec::new(),
                         })
                         .await;
                 }
@@ -473,6 +479,7 @@ async fn main() -> Result<()> {
                                         somatic_tags: vec!["REM梦境深析".to_string()],
                                         surf_url: None,
                                         tool_trace: vec!["rem_dream_study".to_string()],
+                                        image_paths: Vec::new(),
                                     })
                                     .await;
                             }
@@ -524,6 +531,7 @@ async fn main() -> Result<()> {
                             somatic_tags: vec!["配置已更新".to_string()],
                             surf_url: None,
                             tool_trace: vec!["config.reload".to_string()],
+                            image_paths: Vec::new(),
                         })
                         .await;
                 }
@@ -555,6 +563,7 @@ async fn main() -> Result<()> {
                             somatic_tags: vec!["切换思考引擎".to_string()],
                             surf_url: None,
                             tool_trace: vec![format!("llm.switch:{provider}")],
+                            image_paths: Vec::new(),
                         })
                         .await;
                 }

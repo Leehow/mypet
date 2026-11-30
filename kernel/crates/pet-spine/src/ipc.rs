@@ -68,6 +68,8 @@ pub enum KernelMessage {
         somatic_tags: Vec<String>,
         surf_url: Option<String>,
         tool_trace: Vec<String>,
+        #[serde(default)]
+        image_paths: Vec<String>,
     },
     /// Real-time SSE streaming & live thought/activity bubble events pushed from kernel to shell.
     StreamEvent {

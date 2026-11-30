@@ -526,9 +526,13 @@ fn print_kernel_msg(msg: &KernelMessage, json_mode: bool) -> Result<()> {
             text,
             mood,
             tool_trace,
+            image_paths,
             ..
         } => {
             println!("[{mood}] {text}");
+            if !image_paths.is_empty() {
+                println!("  images ({}): {}", image_paths.len(), image_paths.join(", "));
+            }
             if !tool_trace.is_empty() {
                 println!("  trace: {}", tool_trace.join(" · "));
             }

@@ -676,8 +676,11 @@ impl BrainEngine {
             tool_trace.push("curiosity.explore_host_and_habitat".to_string());
         }
 
-        // Direct URL browsing via built-in silent headless browser
-        if let Some(url) = extract_first_url(prompt) {
+        // Direct URL browsing via built-in silent headless browser (skip if prompt is a computer/script task like QR code gen!)
+        if let Some(url) = (!ComputerTaskEngine::should_handle_as_computer_task(prompt))
+            .then(|| extract_first_url(prompt))
+            .flatten()
+        {
             let _ = self
                 .body
                 .emit(KernelMessage::StreamEvent {
@@ -816,11 +819,25 @@ impl BrainEngine {
             }
         }
 
-        // Adaptive Computer-Use (Desktop CUA + Self-Discovery Friction Pivot -> Seatbelt Sandbox Script!)
+        // Adaptive Computer-Use (Desktop CUA + Self-Discovery Friction Pivot -> Seatbelt Sandbox Script + PDF/PPT Figure Extractor!)
         if ComputerTaskEngine::should_handle_as_computer_task(prompt) {
+            let mut act_hint = self.last_shown_bubble().unwrap_or_default();
+            for act in self.recent_real_activities(4) {
+                act_hint.push(' ');
+                act_hint.push_str(&act.summary);
+                act_hint.push(' ');
+                act_hint.push_str(&act.detail);
+            }
             match self
                 .computer_task
-                .execute_task(prompt, &msg_id, &snap, ticket.clone())
+                .execute_task_with_context(
+                    prompt,
+                    &msg_id,
+                    &snap,
+                    ticket.clone(),
+                    &prior_dialog,
+                    &act_hint,
+                )
                 .await
             {
                 Ok(outcome) => {
@@ -850,12 +867,13 @@ impl BrainEngine {
                     let mut snap_task = snap.clone();
                     snap_task.avatar_pose_hint = outcome.expression_id;
                     return self
-                        .stream_and_finalize(
+                        .stream_and_finalize_with_images(
                             &msg_id,
                             outcome.user_reply,
                             &snap_task,
                             surf_url,
                             tool_trace,
+                            outcome.extracted_images,
                             total_stamina_burned,
                             retries,
                             true,
@@ -1121,6 +1139,33 @@ impl BrainEngine {
         retries: usize,
         emit_text_chunk: bool,
     ) -> Result<BrainReply> {
+        self.stream_and_finalize_with_images(
+            msg_id,
+            text,
+            snap,
+            surf_url,
+            tool_trace,
+            Vec::new(),
+            stamina_burned,
+            retries,
+            emit_text_chunk,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_and_finalize_with_images(
+        &self,
+        msg_id: &str,
+        text: String,
+        snap: &ModulatorSnapshot,
+        surf_url: Option<String>,
+        tool_trace: Vec<String>,
+        image_paths: Vec<String>,
+        stamina_burned: f32,
+        retries: usize,
+        emit_text_chunk: bool,
+    ) -> Result<BrainReply> {
         if emit_text_chunk {
             let _ = self
                 .body
@@ -1177,6 +1222,7 @@ impl BrainEngine {
                 somatic_tags: reply.somatic_tags.clone(),
                 surf_url,
                 tool_trace,
+                image_paths,
             })
             .await;
 
@@ -1802,6 +1848,7 @@ impl BrainEngine {
                 somatic_tags: snap.somatic_tags,
                 surf_url: None,
                 tool_trace: vec!["proactive_companion".to_string()],
+                image_paths: Vec::new(),
             })
             .await;
 
@@ -2013,7 +2060,7 @@ impl BrainEngine {
              - 说话一定要像熟络的朋友/桌面小室友微信聊天：自然、生活化、有温度、有情绪起伏。\n\
              - {pace_guidance}\n\
              - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
-             - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、查查网页啥的”，而不是列功能表。\n\
+             - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、查查网页、把论文或 PPT 里的图扒出来直接发给你看啥的”，而不是列功能表。\n\
              【你此刻实时瞥见的主人桌面状态（经隐私防火墙过滤 — 主人问“我在做什么/看看我的当前页面/我的PPT”时，请全面结合这里列出的「前台窗口」「同屏可见窗口」「同屏大窗口OCR」以及「实时 PowerPoint 直读」如实回答，不要只看第一个窗口就说“没看到PPT”！若只有 L0 应用级请诚实说明仅看到了软件名，绝不编造屏幕文字！）】\n\
              {desktop_block}\n\
              【你此刻/刚刚真实在做的事（绝对事实账本 — 当主人问“你在干嘛/刚在做什么/在看啥”时必须严格按这里如实回答，严禁编造或把旧记忆里的维基/鲸歌当成刚才在做的事！）】\n\

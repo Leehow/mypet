@@ -147,6 +147,43 @@ struct ChatLogEntry: Identifiable, Equatable, Codable {
     let surfUrl: String?
     let toolTrace: [String]
     let timestamp: Date
+    var imagePaths: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, isUser, text, mood, surfUrl, toolTrace, timestamp, imagePaths
+    }
+
+    init(
+        id: UUID = UUID(),
+        isUser: Bool,
+        text: String,
+        mood: String,
+        surfUrl: String?,
+        toolTrace: [String],
+        timestamp: Date,
+        imagePaths: [String] = []
+    ) {
+        self.id = id
+        self.isUser = isUser
+        self.text = text
+        self.mood = mood
+        self.surfUrl = surfUrl
+        self.toolTrace = toolTrace
+        self.timestamp = timestamp
+        self.imagePaths = imagePaths
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.isUser = try c.decode(Bool.self, forKey: .isUser)
+        self.text = try c.decode(String.self, forKey: .text)
+        self.mood = try c.decode(String.self, forKey: .mood)
+        self.surfUrl = try c.decodeIfPresent(String.self, forKey: .surfUrl)
+        self.toolTrace = try c.decodeIfPresent([String].self, forKey: .toolTrace) ?? []
+        self.timestamp = try c.decode(Date.self, forKey: .timestamp)
+        self.imagePaths = try c.decodeIfPresent([String].self, forKey: .imagePaths) ?? []
+    }
 }
 
 struct SurfingStatus: Equatable {
@@ -192,4 +229,6 @@ struct FloatingBubbleState: Equatable {
     /// True for replies to host-initiated conversation (stays open until user starts typing or clicks elsewhere);
     /// false for DaFeiYu's self-initiated popups (activity whispers, proactive nudges, welcome) which auto-hide right away.
     var stayUntilUserLeaves: Bool = false
+    /// Optional local PNG/JPG paths extracted from PDF/PPTX documents to show inline as clickable thumbnails!
+    var imagePaths: [String] = []
 }

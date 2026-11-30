@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Sleek, modern floating Thought & Live SSE Speech Bubble positioned cleanly above DaFeiYu's head:
@@ -141,8 +142,12 @@ struct FloatingBubbleView: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 240)
+            .frame(maxHeight: bubble.imagePaths.isEmpty ? 240 : 155)
             .fixedSize(horizontal: false, vertical: true)
+
+            if !bubble.imagePaths.isEmpty {
+                ExtractedImageStripView(imagePaths: bubble.imagePaths, compact: true)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -380,5 +385,110 @@ private struct BubbleTriangle: Shape {
         p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
         p.closeSubpath()
         return p
+    }
+}
+
+/// Interactive horizontal thumbnail gallery for PDF/PPTX figures extracted inside Seatbelt sandbox.
+/// Click any thumbnail to open full-res in macOS Preview, or click "打开文件夹" to reveal all in Finder!
+struct ExtractedImageStripView: View {
+    let imagePaths: [String]
+    var compact: Bool = true
+
+    private var existingPaths: [String] {
+        imagePaths.filter { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    var body: some View {
+        let valid = existingPaths
+        if !valid.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    HStack(spacing: 8) {
+                        ForEach(valid, id: \.self) { path in
+                            thumbnailButton(path: path)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color(red: 0.22, green: 0.52, blue: 0.94))
+                    Text("已提取 \(valid.count) 张图 · 点击放大")
+                        .font(.system(size: 10, design: .rounded))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button {
+                        if let first = valid.first {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: first)])
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 9.5))
+                            Text("打开文件夹")
+                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color(red: 0.16, green: 0.46, blue: 0.90))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func thumbnailButton(path: String) -> some View {
+        let thumbW: CGFloat = compact ? 124 : 162
+        let thumbH: CGFloat = compact ? 90 : 114
+        let label = prettyLabel(for: path)
+        Button {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        } label: {
+            ZStack(alignment: .bottomLeading) {
+                if let img = NSImage(contentsOfFile: path) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: thumbW, height: thumbH)
+                        .background(Color.white)
+                } else {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.secondary.opacity(0.12))
+                        .frame(width: thumbW, height: thumbH)
+                        .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                }
+                Text(label)
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .padding(4)
+            }
+            .frame(width: thumbW, height: thumbH)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.blue.opacity(0.28), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.08), radius: 3, y: 1)
+        }
+        .buttonStyle(.plain)
+        .help("点击用「预览」打开原图：\(URL(fileURLWithPath: path).lastPathComponent)")
+    }
+
+    private func prettyLabel(for path: String) -> String {
+        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        return stem
+            .replacingOccurrences(of: "_composite", with: "")
+            .replacingOccurrences(of: "_", with: " ")
     }
 }

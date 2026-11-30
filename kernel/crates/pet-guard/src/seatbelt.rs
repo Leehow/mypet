@@ -93,6 +93,10 @@ pub fn generate_workbench_profile(cfg: &WorkbenchSandboxConfig) -> String {
         "(deny file-write* (subpath \"/Users\"))".to_string(),
         format!("(allow file-read* file-write* (subpath \"{}\"))", sbpl_escape(&cfg.run_dir)),
         format!("(allow file-read* file-write* (subpath \"{}\"))", sbpl_escape(&cfg.paths.workbench_tools_dir())),
+        format!(
+            "(allow file-read* (subpath \"{}\"))",
+            sbpl_escape(&cfg.paths.workbench_runs_dir().parent().unwrap_or(&cfg.paths.root).join("venv"))
+        ),
         "(allow file-read* file-write* (subpath \"/tmp\"))".to_string(),
         "(allow file-read* file-write* (subpath \"/private/tmp\"))".to_string(),
         // Block physical HID/GUI event synthesis from scripts
@@ -100,10 +104,19 @@ pub fn generate_workbench_profile(cfg: &WorkbenchSandboxConfig) -> String {
     ];
 
     if let Some(repo) = &cfg.repo_root {
-        lines.push(format!(
-            "(deny file-read* file-write* (subpath \"{}\"))",
-            sbpl_escape(repo)
-        ));
+        let canon = canonicalize_for_seatbelt(repo);
+        // Guard against macOS `.app` LaunchServices `cwd = "/"` accidentally denying the entire filesystem!
+        let is_broad_system_dir = canon == Path::new("/")
+            || canon == Path::new("/Users")
+            || canon == Path::new("/Applications")
+            || canon == home
+            || canon.components().count() < 3;
+        if !is_broad_system_dir {
+            lines.push(format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                sbpl_escape(&canon)
+            ));
+        }
     }
 
     if let Some(ticket) = &cfg.ticket {
@@ -119,6 +132,60 @@ pub fn generate_workbench_profile(cfg: &WorkbenchSandboxConfig) -> String {
 
     if !cfg.allow_network {
         lines.push("(deny network-outbound)".to_string());
+    }
+
+    lines.join("\n")
+}
+
+/// Generates a dedicated macOS Seatbelt (SBPL) policy for Phase-A isolated Python package installation:
+/// - Allows outbound HTTPS (for `uv pip install` / `pip install` from PyPI)
+/// - Writes are STRICTLY confined to `<PET_HOME>/workbench/venv`, `<PET_HOME>/workbench/uv-cache`, and `/tmp`
+/// - Completely seals off host personal files (`Desktop`, `Documents`, `Downloads`, `Papers`, `Zotero`,
+///   Keychains, SSH, Chrome) AND `~/.pet/live` / `~/.pet/run` so package installers can NEVER touch or
+///   exfiltrate user data or pet credentials!
+pub fn generate_pkg_install_profile(
+    paths: &PetPaths,
+    venv_dir: &Path,
+    cache_dir: &Path,
+    repo_root: Option<&Path>,
+) -> String {
+    let home = home_dir();
+    let mut lines = vec![
+        "(version 1)".to_string(),
+        "(allow default)".to_string(),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&paths.live_dir())),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&paths.run_dir())),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&paths.crucible_dir())),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join("Library/Keychains"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join(".ssh"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join(".aws"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join("Library/Application Support/Google/Chrome"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join("Desktop"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join("Documents"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join("Downloads"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join("Papers"))),
+        format!("(deny file-read* file-write* (subpath \"{}\"))", sbpl_escape(&home.join("Zotero"))),
+        "(deny file-write* (subpath \"/Users\"))".to_string(),
+        format!("(allow file-read* file-write* (subpath \"{}\"))", sbpl_escape(venv_dir)),
+        format!("(allow file-read* file-write* (subpath \"{}\"))", sbpl_escape(cache_dir)),
+        "(allow file-read* file-write* (subpath \"/tmp\"))".to_string(),
+        "(allow file-read* file-write* (subpath \"/private/tmp\"))".to_string(),
+        "(deny iokit-open (iokit-user-client-class \"IOHIDSystem\"))".to_string(),
+    ];
+
+    if let Some(repo) = repo_root {
+        let canon = canonicalize_for_seatbelt(repo);
+        let is_broad = canon == Path::new("/")
+            || canon == Path::new("/Users")
+            || canon == Path::new("/Applications")
+            || canon == home
+            || canon.components().count() < 3;
+        if !is_broad {
+            lines.push(format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                sbpl_escape(&canon)
+            ));
+        }
     }
 
     lines.join("\n")

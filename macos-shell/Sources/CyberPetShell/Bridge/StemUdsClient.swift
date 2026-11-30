@@ -361,6 +361,7 @@ final class StemUdsClient: ObservableObject {
                 let mood = msg["mood"] as? String ?? "active_happy"
                 let surfUrl = msg["surf_url"] as? String
                 let trace = msg["tool_trace"] as? [String] ?? []
+                let imagePaths = msg["image_paths"] as? [String] ?? []
                 let isBackgroundMsg = trace.contains("autonomous_headless_surf") || trace.contains("proactive_companion")
                 // Strictly keep ONLY real host <-> DaFeiYu chat turns in chat history (exclude background self-actions, config/feed notices!)
                 let isSelfActivityOrSystem = trace.contains(where: { t in
@@ -378,7 +379,8 @@ final class StemUdsClient: ObservableObject {
                             mood: mood,
                             surfUrl: surfUrl,
                             toolTrace: trace,
-                            timestamp: Date()
+                            timestamp: Date(),
+                            imagePaths: imagePaths
                         ))
                     }
                     // Never let a background surf/proactive event overwrite an active user conversation!
@@ -387,7 +389,7 @@ final class StemUdsClient: ObservableObject {
                         return
                     }
                     self.applyReactionMood(mood, durationSecs: 14.0)
-                    // Ensure bubble shows final text if not already streamed
+                    // Ensure bubble shows final text AND any extracted image thumbnails even if text already streamed!
                     if self.activeBubble == nil || self.activeBubble?.mode == .thinking {
                         let mid = "msg-\(UUID().uuidString)"
                         let isHostReply = !isBackgroundMsg && !isSelfActivityOrSystem
@@ -400,7 +402,8 @@ final class StemUdsClient: ObservableObject {
                             contentText: text,
                             providerLabel: trace.first,
                             updatedAt: Date(),
-                            stayUntilUserLeaves: isHostReply
+                            stayUntilUserLeaves: isHostReply,
+                            imagePaths: imagePaths
                         )
                         if isHostReply {
                             // Host-initiated reply stays visible until user starts typing or clicks elsewhere!
@@ -409,6 +412,10 @@ final class StemUdsClient: ObservableObject {
                             self.isBubbleCountdownArmed = true
                             self.scheduleBubbleAutoHide(after: self.bubbleAutoHideSecs, expectedMessageId: mid)
                         }
+                    } else if !imagePaths.isEmpty, var cur = self.activeBubble {
+                        cur.imagePaths = imagePaths
+                        cur.updatedAt = Date()
+                        self.activeBubble = cur
                     }
                 }
 

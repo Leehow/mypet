@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use pet_guard::{generate_workbench_profile, run_in_sandbox, WorkbenchSandboxConfig};
+use pet_guard::{
+    generate_pkg_install_profile, generate_workbench_profile, run_in_sandbox, WorkbenchSandboxConfig,
+};
 use pet_memory::{EvolvableToolRecord, MemoryStore};
 use pet_spine::{CapabilityTicket, LimbCallRequest, LimbCallResult, LimbCapability, LimbRiskLevel, PetPaths};
 use serde::{Deserialize, Serialize};
@@ -57,6 +59,10 @@ impl DreamForge {
             repo_root,
             wasm_engine,
         })
+    }
+
+    pub fn paths(&self) -> &PetPaths {
+        &self.paths
     }
 
     /// Registers a daytime draft Python/Shell script tool in `~/.pet/workbench/tools/<name>/`.
@@ -205,44 +211,86 @@ impl DreamForge {
         let profile = generate_workbench_profile(&sb_cfg);
 
         let is_python = script_path.extension().and_then(|s| s.to_str()) == Some("py");
-        let (program, args) = if is_python {
-            // Prefer python3 directly for instant sandboxed execution (or uv if script has PEP 723 metadata)
+        let mut auto_installed: Vec<String> = Vec::new();
+        let mut program = if is_python {
             let script_body = std::fs::read_to_string(script_path).unwrap_or_default();
-            if script_body.contains("# /// script") {
-                (
-                    "uv".to_string(),
-                    vec![
-                        "run".to_string(),
-                        "--script".to_string(),
-                        script_path.to_string_lossy().to_string(),
-                        input_json.to_string(),
-                    ],
-                )
+            let declared_deps = parse_pep723_dependencies(&script_body);
+            if !declared_deps.is_empty() {
+                if let Ok(installed) = self.install_workbench_packages(&declared_deps).await {
+                    auto_installed.extend(installed);
+                }
+            }
+            let venv_py = self.workbench_venv_dir().join("bin/python");
+            if venv_py.exists() {
+                venv_py.to_string_lossy().to_string()
             } else {
-                (
-                    "python3".to_string(),
-                    vec![
-                        script_path.to_string_lossy().to_string(),
-                        input_json.to_string(),
-                    ],
-                )
+                resolve_best_python3()
             }
         } else {
-            (
-                "/bin/bash".to_string(),
-                vec![
-                    script_path.to_string_lossy().to_string(),
-                    input_json.to_string(),
-                ],
-            )
+            "/bin/bash".to_string()
         };
 
+        let args = vec![
+            script_path.to_string_lossy().to_string(),
+            input_json.to_string(),
+        ];
+
+        let home_env = std::env::var("HOME").unwrap_or_default();
+        let rich_path = format!(
+            "{home_env}/.local/bin:/opt/miniconda3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
         let env = vec![
             ("PET_INPUT_JSON".to_string(), input_json.to_string()),
             ("PET_OUT_DIR".to_string(), run_dir.to_string_lossy().to_string()),
+            ("PATH".to_string(), rich_path),
         ];
 
-        let out = run_in_sandbox(&profile, &program, &args, &run_dir, &env, false).await?;
+        // Phase B: Run inside strict offline Seatbelt Workbench; if a Python library is missing
+        // (`ModuleNotFoundError`), auto-provision it in Phase A (isolated `<workbench>/venv`,
+        // host user files completely sealed!) and immediately retry offline (up to 2 packages)!
+        let mut out = run_in_sandbox(&profile, &program, &args, &run_dir, &env, false).await?;
+        if is_python && out.exit_code != 0 {
+            let mut attempted: Vec<String> = Vec::new();
+            for _attempt in 0..2 {
+                let Some(missing_mod) = extract_missing_python_module(&out.stderr) else {
+                    break;
+                };
+                let pkg = map_import_to_pypi_package(&missing_mod);
+                if attempted.contains(&pkg) || !is_safe_pypi_package_spec(&pkg) {
+                    break;
+                }
+                attempted.push(pkg.clone());
+                tracing::info!(
+                    tool = %rec.name,
+                    missing_module = %missing_mod,
+                    pypi_pkg = %pkg,
+                    "DreamForge auto-installing missing Python dependency into isolated workbench venv"
+                );
+                match self.install_workbench_packages(&[pkg.clone()]).await {
+                    Ok(installed) => {
+                        auto_installed.extend(installed);
+                        let venv_py = self.workbench_venv_dir().join("bin/python");
+                        if venv_py.exists() {
+                            program = venv_py.to_string_lossy().to_string();
+                        }
+                        out = run_in_sandbox(&profile, &program, &args, &run_dir, &env, false).await?;
+                        if out.exit_code == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            pkg = %pkg,
+                            error = %e,
+                            "DreamForge isolated venv auto-install failed"
+                        );
+                        out.stderr.push_str(&format!("\n[auto_install_failed:{pkg}] {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+
         let success = out.exit_code == 0;
         let artifacts_hash = hash_directory_outputs(&run_dir).ok().flatten();
 
@@ -260,8 +308,14 @@ impl DreamForge {
             );
         }
 
+        let limb_label = if auto_installed.is_empty() {
+            "dream_forge_script".to_string()
+        } else {
+            format!("dream_forge_script[+{}]", auto_installed.join(","))
+        };
+
         Ok(LimbCallResult {
-            limb_name: "dream_forge_script".to_string(),
+            limb_name: limb_label,
             tool_name: rec.name.clone(),
             success,
             stdout: out.stdout,
@@ -271,6 +325,178 @@ impl DreamForge {
             requires_sign_off: false,
             artifacts_hash,
         })
+    }
+
+    pub fn workbench_venv_dir(&self) -> PathBuf {
+        self.paths
+            .workbench_runs_dir()
+            .parent()
+            .unwrap_or(&self.paths.root)
+            .join("venv")
+    }
+
+    fn workbench_uv_cache_dir(&self) -> PathBuf {
+        self.paths
+            .workbench_runs_dir()
+            .parent()
+            .unwrap_or(&self.paths.root)
+            .join("uv-cache")
+    }
+
+    /// Creates `<PET_HOME>/workbench/venv` once (`--system-site-packages` from best local Python 3 so
+    /// existing host scientific libs are inherited cleanly with zero duplication, while newly installed
+    /// packages stay 100% isolated inside DaFeiYu's own workbench venv!).
+    pub async fn ensure_workbench_venv(&self) -> Result<PathBuf> {
+        let venv_dir = self.workbench_venv_dir();
+        let venv_py = venv_dir.join("bin/python");
+        if venv_py.exists() {
+            return Ok(venv_py);
+        }
+        let cache_dir = self.workbench_uv_cache_dir();
+        std::fs::create_dir_all(&venv_dir)?;
+        std::fs::create_dir_all(&cache_dir)?;
+
+        let base_py = resolve_best_python3();
+        let profile = generate_pkg_install_profile(
+            &self.paths,
+            &venv_dir,
+            &cache_dir,
+            self.repo_root.as_deref(),
+        );
+        let home_env = std::env::var("HOME").unwrap_or_default();
+        let rich_path = format!(
+            "{home_env}/.local/bin:/opt/miniconda3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+        let env = vec![
+            ("PATH".to_string(), rich_path),
+            ("UV_CACHE_DIR".to_string(), cache_dir.to_string_lossy().to_string()),
+        ];
+
+        if let Some(uv_bin) = resolve_uv_binary() {
+            let args = vec![
+                "venv".to_string(),
+                "--system-site-packages".to_string(),
+                "--python".to_string(),
+                base_py.clone(),
+                venv_dir.to_string_lossy().to_string(),
+            ];
+            let out = run_in_sandbox(&profile, &uv_bin, &args, &cache_dir, &env, false).await?;
+            if out.exit_code == 0 && venv_py.exists() {
+                return Ok(venv_py);
+            }
+            tracing::warn!(stderr = %out.stderr, "uv venv creation failed; falling back to python3 -m venv");
+        }
+
+        let args = vec![
+            "-m".to_string(),
+            "venv".to_string(),
+            "--system-site-packages".to_string(),
+            venv_dir.to_string_lossy().to_string(),
+        ];
+        let out = run_in_sandbox(&profile, &base_py, &args, &cache_dir, &env, false).await?;
+        if out.exit_code == 0 && venv_py.exists() {
+            Ok(venv_py)
+        } else {
+            Err(anyhow!("failed to create workbench venv: {}", out.stderr))
+        }
+    }
+
+    /// Phase-A isolated package installation: installs validated PyPI packages strictly into
+    /// `<PET_HOME>/workbench/venv` inside a Seatbelt profile that allows PyPI HTTPS while sealing off
+    /// ALL host personal files (`Desktop`/`Documents`/`Downloads`/`Papers`/`Zotero`/`Keychains`/`.ssh`)
+    /// and `~/.pet/live`.
+    pub async fn install_workbench_packages(&self, pkgs: &[String]) -> Result<Vec<String>> {
+        let safe_pkgs: Vec<String> = pkgs
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_safe_pypi_package_spec(s))
+            .collect();
+        if safe_pkgs.is_empty() {
+            return Err(anyhow!("no valid/safe PyPI package names provided"));
+        }
+
+        let venv_py = self.ensure_workbench_venv().await?;
+        let venv_dir = self.workbench_venv_dir();
+        let cache_dir = self.workbench_uv_cache_dir();
+        std::fs::create_dir_all(&cache_dir)?;
+
+        let profile = generate_pkg_install_profile(
+            &self.paths,
+            &venv_dir,
+            &cache_dir,
+            self.repo_root.as_deref(),
+        );
+        let home_env = std::env::var("HOME").unwrap_or_default();
+        let rich_path = format!(
+            "{home_env}/.local/bin:/opt/miniconda3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+        let env = vec![
+            ("PATH".to_string(), rich_path),
+            ("UV_CACHE_DIR".to_string(), cache_dir.to_string_lossy().to_string()),
+            ("PIP_DISABLE_PIP_VERSION_CHECK".to_string(), "1".to_string()),
+        ];
+
+        let install_fut = async {
+            if let Some(uv_bin) = resolve_uv_binary() {
+                let mut args = vec![
+                    "pip".to_string(),
+                    "install".to_string(),
+                    "--python".to_string(),
+                    venv_py.to_string_lossy().to_string(),
+                    "--cache-dir".to_string(),
+                    cache_dir.to_string_lossy().to_string(),
+                ];
+                args.extend(safe_pkgs.clone());
+                let out = run_in_sandbox(&profile, &uv_bin, &args, &cache_dir, &env, false).await?;
+                if out.exit_code == 0 {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tracing::warn!(stderr = %out.stderr, "uv pip install failed; falling back to pip");
+            }
+
+            let mut args = vec![
+                "-m".to_string(),
+                "pip".to_string(),
+                "install".to_string(),
+                "--cache-dir".to_string(),
+                cache_dir.to_string_lossy().to_string(),
+                "--quiet".to_string(),
+            ];
+            args.extend(safe_pkgs.clone());
+            let out = run_in_sandbox(
+                &profile,
+                &venv_py.to_string_lossy(),
+                &args,
+                &cache_dir,
+                &env,
+                false,
+            )
+            .await?;
+            if out.exit_code == 0 {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "pip install failed (code {}): {}",
+                    out.exit_code,
+                    out.stderr.chars().take(240).collect::<String>()
+                ))
+            }
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(45), install_fut)
+            .await
+            .map_err(|_| anyhow!("package installation timed out after 45s"))??;
+
+        for pkg in &safe_pkgs {
+            let _ = self.memory.upsert_semantic_fact(
+                "sandbox_pkg",
+                pkg,
+                &format!("已在独立沙盒虚拟环境 `~/.pet/workbench/venv` 安装 Python 库 `{pkg}`（未污染宿主环境）"),
+                0.95,
+                None,
+            );
+        }
+        Ok(safe_pkgs)
     }
 
     /// Runs a forged native Rust executable inside macOS Seatbelt Workbench sandbox (read-only,
@@ -304,6 +530,11 @@ impl DreamForge {
         let env = vec![
             ("PET_INPUT_JSON".to_string(), input_json.to_string()),
             ("PET_OUT_DIR".to_string(), run_dir.to_string_lossy().to_string()),
+            (
+                "PATH".to_string(),
+                "/opt/miniconda3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                    .to_string(),
+            ),
         ];
 
         let out = run_in_sandbox(
@@ -1030,6 +1261,200 @@ impl LimbCapability for DreamForge {
         }
         self.run_tool(&req.tool_name, &req.args, req.ticket).await
     }
+}
+
+/// Picks the richest local Python 3 interpreter (preferring one with PyMuPDF `fitz` + Pillow `PIL`
+/// such as Miniconda or system Python with user site-packages, instead of a bare Homebrew python3
+/// that lacks scientific PDF libraries inside a `.app` bundle's minimal `PATH`).
+fn resolve_best_python3() -> String {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let mut candidates: Vec<String> = Vec::new();
+            if let Ok(conda_py) = std::env::var("CONDA_PYTHON_EXE") {
+                if !conda_py.is_empty() {
+                    candidates.push(conda_py);
+                }
+            }
+            for p in [
+                "/opt/miniconda3/bin/python3".to_string(),
+                "/opt/anaconda3/bin/python3".to_string(),
+                format!("{home}/miniconda3/bin/python3"),
+                format!("{home}/anaconda3/bin/python3"),
+                "/usr/bin/python3".to_string(),
+                "/opt/homebrew/bin/python3".to_string(),
+                "/usr/local/bin/python3".to_string(),
+            ] {
+                if Path::new(&p).exists() && !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+            // Prefer first interpreter that has `fitz` + `PIL` installed
+            for py in &candidates {
+                if let Ok(st) = std::process::Command::new(py)
+                    .args(["-c", "import fitz, PIL"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                {
+                    if st.success() {
+                        return py.clone();
+                    }
+                }
+            }
+            // Second pass: any interpreter with `pypdf` or `PIL`
+            for py in &candidates {
+                if let Ok(st) = std::process::Command::new(py)
+                    .args(["-c", "import PIL"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                {
+                    if st.success() {
+                        return py.clone();
+                    }
+                }
+            }
+            candidates
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "python3".to_string())
+        })
+        .clone()
+}
+
+fn resolve_uv_binary() -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    for p in [
+        format!("{home}/.local/bin/uv"),
+        format!("{home}/.cargo/bin/uv"),
+        "/opt/homebrew/bin/uv".to_string(),
+        "/usr/local/bin/uv".to_string(),
+    ] {
+        if Path::new(&p).exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Extracts PyPI dependency strings from PEP 723 `# /// script` headers (e.g. `# dependencies = ["qrcode", "pillow"]`).
+fn parse_pep723_dependencies(script_body: &str) -> Vec<String> {
+    if !script_body.contains("# /// script") {
+        return Vec::new();
+    }
+    let mut in_block = false;
+    let mut deps_buf = String::new();
+    let mut collecting_list = false;
+    for line in script_body.lines() {
+        let t = line.trim();
+        if t == "# /// script" {
+            in_block = true;
+            continue;
+        }
+        if in_block && t == "# ///" {
+            break;
+        }
+        if !in_block {
+            continue;
+        }
+        let stripped = t.strip_prefix('#').unwrap_or(t).trim();
+        if stripped.starts_with("dependencies") && stripped.contains('[') {
+            collecting_list = true;
+        }
+        if collecting_list {
+            deps_buf.push_str(stripped);
+            deps_buf.push(' ');
+            if stripped.contains(']') {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let (Some(lb), Some(rb)) = (deps_buf.find('['), deps_buf.rfind(']')) {
+        if rb > lb {
+            for part in deps_buf[lb + 1..rb].split(',') {
+                let clean = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if is_safe_pypi_package_spec(clean) && !out.contains(&clean.to_string()) {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parses `ModuleNotFoundError: No module named 'foo.bar'` from Python stderr and returns root module `foo`.
+fn extract_missing_python_module(stderr: &str) -> Option<String> {
+    for needle in ["No module named '", "No module named \""] {
+        if let Some(pos) = stderr.rfind(needle) {
+            let rest = &stderr[pos + needle.len()..];
+            let quote = needle.chars().last().unwrap_or('\'');
+            if let Some(end) = rest.find(quote) {
+                let raw = rest[..end].trim();
+                let root = raw.split('.').next().unwrap_or(raw).trim();
+                if !root.is_empty()
+                    && root.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Some(root.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn map_import_to_pypi_package(module: &str) -> String {
+    match module {
+        "PIL" | "pil" => "pillow".to_string(),
+        "fitz" => "pymupdf".to_string(),
+        "cv2" => "opencv-python-headless".to_string(),
+        "bs4" => "beautifulsoup4".to_string(),
+        "yaml" => "pyyaml".to_string(),
+        "docx" => "python-docx".to_string(),
+        "pptx" => "python-pptx".to_string(),
+        "sklearn" => "scikit-learn".to_string(),
+        "skimage" => "scikit-image".to_string(),
+        "Bio" => "biopython".to_string(),
+        "dotenv" => "python-dotenv".to_string(),
+        "Crypto" => "pycryptodome".to_string(),
+        "dateutil" => "python-dateutil".to_string(),
+        "qrcode" => "qrcode[pil]".to_string(),
+        "OpenSSL" => "pyopenssl".to_string(),
+        "jwt" => "PyJWT".to_string(),
+        "usb" => "pyusb".to_string(),
+        "serial" => "pyserial".to_string(),
+        other => other.replace('_', "-"),
+    }
+}
+
+fn is_safe_pypi_package_spec(spec: &str) -> bool {
+    let s = spec.trim();
+    if s.is_empty() || s.len() > 64 || s.starts_with('-') {
+        return false;
+    }
+    let lower = s.to_lowercase();
+    if lower.contains("://")
+        || lower.contains("git+")
+        || lower.contains("file:")
+        || lower.contains("..")
+        || lower.contains('/')
+        || lower.contains('\\')
+        || lower.contains(';')
+        || lower.contains('&')
+        || lower.contains('|')
+        || lower.contains('`')
+        || lower.contains('$')
+        || lower.contains(char::is_whitespace)
+    {
+        return false;
+    }
+    s.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | '[' | ']' | ',' | '<' | '>' | '=' | '!' | '~')
+        })
 }
 
 fn hash_directory_outputs(dir: &Path) -> Result<Option<String>> {

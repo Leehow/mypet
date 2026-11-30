@@ -181,7 +181,7 @@ struct ChatHistoryWindowView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 28, height: 28)
                 }
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 5) {
                     inlineMarkdown(entry.text)
                         .font(.system(size: 13, design: .rounded))
                         .lineSpacing(3.5)
@@ -190,6 +190,10 @@ struct ChatHistoryWindowView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    if !entry.imagePaths.isEmpty {
+                        ExtractedImageStripView(imagePaths: entry.imagePaths, compact: false)
+                            .frame(maxWidth: 360, alignment: .leading)
+                    }
                     Text(Self.timeFormatter.string(from: entry.timestamp))
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
