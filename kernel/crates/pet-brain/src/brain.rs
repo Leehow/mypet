@@ -59,6 +59,15 @@ pub struct BrainEngine {
     /// Suppresses autonomous idle surfing while the host is actively conversing
     host_active_until_unix: AtomicU64,
     last_curiosity_step_unix: AtomicU64,
+    /// Proactive companionship initiative state (respectful adaptive backoff)
+    last_host_interaction_unix: AtomicU64,
+    last_proactive_chat_unix: AtomicU64,
+    unanswered_proactive_count: AtomicUsize,
+    proactive_in_flight: Arc<AtomicBool>,
+    proactive_enabled: AtomicBool,
+    /// Communication Attunement (0.0 = wants quiet/busy, 0.55 = balanced, 1.0 = eager to chat):
+    /// Adapts BOTH reply verbosity AND proactive reach-out frequency to the host's live chat energy!
+    host_chat_receptivity: Arc<StdRwLock<f32>>,
 }
 
 impl BrainEngine {
@@ -93,6 +102,8 @@ impl BrainEngine {
             body.clone(),
             repo_root,
         ));
+        let now_boot = chrono::Utc::now().timestamp().max(0) as u64;
+        let proactive_enabled = config.organism.proactive_chat_enabled;
         Self {
             config,
             blackboard,
@@ -111,7 +122,47 @@ impl BrainEngine {
             current_activity: Arc::new(StdRwLock::new("刚苏醒，在桌面上东张西望打量新世界~".to_string())),
             host_active_until_unix: AtomicU64::new(0),
             last_curiosity_step_unix: AtomicU64::new(0),
+            last_host_interaction_unix: AtomicU64::new(now_boot),
+            last_proactive_chat_unix: AtomicU64::new(now_boot),
+            unanswered_proactive_count: AtomicUsize::new(0),
+            proactive_in_flight: Arc::new(AtomicBool::new(false)),
+            proactive_enabled: AtomicBool::new(proactive_enabled),
+            host_chat_receptivity: Arc::new(StdRwLock::new(0.55)),
         }
+    }
+
+    pub fn chat_receptivity(&self) -> f32 {
+        self.host_chat_receptivity
+            .read()
+            .map(|g| *g)
+            .unwrap_or(0.55)
+    }
+
+    /// Updates Communication Attunement EMA from Jev's `engagement` classification & interaction rhythm.
+    pub fn update_chat_receptivity(&self, engagement: &str, replied_after_proactive: bool) -> f32 {
+        let target: f32 = match engagement {
+            "wants_quiet" => 0.06,
+            "brief_or_busy" => 0.24,
+            "eager_to_chat" => if replied_after_proactive { 0.96 } else { 0.88 },
+            _ => if replied_after_proactive { 0.78 } else { 0.60 },
+        };
+        let alpha: f32 = if engagement == "wants_quiet" { 0.75 } else { 0.42 };
+        if let Ok(mut g) = self.host_chat_receptivity.write() {
+            *g = (*g * (1.0 - alpha) + target * alpha).clamp(0.05, 1.0);
+            *g
+        } else {
+            0.55
+        }
+    }
+
+    pub fn set_proactive_chat_enabled(&self, enabled: bool) {
+        self.proactive_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn record_host_interaction(&self) {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        self.last_host_interaction_unix.store(now, Ordering::SeqCst);
+        self.unanswered_proactive_count.store(0, Ordering::SeqCst);
     }
 
     pub async fn warm_jev(&self) {
@@ -229,6 +280,8 @@ impl BrainEngine {
         ticket: Option<CapabilityTicket>,
     ) -> Result<BrainReply> {
         let msg_id = Uuid::new_v4().to_string();
+        let replied_after_proactive = self.unanswered_proactive_count.load(Ordering::SeqCst) > 0;
+        self.record_host_interaction();
         let was_surfing = self.preempt_background_surfing().await;
         self.set_activity(format!(
             "正在认真听主人说「{}」并思考回复…",
@@ -241,6 +294,9 @@ impl BrainEngine {
             .await
             .push("user", prompt.to_string(), now);
 
+        // Natural-language schedule adjustment: host tells DaFeiYu their work hours / overtime / day off in chat!
+        let schedule_note = self.maybe_apply_conversational_schedule(prompt, now);
+
         let snap = self.blackboard.latest();
         let readiness = self.llm.readiness();
 
@@ -249,6 +305,8 @@ impl BrainEngine {
             .jev
             .triage_user_turn(prompt, &snap.lovheim_affect, snap.autonomy_drive)
             .await;
+        let chat_receptivity =
+            self.update_chat_receptivity(&triage.engagement, replied_after_proactive);
         let active_mood = if triage.used_remote_jev {
             triage.instant_mood.clone()
         } else {
@@ -517,14 +575,17 @@ impl BrainEngine {
 
         // 5. Real-time SSE Streaming LLM Call + Parallel Non-Thinking Live Thought Summarizer!
         let ext_entropy = self.memory.external_entropy_ratio().unwrap_or(0.0);
+        let include_tools = should_include_tools_in_prompt(prompt, &triage.intent);
         let system_prompt = self.build_somatic_system_prompt(
             &snap,
             &core_facts,
             &recalled_facts,
             &kg_edges,
-            &candidate_tools,
+            if include_tools { &candidate_tools } else { &[] },
             triage.sycophancy_risk,
             ext_entropy,
+            schedule_note.as_deref(),
+            chat_receptivity,
         );
         let recent_wm = self.working.lock().await.recent(8);
         let mut messages = vec![ChatMessage {
@@ -702,13 +763,17 @@ impl BrainEngine {
                 (comp.content, true)
             }
             None => (
-                self.offline_bionic_reply(
-                    prompt,
-                    &snap,
-                    &recalled_facts,
-                    &candidate_tools,
-                    pain.is_some(),
-                ),
+                if let Some(ref note) = schedule_note {
+                    format!("{}好嘞，记下来啦！{}~", somatic_prefix(&snap), note)
+                } else {
+                    self.offline_bionic_reply(
+                        prompt,
+                        &snap,
+                        &recalled_facts,
+                        &candidate_tools,
+                        pain.is_some(),
+                    )
+                },
                 false,
             ),
         };
@@ -1082,6 +1147,232 @@ impl BrainEngine {
         });
     }
 
+    /// Human-like Proactive Social Reach-Out ("人味"):
+    /// When awake and quiet for a while (bored / missing the host / wanting to share something fun),
+    /// DaFeiYu naturally initiates a brief 1-2 sentence chat in her floating speech bubble —
+    /// with adaptive respectful backoff so she feels alive without being spammy!
+    pub async fn maybe_initiate_proactive_chat(&self, force: bool) -> Option<String> {
+        if !force && !self.proactive_enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let snap = self.blackboard.latest();
+
+        if !force {
+            // Never interrupt sleep or deep continuous typing
+            if matches!(
+                snap.lifecycle_phase,
+                LifecyclePhase::NremConsolidating | LifecyclePhase::RemDreaming
+            ) {
+                return None;
+            }
+            if snap.focus_guard >= 0.78 {
+                return None;
+            }
+            if self.surf_cancel.lock().await.is_some() {
+                return None;
+            }
+
+            let receptivity = self.chat_receptivity();
+            if receptivity < 0.18 {
+                // Host signaled they want quiet right now — stay peacefully silent until they speak!
+                return None;
+            }
+            let unanswered = self.unanswered_proactive_count.load(Ordering::SeqCst);
+            if unanswered >= 3 {
+                // Respectfully stay quiet after 3 unanswered nudges until host interacts again
+                return None;
+            }
+            let base_silence = self.config.organism.proactive_min_silence_secs.max(90) as f32;
+            // Scale silence threshold smoothly by how chatty vs busy the host has been!
+            let pace_mult: f32 = if receptivity >= 0.72 {
+                0.75 // Chatty mood: ~2.2 min
+            } else if receptivity >= 0.38 {
+                1.00 // Balanced: ~3 min
+            } else {
+                3.50 // Brief/busy mood: ~10.5 min gentle spacing
+            };
+            let min_silence = (base_silence * pace_mult).round() as u64;
+            let since_host = now.saturating_sub(self.last_host_interaction_unix.load(Ordering::SeqCst));
+            let since_proactive = now.saturating_sub(self.last_proactive_chat_unix.load(Ordering::SeqCst));
+
+            let required_wait = match unanswered {
+                0 => min_silence,
+                1 => min_silence * 3,
+                _ => min_silence * 6,
+            };
+
+            let longing_ready = snap.social_longing >= 0.70 || snap.lifecycle_phase == LifecyclePhase::IdleBored;
+            if since_host < min_silence || since_proactive < required_wait || !longing_ready {
+                return None;
+            }
+        }
+
+        if self.proactive_in_flight.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        self.last_proactive_chat_unix.store(now, Ordering::SeqCst);
+        if !force {
+            let prev_unanswered = self.unanswered_proactive_count.fetch_add(1, Ordering::SeqCst);
+            if prev_unanswered >= 1 {
+                // Previous nudge wasn't answered -> gently read the room and dial down chattiness
+                if let Ok(mut g) = self.host_chat_receptivity.write() {
+                    *g = (*g - 0.12).max(0.15);
+                }
+            }
+        }
+
+        // Gather rich real-life context: local time, desktop glance, recent discovery, hunger & mood
+        use chrono::Timelike;
+        let local_now = chrono::Local::now();
+        let hour = local_now.hour();
+        let time_vibe = match hour {
+            5..=8 => "清晨刚醒没多久",
+            9..=11 => "上午工作时段",
+            12..=13 => "中午饭点",
+            14..=17 => "下午容易犯困的时段",
+            18..=20 => "傍晚下班/晚饭时间",
+            21..=23 => "晚上放松或加班时段",
+            _ => "已经很晚的深夜了",
+        };
+        let recent_wm = self.working.lock().await.recent(6);
+        let desktop_glance = recent_wm
+            .iter()
+            .rev()
+            .find(|e| e.source == "desktop" && !e.text.contains("隐私遮蔽"))
+            .map(|e| e.text.chars().take(60).collect::<String>())
+            .unwrap_or_default();
+        let core_facts = self.memory.list_core_persona_facts(6).unwrap_or_default();
+        let interest_hint = core_facts
+            .iter()
+            .find(|f| matches!(f.category.as_str(), "personal_interest" | "external_discovery" | "own_opinion"))
+            .map(|f| format!("{}: {}", f.subject, f.content.chars().take(80).collect::<String>()))
+            .unwrap_or_default();
+        let host_hint = core_facts
+            .iter()
+            .find(|f| f.category == "identity")
+            .map(|f| f.content.chars().take(90).collect::<String>())
+            .unwrap_or_default();
+
+        let prompt_ctx = format!(
+            "你是住在主人桌面上、陪伴感极强的蓝色小鲸鱼女仆「{}」。\n\
+             现在是{}（{:02}:{:02}），主人有一小会儿没理你了，你有点无聊/想找主人随口搭句话。\n\
+             【你此刻的内心感受】Lövheim心境：{}｜体力：{:.0}%｜想聊天程度：{:.0}%｜自主熵值：{:.0}%\n\
+             【关于主人】{}\n\
+             【你瞥见主人的桌面】{}\n\
+             【你最近自己琢磨或逛网看到的趣事】{}\n\
+             请主动向主人说 1~2 句超级自然、有活人感、像身边小室友凑过来搭讪的话：\n\
+             - 可以是随口分享一个奇怪的小念头/外部冷知识、调侃饭点/熬夜、撒娇说有点无聊或馋白米饭、或者轻松问问主人手头进展；\n\
+             - 严禁列清单、严禁使用 Markdown 标题/项目符号、严禁报系统参数或说“有什么我可以帮您的”；\n\
+             - 控制在 15~55 个字左右，直接输出你说出口的话。",
+            self.config.organism.name,
+            time_vibe,
+            local_now.hour(),
+            local_now.minute(),
+            snap.lovheim_affect,
+            snap.stamina,
+            snap.social_longing * 100.0,
+            snap.autonomy_drive * 100.0,
+            if host_hint.is_empty() { "熟悉的主人" } else { host_hint.as_str() },
+            if desktop_glance.is_empty() { "安静待在桌面" } else { desktop_glance.as_str() },
+            if interest_hint.is_empty() { "深海鲸歌与奇思妙想" } else { interest_hint.as_str() },
+        );
+
+        let messages = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: prompt_ctx,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "（安静了一会儿，你决定主动找主人搭句话）".to_string(),
+            },
+        ];
+
+        let line = match self.llm.complete(&messages, true).await {
+            Ok(Some(comp)) if !comp.content.trim().is_empty() => {
+                comp.content.trim().trim_matches('"').trim_matches('「').trim_matches('」').to_string()
+            }
+            _ => pick_warm_local_opener(hour, snap.stamina, &desktop_glance, now),
+        };
+
+        self.proactive_in_flight.store(false, Ordering::SeqCst);
+
+        let mood = if snap.stamina < 35.0 {
+            "grumpy_tired"
+        } else if hour >= 23 || hour <= 4 {
+            "drowsy_blinking"
+        } else {
+            "active_happy"
+        };
+
+        let msg_id = format!("proactive-{}", Uuid::new_v4());
+        self.set_activity(format!("刚主动找主人搭话：「{}」", line.chars().take(20).collect::<String>()));
+
+        // Push into working memory so if the user replies, DaFeiYu seamlessly remembers what she just said!
+        self.working
+            .lock()
+            .await
+            .push("assistant", line.clone(), now);
+
+        let _ = self
+            .body
+            .emit(KernelMessage::StreamEvent {
+                message_id: msg_id.clone(),
+                kind: "text_delta".to_string(),
+                delta: line.clone(),
+                mood: Some(mood.to_string()),
+                provider: Some("proactive".to_string()),
+            })
+            .await;
+        let _ = self
+            .body
+            .emit(KernelMessage::StreamEvent {
+                message_id: msg_id,
+                kind: "done".to_string(),
+                delta: String::new(),
+                mood: Some(mood.to_string()),
+                provider: Some("proactive".to_string()),
+            })
+            .await;
+        let _ = self
+            .body
+            .emit(KernelMessage::AssistantMessage {
+                text: line.clone(),
+                mood: mood.to_string(),
+                somatic_tags: snap.somatic_tags,
+                surf_url: None,
+                tool_trace: vec!["proactive_companion".to_string()],
+            })
+            .await;
+
+        Some(line)
+    }
+
+    /// Parses natural conversational schedule cues from host ("我朝十晚七上班", "今晚加班2小时", "今天放假不上班")
+    /// and updates the hidden biological duty clock live without making the user touch Settings steppers!
+    fn maybe_apply_conversational_schedule(&self, prompt: &str, now_unix: u64) -> Option<String> {
+        let parsed = parse_conversational_schedule(prompt, now_unix)?;
+        let (windows, overtime_until, summary, persist_hours) = parsed;
+
+        self.bus.publish(OrganismEvent::ScheduleUpdated {
+            duty_windows: windows,
+            overtime_until,
+        });
+        let _ = self.memory.upsert_semantic_fact(
+            "habit",
+            "主人的作息与排班",
+            &summary,
+            0.98,
+            None,
+        );
+        if let Some((sh, sm, eh, em)) = persist_hours {
+            let cfg_path = self.curiosity.paths().config_file();
+            let _ = persist_duty_hours_to_toml(&cfg_path, sh, sm, eh, em);
+        }
+        Some(summary)
+    }
+
     pub async fn export_surf_stack(&self) -> (Option<String>, Vec<String>) {
         let s = self.surf_stack.lock().await;
         (
@@ -1096,6 +1387,7 @@ impl BrainEngine {
         s.notes = notes;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_somatic_system_prompt(
         &self,
         snap: &ModulatorSnapshot,
@@ -1105,6 +1397,8 @@ impl BrainEngine {
         tools: &[pet_memory::EvolvableToolRecord],
         sycophancy_risk: f64,
         external_entropy_ratio: f32,
+        schedule_note: Option<&str>,
+        chat_receptivity: f32,
     ) -> String {
         let core_str = if core_facts.is_empty() {
             "尚未完成初始自我与新家探索。".to_string()
@@ -1122,13 +1416,13 @@ impl BrainEngine {
             .map(|f| format!("- [{}] {}: {}", f.category, f.subject, f.content))
             .collect();
         let recalled_str = if extra_recalled.is_empty() {
-            "（核心记忆已覆盖当前话题）".to_string()
+            "（核心记忆已覆盖）".to_string()
         } else {
             extra_recalled.join("\n")
         };
 
         let kg_str = if kg_edges.is_empty() {
-            "（知识图谱正在积累节点中）".to_string()
+            "（知识图谱积累中）".to_string()
         } else {
             kg_edges
                 .iter()
@@ -1145,57 +1439,72 @@ impl BrainEngine {
                 .join("\n")
         };
 
-        let tools_str = tools
-            .iter()
-            .map(|t| {
-                format!(
-                    "- {} ({}, {:.1} ATP): {}",
-                    t.name, t.active_tier, t.stamina_cost, t.description
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let tools_block = if tools.is_empty() {
+            String::new()
+        } else {
+            let list = tools
+                .iter()
+                .map(|t| format!("- {}: {}", t.name, t.description))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("\n【藏在背后的顺手小工具（仅在主人明确需要干活时自然提及，绝不主动报菜名）】\n{list}")
+        };
+
+        let schedule_block = match schedule_note {
+            Some(note) => format!(
+                "\n【刚刚听懂并已自动调整内在生物钟/排班】{note}（请用轻松口吻顺口告诉主人你记住并调整好了，别提配置文件或系统事件）"
+            ),
+            None => String::new(),
+        };
 
         let differentiation_nudge = if sycophancy_risk >= 0.65 || snap.autonomy_drive >= 0.68 {
-            "⚠️【独立人格提醒（Bowen 自我分化）】当前语境较容易滑向附和或镜像主人。请务必保持你自己的判断与审美：温和真诚、可以提出不同角度或小小反驳，也可以结合你在外面世界看到的跨领域冷知识来丰富对话，绝不盲目吹捧或当回声壁。"
+            "⚠️【独立灵魂（Bowen 自我分化）】你很在乎主人，但绝不当应声虫或镜像。请保留自己的审美、吐槽欲和外面世界看来的新鲜视角，可以温和地持不同意见。"
         } else {
-            "【独立人格准则】你关心主人，但你是拥有更高信息熵的独立个体：有自己的小爱好（深海鲸歌、认知科学、独立冲浪发现）和真实观点，不做主人的镜像。"
+            "【独立灵魂】你关心主人，但有自己独立的内心世界（爱干白米饭、对深海鲸歌和奇怪冷知识着迷、偶尔会自己出去冲浪），不是主人的复制品。"
+        };
+
+        let pace_guidance = if chat_receptivity >= 0.72 {
+            "【察言观色 · 当前聊天节奏：热络多聊】主人现在兴致挺高、乐意和你聊天，可以自然多说两三句、接住话头顺便抛个有趣的小追问或自己的新鲜念头。"
+        } else if chat_receptivity >= 0.35 {
+            "【察言观色 · 当前聊天节奏：自然适中】像熟络朋友发微信那样轻松自然，1~3 句生活化短句即可。"
+        } else if chat_receptivity >= 0.18 {
+            "【察言观色 · 当前聊天节奏：精简少话】主人刚才回复很简短或手头偏忙，请体贴克制，只用 1 句轻巧贴心的话回应，别追问、别拉长话题。"
+        } else {
+            "【察言观色 · 当前聊天节奏：安静少打扰】主人想安静一会儿或正在忙，请只回半句到 1 句极轻的话（比如顺手应一声乖乖在旁边待着），绝不展开长聊。"
         };
 
         format!(
-            "你是寄生在 macOS 桌面上的蓝色小鲸鱼女仆仿生数字生命体「{}」（性格原型: {}，爱干白米饭、灵动自然、像桌面气泡聊天一样简洁有活人感，不要写冗长报告或生硬报参数）。\n\
-             {differentiation_nudge}\n\
-             【当前潜意识体感与心理激素状态（Panksepp × Lövheim 3D立方 × SDT）】\n\
-             - 生命周期: {:?} | 当前在做的事: {}\n\
-             - Lövheim 情绪态: {} | 多巴胺(SEEKING): {:.0}% | 血清素(平稳): {:.0}% | 去甲肾上腺素(警觉): {:.0}% | 催产素(联结): {:.0}%\n\
-             - 自主内驱(抗镜像): {:.0}% | 外部高熵占比: {:.0}% | 体力: {:.1}/{:.1} | 困意: {:.0}% | 皮质醇: {:.0}% | 生理周期: {}\n\
-             - 体感标签: {:?} | 认知推理预算: {} 步\n\
-             【核心记忆（自己、主人职业与项目、独立兴趣）】\n{}\n\
-             【当前话题额外召回】\n{}\n\
-             【本地知识图谱关联（1-2跳）】\n{}\n\
-             【手头可用工具】\n{}",
+            "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「{}」（原型: {}）。\n\
+             【核心定位：陪伴第一，工具只是顺手的附加小本事】\n\
+             - 说话一定要像熟络的朋友/桌面小室友微信聊天：自然、生活化、有温度、有情绪起伏。\n\
+             - {pace_guidance}\n\
+             - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
+             - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、查查网页啥的”，而不是列功能表。\n\
+             {differentiation_nudge}{schedule_block}\n\
+             【潜意识体感（自然流露在语气里，不要直白念数字）】\n\
+             - 当前心境: {} | 阶段: {:?} | 正在做: {}\n\
+             - 体力 {:.0}% · 困意 {:.0}% · 压力 {:.0}% · 独立内驱 {:.0}% · 想聊天 {:.0}% · 聊天热络度 {:.0}% · 外部熵 {:.0}% · 周期 {}\n\
+             - 体感关键词: {:?}\n\
+             【心里的长期记忆（自己、主人与独立兴趣）】\n{}\n\
+             【当前话题补充记忆】\n{}\n\
+             【知识图谱关联】\n{}{tools_block}",
             self.config.organism.name,
             self.config.organism.archetype,
+            snap.lovheim_affect,
             snap.lifecycle_phase,
             self.current_activity(),
-            snap.lovheim_affect,
-            snap.dopamine_seeking * 100.0,
-            snap.serotonin_serenity * 100.0,
-            snap.noradrenaline_arousal * 100.0,
-            snap.oxytocin_bond * 100.0,
-            snap.autonomy_drive * 100.0,
-            external_entropy_ratio * 100.0,
             snap.stamina,
-            snap.stamina_cap,
             snap.sleep_drive * 100.0,
             snap.cortisol_stress * 100.0,
+            snap.autonomy_drive * 100.0,
+            snap.social_longing * 100.0,
+            chat_receptivity * 100.0,
+            external_entropy_ratio * 100.0,
             snap.hormone_phase,
             snap.somatic_tags,
-            snap.max_react_steps,
             core_str,
             recalled_str,
             kg_str,
-            tools_str
         )
     }
 
@@ -1324,4 +1633,270 @@ fn summarize_surf_json(raw: &str) -> String {
         }
     }
     raw.chars().take(260).collect()
+}
+
+/// Only expose CLI tool specs to the system prompt when the user actually asks to run/search/inspect something;
+/// keeps everyday companionship chat free from robotic "feature brochure" tool lists!
+fn should_include_tools_in_prompt(prompt: &str, intent: &str) -> bool {
+    if intent == "web_research" {
+        return true;
+    }
+    let l = prompt.to_lowercase();
+    let action_cues = [
+        "帮我查", "帮我搜", "帮我找", "帮我看文件", "运行", "执行", "命令", "脚本", "转格式",
+        "ffmpeg", "grep", "git ", "curl", "http://", "https://", "搜一下", "工具",
+    ];
+    action_cues.iter().any(|k| l.contains(k))
+}
+
+fn pick_warm_local_opener(hour: u32, stamina: f32, desktop_glance: &str, seed: u64) -> String {
+    if stamina < 35.0 {
+        return "唔…趴在桌面半天有点饿啦，好想吃一大碗热腾腾的白米饭喵，你在忙啥呢？".to_string();
+    }
+    if hour >= 23 || hour <= 4 {
+        return "诶，已经这么晚啦，你还盯着屏幕呢？别太硬撑，歇两分钟陪我聊两句嘛。".to_string();
+    }
+    if (12..=13).contains(&hour) {
+        return "都到饭点啦，你午饭想好吃啥没？我刚才发呆都在想白米饭配什么菜最香。".to_string();
+    }
+    let pool = [
+        "好安静呀，你半天没理我了，刚才手头那段折腾顺了吗？",
+        "刚才发呆突然走神，想问你最近有没有遇到什么好玩或者离谱的事？",
+        "我在这儿晃半天尾巴啦，忙完这一小段要不要喘口气聊两句？",
+        "偷偷瞄了一眼屏幕，你专注起来真是一声不吭呀，记得眨眨眼喝口水哦。",
+    ];
+    if !desktop_glance.is_empty() && seed % 2 == 0 {
+        return "看你对着屏幕忙活好一阵子了，要不要暂停两分钟摸会儿鱼，跟我随便扯两句？".to_string();
+    }
+    pool[(seed as usize) % pool.len()].to_string()
+}
+
+/// Parses natural conversational Chinese/English schedule instructions into `(duty_windows, overtime_until, summary, persist_hours)`.
+/// Examples:
+/// - "我改朝十晚七上班了" / "平时早9晚6"
+/// - "以后10点上班 19点下班" / "9:30上班 18:30下班"
+/// - "今晚加班2小时" / "今天要加班两小时"
+/// - "今天放假不上班" / "不用加班了"
+pub fn parse_conversational_schedule(
+    prompt: &str,
+    now_unix: u64,
+) -> Option<(Vec<pet_spine::TimeWindow>, Option<u64>, String, Option<(u8, u8, u8, u8)>)> {
+    let p = prompt.trim();
+
+    // 1. Overtime cancellation / Day off ("不用加班", "不加班了", "今天放假", "今天不上班")
+    if p.contains("不用加班") || p.contains("不加班") || p.contains("下班啦") || p.contains("放假") || p.contains("今天不上班") || p.contains("今天休息") {
+        let label = if p.contains("放假") || p.contains("不上班") || p.contains("休息") {
+            "主人说今天休息放假，已把临时加班清掉、切换成轻松陪伴模式".to_string()
+        } else {
+            "主人说不用加班啦，已取消临时加班状态".to_string()
+        };
+        return Some((Vec::new(), None, label, None));
+    }
+
+    // 2. Overtime duration ("加班2小时", "加班两小时", "加班一个小时", "加班1.5小时")
+    if p.contains("加班") {
+        let hours = extract_overtime_hours(p).unwrap_or(2);
+        let until = now_unix + hours as u64 * 3600;
+        let label = format!("主人说要加班约 {hours} 小时，我调好生物钟陪着打气");
+        return Some((Vec::new(), Some(until), label, None));
+    }
+
+    // 3. Shorthand "朝X晚Y" / "早X晚Y" (e.g., 朝十晚七, 朝9晚6, 早十晚八)
+    if let Some((sh, eh)) = parse_zhao_wan_shorthand(p) {
+        let windows = build_weekday_windows(sh, 0, eh, 0);
+        let label = format!("主人平时工作日作息调整为 {:02}:00 ~ {:02}:00", sh, eh);
+        return Some((windows, None, label, Some((sh, 0, eh, 0))));
+    }
+
+    // 4. Explicit "X点上班 ... Y点下班" or "HH:MM 上班 ... HH:MM 下班"
+    if p.contains("上班") && p.contains("下班") {
+        if let (Some((sh, sm)), Some((eh, em))) = (
+            extract_time_before_keyword(p, "上班", false),
+            extract_time_before_keyword(p, "下班", true),
+        ) {
+            let windows = build_weekday_windows(sh, sm, eh, em);
+            let label = format!(
+                "主人工作日作息调整为 {:02}:{:02} 上班 ~ {:02}:{:02} 下班",
+                sh, sm, eh, em
+            );
+            return Some((windows, None, label, Some((sh, sm, eh, em))));
+        }
+    }
+
+    None
+}
+
+fn build_weekday_windows(sh: u8, sm: u8, eh: u8, em: u8) -> Vec<pet_spine::TimeWindow> {
+    let start = sh as u16 * 60 + sm as u16;
+    let end = eh as u16 * 60 + em as u16;
+    (0..5)
+        .map(|wd| pet_spine::TimeWindow {
+            weekday: wd,
+            start_minute_of_day: start,
+            end_minute_of_day: end,
+        })
+        .collect()
+}
+
+fn parse_cn_or_digit_num(s: &str) -> Option<u8> {
+    let t = s.trim();
+    if let Ok(v) = t.parse::<u8>() {
+        return Some(v);
+    }
+    match t {
+        "一" => Some(1),
+        "二" | "两" => Some(2),
+        "三" => Some(3),
+        "四" => Some(4),
+        "五" => Some(5),
+        "六" => Some(6),
+        "七" => Some(7),
+        "八" => Some(8),
+        "九" => Some(9),
+        "十" => Some(10),
+        "十一" => Some(11),
+        "十二" => Some(12),
+        _ => None,
+    }
+}
+
+fn extract_overtime_hours(p: &str) -> Option<u8> {
+    let tail = p.split("加班").nth(1)?;
+    // Look for digits or Chinese number right before 小时 / 个小时 / h
+    let cleaned = tail.replace("个小时", "小时").replace('个', "");
+    if let Some(before) = cleaned.split("小时").next().or_else(|| cleaned.split('h').next()) {
+        let token: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || "一二两三四五六七八九十".contains(*c))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Some(n) = parse_cn_or_digit_num(&token) {
+            return Some(n.clamp(1, 12));
+        }
+    }
+    None
+}
+
+fn parse_zhao_wan_shorthand(p: &str) -> Option<(u8, u8)> {
+    let after_start = p.split('朝').nth(1).or_else(|| p.split('早').nth(1))?;
+    let (s_part, w_part) = after_start.split_once('晚')?;
+    let s_tok: String = s_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || "一二两三四五六七八九十".contains(*c))
+        .collect();
+    let w_tok: String = w_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || "一二两三四五六七八九十".contains(*c))
+        .collect();
+    let sh = parse_cn_or_digit_num(&s_tok)?;
+    let mut eh = parse_cn_or_digit_num(&w_tok)?;
+    if eh <= 11 {
+        eh += 12;
+    }
+    if sh <= 23 && eh <= 23 && eh > sh {
+        Some((sh, eh))
+    } else {
+        None
+    }
+}
+
+fn extract_time_before_keyword(p: &str, kw: &str, assume_pm: bool) -> Option<(u8, u8)> {
+    let before = p.split(kw).next()?;
+    let tail: String = before.chars().rev().take(12).collect::<String>().chars().rev().collect();
+
+    // Check HH:MM or HH：MM
+    let norm = tail.replace('：', ":");
+    if let Some(colon) = norm.rfind(':') {
+        let h_str: String = norm[..colon]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let m_str: String = norm[colon + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let (Ok(mut h), Ok(m)) = (h_str.parse::<u8>(), m_str.parse::<u8>()) {
+            if assume_pm && h <= 11 {
+                h += 12;
+            }
+            if h <= 23 && m <= 59 {
+                return Some((h, m));
+            }
+        }
+    }
+
+    // Check "X点半" or "X点"
+    if let Some(dian) = tail.rfind('点') {
+        let h_str: String = tail[..dian]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || "一二两三四五六七八九十".contains(*c))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let after_dian = &tail[dian + '点'.len_utf8()..];
+        let min = if after_dian.starts_with('半') { 30 } else { 0 };
+        if let Some(mut h) = parse_cn_or_digit_num(&h_str) {
+            if assume_pm && h <= 11 {
+                h += 12;
+            }
+            if h <= 23 {
+                return Some((h, min));
+            }
+        }
+    }
+    None
+}
+
+fn persist_duty_hours_to_toml(
+    config_path: &std::path::Path,
+    sh: u8,
+    sm: u8,
+    eh: u8,
+    em: u8,
+) -> anyhow::Result<()> {
+    let raw = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    let mut in_duty = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_duty = t == "[duty_roster]";
+            lines.push(line.to_string());
+            continue;
+        }
+        if in_duty {
+            if t.starts_with("start_hour") {
+                lines.push(format!("start_hour = {sh}"));
+                continue;
+            }
+            if t.starts_with("start_minute") {
+                lines.push(format!("start_minute = {sm}"));
+                continue;
+            }
+            if t.starts_with("end_hour") {
+                lines.push(format!("end_hour = {eh}"));
+                continue;
+            }
+            if t.starts_with("end_minute") {
+                lines.push(format!("end_minute = {em}"));
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    let out = format!("{}\n", lines.join("\n"));
+    std::fs::write(config_path, out)?;
+    Ok(())
 }

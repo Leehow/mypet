@@ -56,6 +56,8 @@ pub enum CommandAction {
     ReloadConfig,
     /// User single-clicked DaFeiYu to ask what she is doing & thinking right now
     QueryCurrentStatus,
+    /// Trigger a proactive casual conversation starter from DaFeiYu
+    TriggerProactiveChat,
 }
 
 /// Neural Event Bus payload routed across three priorities.

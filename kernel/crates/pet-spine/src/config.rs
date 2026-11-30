@@ -50,6 +50,10 @@ pub struct OrganismConfig {
     pub archetype: String,
     pub evolution_mode: EvolutionMode,
     pub post_op_observation_secs: u64,
+    /// Allow DaFeiYu to proactively reach out and start casual chats when bored/missing the host
+    pub proactive_chat_enabled: bool,
+    /// Minimum quiet seconds before DaFeiYu initiates her first casual nudge
+    pub proactive_min_silence_secs: u64,
 }
 
 impl Default for OrganismConfig {
@@ -59,6 +63,8 @@ impl Default for OrganismConfig {
             archetype: "geek_builder".to_string(),
             evolution_mode: EvolutionMode::Conservative,
             post_op_observation_secs: 1800,
+            proactive_chat_enabled: true,
+            proactive_min_silence_secs: 180,
         }
     }
 }

@@ -38,6 +38,9 @@ pub struct ModulatorSnapshot {
     pub lovheim_affect: String,
     #[serde(default)]
     pub current_activity: String,
+    /// SDT Relatedness / Panksepp CARE social longing (0..1): rises while quiet so DaFeiYu wants to chat!
+    #[serde(default)]
+    pub social_longing: f32,
 }
 
 fn default_mid() -> f32 { 0.55 }
@@ -69,6 +72,7 @@ impl Default for ModulatorSnapshot {
             autonomy_drive: 0.55,
             lovheim_affect: "兴趣与探索 (Interest/SEEKING)".to_string(),
             current_activity: "刚苏醒，在桌面上东张西望中~".to_string(),
+            social_longing: 0.15,
         }
     }
 }

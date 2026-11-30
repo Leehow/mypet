@@ -219,17 +219,10 @@ struct RightClickMenuBridge: NSViewRepresentable {
             emoRoot.submenu = emoMenu
             menu.addItem(emoRoot)
 
-            menu.addItem(makeItem("🌐 让大肥鱼静默上网冲浪", action: #selector(surfNow)))
+            menu.addItem(makeItem("🌐 让大肥鱼出去逛逛看世界", action: #selector(surfNow)))
+            menu.addItem(makeItem("💤 哄大肥鱼去午睡", action: #selector(triggerSleep)))
+            menu.addItem(makeItem("☀️ 叫醒大肥鱼", action: #selector(triggerWake)))
             menu.addItem(.separator())
-
-            // Schedule submenu
-            let schedMenu = NSMenu(title: "作息与排班")
-            schedMenu.addItem(makeItem("立即午睡整理记忆 (NREM)", action: #selector(triggerSleep)))
-            schedMenu.addItem(makeItem("叫醒大肥鱼", action: #selector(triggerWake)))
-            schedMenu.addItem(makeItem("临时加班 +1 小时", action: #selector(triggerOvertime)))
-            let schedRoot = NSMenuItem(title: "🌙 作息与排班控制", action: nil, keyEquivalent: "")
-            schedRoot.submenu = schedMenu
-            menu.addItem(schedRoot)
 
             menu.addItem(makeItem("🎯 重置大肥鱼位置", action: #selector(resetPos)))
             menu.addItem(.separator())

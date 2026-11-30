@@ -214,6 +214,7 @@ impl EndocrineEngine {
             autonomy_drive: 0.55,
             lovheim_affect: "安宁与独立自洽".to_string(),
             current_activity: String::new(),
+            social_longing: 0.15,
         };
 
         if self.core.sleep_inertia_secs > 0.0 {
@@ -334,11 +335,12 @@ impl EndocrineEngine {
     }
 
     fn compute_focus_guard(&self) -> f32 {
-        // If user is actively typing/clicking (idle < 15s), avoid interrupting with spontaneous chat
-        if self.core.last_user_idle_secs < 15 {
+        // PetPanel is non-activating (never steals keyboard focus), so only hold back
+        // during rapid continuous typing (idle < 4s); gentle pauses allow warm companion bubbles!
+        if self.core.last_user_idle_secs < 4 {
             0.82
-        } else if self.core.last_user_idle_secs < 60 {
-            0.50
+        } else if self.core.last_user_idle_secs < 20 {
+            0.42
         } else {
             0.15
         }

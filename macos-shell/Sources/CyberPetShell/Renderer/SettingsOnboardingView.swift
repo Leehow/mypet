@@ -57,7 +57,7 @@ struct SettingsOnboardingView: View {
             Picker("", selection: $local.selectedTab) {
                 Text("模型与账号登录").tag(0)
                 Text("形象与情绪动画").tag(1)
-                Text("作息与无头浏览器").tag(2)
+                Text("陪伴与自主设置").tag(2)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 18)
@@ -360,43 +360,26 @@ struct SettingsOnboardingView: View {
         }
     }
 
-    // MARK: - Tab 2: Duty Roster, Hormone Cycle & Silent Headless Browser
+    // MARK: - Tab 2: Companionship, Proactive Chat & Autonomy
 
     private var physiologyAndBrowserTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("在岗排班表（工作日）").font(.headline)
-                HStack {
-                    Text("上班时间:")
-                    Stepper("\(config.dutyStartHour) 时", value: $config.dutyStartHour, in: 0...23)
-                    Stepper("\(config.dutyStartMinute) 分", value: $config.dutyStartMinute, in: 0...59, step: 15)
-                }
-                HStack {
-                    Text("下班时间:")
-                    Stepper("\(config.dutyEndHour) 时", value: $config.dutyEndHour, in: 0...23)
-                    Stepper("\(config.dutyEndMinute) 分", value: $config.dutyEndMinute, in: 0...59, step: 15)
-                }
+            VStack(alignment: .leading, spacing: 10) {
+                Label("陪伴与主动搭话", systemImage: "bubble.left.and.bubble.right.fill")
+                    .font(.headline)
+                Toggle("无聊或想你时，允许大肥鱼主动冒泡找你聊两句", isOn: $config.proactiveChatEnabled)
+                Text("她会看你是不是正在疯狂敲字，等你歇口气的间隙凑过来分享小趣事或随口吐槽，不会抢走窗口焦点。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .padding(12)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.18), lineWidth: 1))
 
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("启用生理激素周期曲线（影响体力上限、脾气与体感标签）", isOn: $config.hormoneEnabled)
-                if config.hormoneEnabled {
-                    HStack {
-                        Text("当前周期日：第 \(config.hormoneDay) 天 / 28 天")
-                        Slider(value: Binding(
-                            get: { Double(config.hormoneDay) },
-                            set: { config.hormoneDay = Int($0) }
-                        ), in: 1...28, step: 1)
-                    }
-                }
-            }
-            .padding(12)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("无聊时允许大肥鱼启动内置无头浏览器静默上网冲浪", isOn: $config.idleSurfEnabled)
+            VStack(alignment: .leading, spacing: 10) {
+                Label("独立世界与自进化", systemImage: "safari.fill")
+                    .font(.headline)
+                Toggle("空闲时允许大肥鱼自己用无头浏览器探索外面世界（保持独立视野）", isOn: $config.idleSurfEnabled)
                 HStack {
                     Text("自进化验收策略：")
                     Picker("", selection: $config.evolutionMode) {
@@ -408,6 +391,19 @@ struct SettingsOnboardingView: View {
             }
             .padding(12)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+
+            // Hidden biological clock & conversational schedule note
+            VStack(alignment: .leading, spacing: 6) {
+                Label("内在生物钟与排班已自然隐藏", systemImage: "clock.badge.checkmark")
+                    .font(.subheadline).bold()
+                Text("不用手动调作息或激素滑块啦！平时直接跟大肥鱼说「我改朝十晚七上班了」「今晚要加班两小时」或「今天放假休息」，她听懂后会自己记住并默默调整内在作息与陪伴节奏。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .background(Color.purple.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.15), lineWidth: 1))
         }
     }
 
@@ -423,7 +419,6 @@ struct SettingsOnboardingView: View {
     private func saveAndApply() {
         config.saveAll(markOnboardingComplete: true)
         client.sendCommand(["action": "reload_config"])
-        client.sendCommand(["action": "set_hormone_day", "day": config.hormoneDay])
         spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 3.5)
         local.savedToast = "已保存并热重载到内核！"
         if isOnboarding {

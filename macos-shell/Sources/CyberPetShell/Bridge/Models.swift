@@ -24,6 +24,7 @@ struct ModulatorSnapshot: Codable, Equatable {
     var autonomy_drive: Double
     var lovheim_affect: String
     var current_activity: String
+    var social_longing: Double
 
     enum CodingKeys: String, CodingKey {
         case lifecycle_phase, stamina, stamina_cap, sleep_drive, curiosity_drive
@@ -31,7 +32,7 @@ struct ModulatorSnapshot: Codable, Equatable {
         case somatic_tags, avatar_pose_hint, on_duty, sleep_inertia_secs
         case hormone_phase, timestamp_unix
         case dopamine_seeking, serotonin_serenity, noradrenaline_arousal
-        case oxytocin_bond, autonomy_drive, lovheim_affect, current_activity
+        case oxytocin_bond, autonomy_drive, lovheim_affect, current_activity, social_longing
     }
 
     init(
@@ -56,7 +57,8 @@ struct ModulatorSnapshot: Codable, Equatable {
         oxytocin_bond: Double = 0.52,
         autonomy_drive: Double = 0.55,
         lovheim_affect: String = "愉悦与沉浸 (Joy / Flow)",
-        current_activity: String = "在桌面上安静打量世界~"
+        current_activity: String = "在桌面上安静打量世界~",
+        social_longing: Double = 0.15
     ) {
         self.lifecycle_phase = lifecycle_phase
         self.stamina = stamina
@@ -80,6 +82,7 @@ struct ModulatorSnapshot: Codable, Equatable {
         self.autonomy_drive = autonomy_drive
         self.lovheim_affect = lovheim_affect
         self.current_activity = current_activity
+        self.social_longing = social_longing
     }
 
     init(from decoder: Decoder) throws {
@@ -106,6 +109,7 @@ struct ModulatorSnapshot: Codable, Equatable {
         self.autonomy_drive = try c.decodeIfPresent(Double.self, forKey: .autonomy_drive) ?? 0.55
         self.lovheim_affect = try c.decodeIfPresent(String.self, forKey: .lovheim_affect) ?? "愉悦与沉浸 (Joy / Flow)"
         self.current_activity = try c.decodeIfPresent(String.self, forKey: .current_activity) ?? "在桌面上安静打量世界~"
+        self.social_longing = try c.decodeIfPresent(Double.self, forKey: .social_longing) ?? 0.15
     }
 
     static let initial = ModulatorSnapshot(

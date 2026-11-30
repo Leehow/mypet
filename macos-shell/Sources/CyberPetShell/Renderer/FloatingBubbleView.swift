@@ -2,8 +2,8 @@ import SwiftUI
 
 /// Sleek, modern floating Thought & Live SSE Speech Bubble positioned cleanly above DaFeiYu's head:
 /// - `.thinking`: dreamy sapphire frosted card + animated shimmer dots + dotted circular thought tail (`● ◦`)
-/// - `.streaming` / `.reply`: crisp vibrant glass speech card streaming SSE tokens live with blinking cursor `▎` + speech pointer
-/// - `.activity`: subtle translucent pill showing what DaFeiYu is doing right now (surfing, sleeping, eating, tools)
+/// - `.streaming` / `.reply`: crisp vibrant glass speech card with LIVE Markdown rendering (**bold**, `code`, lists, headings) + blinking cursor `▎`
+/// - `.activity`: subtle translucent card showing what DaFeiYu is doing right now
 struct FloatingBubbleView: View {
     let bubble: FloatingBubbleState
     var onDismiss: () -> Void
@@ -29,7 +29,7 @@ struct FloatingBubbleView: View {
                     .padding(.top, 2)
             }
         }
-        .frame(maxWidth: 330, alignment: .trailing)
+        .frame(maxWidth: 336, alignment: .trailing)
     }
 
     // MARK: - 1. Dotted Thought Bubble (While Thinking + Live Fast-Model Summary)
@@ -77,13 +77,17 @@ struct FloatingBubbleView: View {
         .shadow(color: Color.blue.opacity(0.14), radius: 14, y: 5)
     }
 
-    // MARK: - 2. Live SSE Streaming Speech Bubble
+    // MARK: - 2. Live SSE Streaming Speech Bubble with Full Markdown Rendering
 
     private var speechReplyCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // Subtle header whisper if a thinking summary preceded the reply + clean dismiss button
+            // Subtle header whisper + clean dismiss button
             HStack(alignment: .center, spacing: 6) {
-                if let thought = bubble.thoughtText, !thought.isEmpty {
+                if bubble.providerLabel == "proactive" {
+                    Text("💬 凑过来找你聊两句")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color(red: 0.24, green: 0.52, blue: 0.92))
+                } else if let thought = bubble.thoughtText, !thought.isEmpty {
                     Text("💭 \(thought)")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
@@ -104,22 +108,21 @@ struct FloatingBubbleView: View {
                 .buttonStyle(.plain)
             }
 
-            // Streaming SSE Body Text
+            // Streaming SSE Markdown Body Text
             ScrollView {
-                let display = bubble.mode == .streaming ? (bubble.contentText + " ▎") : bubble.contentText
-                Text(display)
-                    .font(.system(size: 13, weight: .regular, design: .rounded))
-                    .lineSpacing(3.5)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                MarkdownBubbleContent(
+                    markdown: bubble.contentText,
+                    isStreaming: bubble.mode == .streaming
+                )
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 220)
+            .frame(maxHeight: 240)
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .frame(minWidth: 140, maxWidth: 320, alignment: .leading)
+        .frame(minWidth: 148, maxWidth: 326, alignment: .leading)
         .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -192,7 +195,156 @@ struct FloatingBubbleView: View {
         if raw.contains("grok") { return "Grok 4.7 深度思考" }
         if raw.contains("opencode") || raw.contains("deepseek") { return "DeepSeek V4.1 Flash" }
         if raw.contains("headless") { return "无头浏览器" }
+        if raw == "proactive" { return "主动搭话" }
         return raw
+    }
+}
+
+/// Lightweight, streaming-safe Markdown renderer for macOS desktop speech bubbles.
+/// Cleanly renders **bold**, *italic*, `inline code`, [links](url), headings, bullet lists, and fenced code blocks.
+private struct MarkdownBubbleContent: View {
+    let markdown: String
+    let isStreaming: Bool
+
+    private enum Block {
+        case heading(level: Int, text: String)
+        case bullet(text: String)
+        case numbered(prefix: String, text: String)
+        case codeBlock(code: String)
+        case paragraph(text: String)
+    }
+
+    var body: some View {
+        let blocks = parseBlocks(markdown)
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                let isLast = (idx == blocks.count - 1)
+                let suffix = (isStreaming && isLast) ? " ▎" : ""
+                switch block {
+                case .heading(let level, let text):
+                    inlineMarkdownText(text + suffix)
+                        .font(.system(size: level <= 2 ? 13.5 : 13.0, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .padding(.top, idx == 0 ? 0 : 2)
+
+                case .bullet(let text):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(Color(red: 0.25, green: 0.55, blue: 0.95))
+                        inlineMarkdownText(text + suffix)
+                            .font(.system(size: 12.8, weight: .regular, design: .rounded))
+                            .lineSpacing(3)
+                            .foregroundStyle(.primary)
+                    }
+
+                case .numbered(let prefix, let text):
+                    HStack(alignment: .top, spacing: 5) {
+                        Text(prefix)
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color(red: 0.25, green: 0.55, blue: 0.95))
+                        inlineMarkdownText(text + suffix)
+                            .font(.system(size: 12.8, weight: .regular, design: .rounded))
+                            .lineSpacing(3)
+                            .foregroundStyle(.primary)
+                    }
+
+                case .codeBlock(let code):
+                    Text(code + suffix)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                case .paragraph(let text):
+                    inlineMarkdownText(text + suffix)
+                        .font(.system(size: 13, weight: .regular, design: .rounded))
+                        .lineSpacing(3.5)
+                        .foregroundStyle(.primary)
+                }
+            }
+        }
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        let opts = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attr = try? AttributedString(markdown: raw, options: opts) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    private func parseBlocks(_ raw: String) -> [Block] {
+        let lines = raw.components(separatedBy: "\n")
+        var blocks: [Block] = []
+        var paraLines: [String] = []
+        var inCode = false
+        var codeLines: [String] = []
+
+        func flushPara() {
+            if !paraLines.isEmpty {
+                blocks.append(.paragraph(text: paraLines.joined(separator: "\n")))
+                paraLines.removeAll()
+            }
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                flushPara()
+                if inCode {
+                    blocks.append(.codeBlock(code: codeLines.joined(separator: "\n")))
+                    codeLines.removeAll()
+                    inCode = false
+                } else {
+                    inCode = true
+                }
+                continue
+            }
+            if inCode {
+                codeLines.append(line)
+                continue
+            }
+            if trimmed.isEmpty {
+                flushPara()
+                continue
+            }
+            if trimmed.hasPrefix("### ") {
+                flushPara()
+                blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                flushPara()
+                blocks.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                flushPara()
+                blocks.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushPara()
+                let content = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                blocks.append(.bullet(text: content))
+            } else if let dotRange = trimmed.range(of: ". "),
+                      dotRange.lowerBound > trimmed.startIndex,
+                      trimmed[..<dotRange.lowerBound].allSatisfy({ $0.isNumber }) {
+                flushPara()
+                let prefix = String(trimmed[...dotRange.lowerBound])
+                let content = String(trimmed[dotRange.upperBound...])
+                blocks.append(.numbered(prefix: prefix, text: content))
+            } else {
+                paraLines.append(trimmed)
+            }
+        }
+        if inCode && !codeLines.isEmpty {
+            blocks.append(.codeBlock(code: codeLines.joined(separator: "\n")))
+        }
+        flushPara()
+        if blocks.isEmpty && isStreaming {
+            blocks.append(.paragraph(text: ""))
+        }
+        return blocks
     }
 }
 

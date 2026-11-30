@@ -124,6 +124,8 @@ pub struct JevTurnTriage {
     pub instant_mood: String,
     /// High-level user intent
     pub intent: String,
+    /// Host conversational energy/attunement: `"eager_to_chat" | "normal" | "brief_or_busy" | "wants_quiet"`
+    pub engagement: String,
     /// Probability (0..1) that the prompt invites blind agreement/echoing rather than independent thought
     pub sycophancy_risk: f64,
     pub latency_ms: u64,
@@ -332,6 +334,18 @@ impl JevClient {
                 ),
             ),
             (
+                "engagement".to_string(),
+                JevQuestion::choice(
+                    "Read the user's conversational energy and whether they want DaFeiYu to talk more or keep quiet/brief.",
+                    [
+                        ("eager_to_chat", json!("Warm, chatty, playful, asking questions, sharing feelings, or asking to talk more")),
+                        ("normal", json!("Standard balanced conversational turn")),
+                        ("brief_or_busy", json!("Very terse reply ('ok', '嗯', '哦', '好'), rushed, or mentioning being busy/focused")),
+                        ("wants_quiet", json!("Explicitly asking for quiet, space, or saying '先忙', '别吵', '安静一会儿'")),
+                    ],
+                ),
+            ),
+            (
                 "sycophancy_risk".to_string(),
                 JevQuestion::noul(
                     "Is the user asking for validation, leading agreement, or an opinion where an independent companion should avoid blindly flattering or mirroring the user?",
@@ -356,6 +370,10 @@ impl JevClient {
                     .choice("intent")
                     .map(|(c, _)| c.to_string())
                     .unwrap_or_else(|| "chat".to_string()),
+                engagement: ans
+                    .choice("engagement")
+                    .map(|(c, _)| c.to_string())
+                    .unwrap_or_else(|| "normal".to_string()),
                 sycophancy_risk: ans.noul("sycophancy_risk"),
                 latency_ms: ans.latency_ms,
                 used_remote_jev: true,
@@ -519,6 +537,32 @@ fn heuristic_triage(prompt: &str) -> JevTurnTriage {
         0.25
     };
 
+    let engagement = if lower.contains("别吵")
+        || lower.contains("安静")
+        || lower.contains("先忙")
+        || lower.contains("闭嘴")
+        || lower.contains("少说话")
+        || lower.contains("别打扰")
+    {
+        "wants_quiet"
+    } else if matches!(trimmed, "嗯" | "哦" | "好" | "行" | "ok" | "好的" | "嗯嗯" | "收到" | "忙")
+        || (char_len <= 4 && (lower.contains("忙") || lower.contains("先")))
+    {
+        "brief_or_busy"
+    } else if char_len >= 16
+        || trimmed.contains('？')
+        || trimmed.contains('?')
+        || lower.contains("陪我聊")
+        || lower.contains("无聊")
+        || lower.contains("多说")
+        || lower.contains("展开")
+        || lower.contains("怎么看")
+    {
+        "eager_to_chat"
+    } else {
+        "normal"
+    };
+
     JevTurnTriage {
         complexity: if is_deep {
             "deep_reasoning".to_string()
@@ -527,6 +571,7 @@ fn heuristic_triage(prompt: &str) -> JevTurnTriage {
         },
         instant_mood: instant_mood.to_string(),
         intent: intent.to_string(),
+        engagement: engagement.to_string(),
         sycophancy_risk,
         latency_ms: 0,
         used_remote_jev: false,

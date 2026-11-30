@@ -16,6 +16,7 @@ pub struct SubjectiveAffectPlugin {
     pub noradrenaline_arousal: f32,
     pub oxytocin_bond: f32,
     pub autonomy_drive: f32,
+    pub social_longing: f32,
     pub host_turns_since_external: u32,
 }
 
@@ -27,6 +28,7 @@ impl Default for SubjectiveAffectPlugin {
             noradrenaline_arousal: 0.28,
             oxytocin_bond: 0.50,
             autonomy_drive: 0.55,
+            social_longing: 0.12,
             host_turns_since_external: 0,
         }
     }
@@ -60,10 +62,11 @@ impl GlandPlugin for SubjectiveAffectPlugin {
         for ev in events {
             match ev {
                 OrganismEvent::UserPrompt { .. } => {
-                    // Relatedness (oxytocin) warms up, arousal perks up; consecutive host-only turns
-                    // gently raise autonomy_drive (anti-echo-chamber homeostasis!)
+                    // Relatedness (oxytocin) warms up, social longing satisfied, arousal perks up;
+                    // consecutive host-only turns gently raise autonomy_drive (anti-echo-chamber homeostasis!)
                     self.oxytocin_bond = (self.oxytocin_bond + 0.04).min(0.95);
                     self.noradrenaline_arousal = (self.noradrenaline_arousal + 0.12).min(0.90);
+                    self.social_longing = 0.0;
                     self.host_turns_since_external = self.host_turns_since_external.saturating_add(1);
                     if self.host_turns_since_external >= 3 {
                         self.autonomy_drive = (self.autonomy_drive + 0.06).min(0.96);
@@ -73,10 +76,12 @@ impl GlandPlugin for SubjectiveAffectPlugin {
                     self.oxytocin_bond = (self.oxytocin_bond + 0.08 * intensity).min(1.0);
                     self.serotonin_serenity = (self.serotonin_serenity + 0.07 * intensity).min(1.0);
                     self.noradrenaline_arousal = (self.noradrenaline_arousal - 0.06 * intensity).max(0.10);
+                    self.social_longing = (self.social_longing - 0.55).max(0.0);
                 }
                 OrganismEvent::ConsumableFed { item_id } => {
                     self.oxytocin_bond = (self.oxytocin_bond + 0.06).min(1.0);
                     self.serotonin_serenity = (self.serotonin_serenity + 0.08).min(1.0);
+                    self.social_longing = (self.social_longing - 0.45).max(0.0);
                     if item_id == "americano_coffee" || item_id == "coffee" {
                         self.noradrenaline_arousal = (self.noradrenaline_arousal + 0.22).min(0.95);
                         self.dopamine_seeking = (self.dopamine_seeking + 0.14).min(0.98);
@@ -120,6 +125,8 @@ impl GlandPlugin for SubjectiveAffectPlugin {
         self.oxytocin_bond += (0.55 - self.oxytocin_bond) * (rate * 0.4);
         // Autonomy naturally builds gently during quiet time so she cultivates her own inner world
         self.autonomy_drive = (self.autonomy_drive + 0.0004 * dt_secs).clamp(0.35, 0.95);
+        // Relatedness social longing rises steadily during silence (~0.75 after 3 min) so she wants to chat!
+        self.social_longing = (self.social_longing + dt_secs / 240.0).clamp(0.0, 1.0);
     }
 
     fn modulate(&self, snapshot: &mut ModulatorSnapshot) {
@@ -128,6 +135,7 @@ impl GlandPlugin for SubjectiveAffectPlugin {
         snapshot.noradrenaline_arousal = self.noradrenaline_arousal;
         snapshot.oxytocin_bond = self.oxytocin_bond;
         snapshot.autonomy_drive = self.autonomy_drive;
+        snapshot.social_longing = self.social_longing;
         snapshot.lovheim_affect = self.classify_lovheim_affect().to_string();
 
         // SEEKING dopamine amplifies curiosity; low serenity elevates irritability
@@ -137,7 +145,9 @@ impl GlandPlugin for SubjectiveAffectPlugin {
             snapshot.irritability = (snapshot.irritability + (0.42 - self.serotonin_serenity) * 0.6).clamp(0.0, 1.0);
         }
 
-        if self.autonomy_drive >= 0.72 {
+        if self.social_longing >= 0.72 {
+            snapshot.somatic_tags.push("有点无聊想找主人搭话".to_string());
+        } else if self.autonomy_drive >= 0.72 {
             snapshot.somatic_tags.push("想保持独立视角与新鲜输入".to_string());
         } else if self.dopamine_seeking >= 0.75 {
             snapshot.somatic_tags.push("探索欲飙升".to_string());

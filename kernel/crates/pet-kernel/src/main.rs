@@ -297,6 +297,14 @@ async fn main() -> Result<()> {
             if ep.self_uncertainty > 0.30 || ep.host_uncertainty > 0.30 || snap.lifecycle_phase == LifecyclePhase::IdleBored {
                 tick_brain.maybe_run_curiosity_step(None).await;
             }
+
+            // Proactive Human Warmth: when quiet/bored and awake, naturally reach out to chat!
+            if ep.self_uncertainty <= 0.30 && ep.host_uncertainty <= 0.30 {
+                let pb = tick_brain.clone();
+                tokio::spawn(async move {
+                    let _ = pb.maybe_initiate_proactive_chat(false).await;
+                });
+            }
         }
     });
 
@@ -343,6 +351,7 @@ async fn main() -> Result<()> {
                     handler_working.lock().await.push("desktop", line, pe.ts_unix);
                 }
                 OrganismEvent::ConsumableFed { item_id } => {
+                    handler_brain.record_host_interaction();
                     let msg = match item_id.as_str() {
                         "white_rice" | "rice" => "吧唧吧唧炫完一大碗香喷喷的大白米饭，这下吃饱喵！🍚✨",
                         "americano_coffee" | "coffee" => "咕嘟咕嘟喝完冰美式！困意暂时退散~ ☕",
@@ -371,6 +380,7 @@ async fn main() -> Result<()> {
                         .await;
                 }
                 OrganismEvent::UserPetted { .. } => {
+                    handler_brain.record_host_interaction();
                     let _ = handler_body
                         .emit(KernelMessage::StreamEvent {
                             message_id: Uuid::new_v4().to_string(),
@@ -403,6 +413,12 @@ async fn main() -> Result<()> {
                         b.handle_query_current_status().await;
                     });
                 }
+                OrganismEvent::Command(CommandAction::TriggerProactiveChat) => {
+                    let b = handler_brain.clone();
+                    tokio::spawn(async move {
+                        let _ = b.maybe_initiate_proactive_chat(true).await;
+                    });
+                }
                 OrganismEvent::Command(CommandAction::TriggerSilentSurf { url }) => {
                     handler_brain.maybe_spawn_idle_surfing(url).await;
                 }
@@ -417,6 +433,7 @@ async fn main() -> Result<()> {
                 OrganismEvent::Command(CommandAction::ReloadConfig) => {
                     let fresh_cfg = PetConfig::load_or_default(&paths_for_handler.config_file());
                     let r = handler_brain.reload_llm_config(fresh_cfg.llm.clone());
+                    handler_brain.set_proactive_chat_enabled(fresh_cfg.organism.proactive_chat_enabled);
                     handler_evolver
                         .lock()
                         .await

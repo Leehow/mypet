@@ -329,6 +329,21 @@ async fn main() -> Result<()> {
             println!("{{\"ok\":true,\"action\":\"trigger_wake\"}}");
         }
 
+        "nudge" => {
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::TriggerProactiveChat),
+            )
+            .await?;
+            if let Some(msg) = wait_for_message(&mut stream, Duration::from_secs(30), |m| {
+                matches!(m, KernelMessage::AssistantMessage { .. })
+            })
+            .await?
+            {
+                print_kernel_msg(&msg, json_mode)?;
+            }
+        }
+
         "hormone-day" => {
             let day: u32 = args
                 .get(1)

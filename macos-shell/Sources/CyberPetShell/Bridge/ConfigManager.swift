@@ -12,6 +12,7 @@ final class ConfigManager: ObservableObject {
     @Published var petName: String = "大肥鱼"
     @Published var archetype: String = "geek_builder"
     @Published var evolutionMode: String = "conservative"
+    @Published var proactiveChatEnabled: Bool = true
 
     @Published var llmProvider: String = "auto"
     @Published var grokModel: String = "grok-4.7-build-fast"
@@ -157,6 +158,8 @@ final class ConfigManager: ObservableObject {
         archetype = "\(archetype)"
         evolution_mode = "\(evolutionMode)"
         post_op_observation_secs = 1800
+        proactive_chat_enabled = \(proactiveChatEnabled ? "true" : "false")
+        proactive_min_silence_secs = 180
 
         [duty_roster]
         workdays = [0, 1, 2, 3, 4]
@@ -251,6 +254,7 @@ final class ConfigManager: ObservableObject {
             case ("organism", "name"): self.petName = unquoted
             case ("organism", "archetype"): self.archetype = unquoted
             case ("organism", "evolution_mode"): self.evolutionMode = unquoted
+            case ("organism", "proactive_chat_enabled"): self.proactiveChatEnabled = (unquoted == "true")
             case ("llm", "provider"): self.llmProvider = unquoted
             case ("llm", "grok_model"): self.grokModel = unquoted
             case ("llm", "grok_reasoning"): self.grokReasoning = unquoted

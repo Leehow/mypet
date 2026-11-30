@@ -180,11 +180,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             client.$pendingSignOff
         )
         .receive(on: RunLoop.main)
-        .sink { [weak petPanel] expanded, drawerOpen, bubble, signOff in
+        .sink { [weak petPanel, weak self] expanded, drawerOpen, bubble, signOff in
             petPanel?.inputBarVisible = expanded
             petPanel?.extrasDrawerOpen = drawerOpen
             petPanel?.hasFloatingBubble = (bubble != nil)
             petPanel?.hasSignOffCard = (signOff != nil)
+            if bubble?.providerLabel == "proactive" {
+                self?.avatarLocalState.triggerBounce(strength: 0.95)
+            }
             if expanded {
                 // Ensure the panel clears the macOS Dock when opening the bottom input capsule
                 if let p = petPanel,

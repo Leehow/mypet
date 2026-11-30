@@ -850,3 +850,82 @@ async fn golden_jev_system1_parallel_triage_and_status_query() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[tokio::test]
+async fn golden_conversational_schedule_and_proactive_companion() {
+    use pet_brain::parse_conversational_schedule;
+    use pet_spine::KernelMessage;
+
+    // 1. Natural Chinese schedule parsing ("朝十晚七", "10点上班7点半下班", "今晚加班两小时", "今天放假")
+    let now = 1_764_520_000_u64;
+    let (wins, ot, summary, hours) =
+        parse_conversational_schedule("我以后改成朝十晚七上班啦", now).expect("parse 朝十晚七");
+    assert_eq!(wins.len(), 5);
+    assert_eq!(wins[0].start_minute_of_day, 10 * 60);
+    assert_eq!(wins[0].end_minute_of_day, 19 * 60);
+    assert!(ot.is_none());
+    assert_eq!(hours, Some((10, 0, 19, 0)));
+    assert!(summary.contains("10:00"));
+
+    let (_, ot2, sum2, _) =
+        parse_conversational_schedule("今晚可能要加班两小时", now).expect("parse overtime");
+    assert_eq!(ot2, Some(now + 7200));
+    assert!(sum2.contains("2 小时"));
+
+    let (_, ot3, sum3, _) =
+        parse_conversational_schedule("今天放假不上班啦", now).expect("parse day off");
+    assert!(ot3.is_none());
+    assert!(sum3.contains("放假"));
+
+    // 2. Proactive companion reach-out emits speech bubble + stores into WorkingMemory
+    let paths = temp_pet_paths("proactive");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let bus = NeuralBus::new(32);
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let working = Arc::new(Mutex::new(WorkingMemory::default()));
+    let brain = BrainEngine::new(
+        cfg,
+        blackboard,
+        bus,
+        memory,
+        working.clone(),
+        limbs,
+        body.clone(),
+    );
+
+    let opener = brain
+        .maybe_initiate_proactive_chat(true)
+        .await
+        .expect("proactive opener");
+    assert!(!opener.trim().is_empty());
+    assert!(body.messages().iter().any(|m| matches!(
+        m,
+        KernelMessage::StreamEvent { kind, provider, .. }
+            if kind == "text_delta" && provider.as_deref() == Some("proactive")
+    )));
+    assert!(working.lock().await.recent(2).iter().any(|e| e.source == "assistant"));
+
+    // 3. Adaptive Communication Attunement: eager chat raises receptivity, curt/quiet lowers it!
+    let r_base = brain.chat_receptivity();
+    let r_eager = brain.update_chat_receptivity("eager_to_chat", true);
+    assert!(r_eager > r_base, "Expected eager chat to raise receptivity ({r_base} -> {r_eager})");
+    let r_quiet = brain.update_chat_receptivity("wants_quiet", false);
+    assert!(r_quiet < 0.35, "Expected wants_quiet to sharply lower receptivity, got {r_quiet}");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
