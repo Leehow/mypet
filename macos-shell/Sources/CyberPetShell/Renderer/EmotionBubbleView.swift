@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 final class EmotionBubbleLocalState: ObservableObject {
     @Published var inputText: String = ""
+    @Published var pendingImages: [String] = []
     @Published var showExtrasDrawer: Bool = false
     @Published var showHistory: Bool = false
 }
@@ -25,6 +26,22 @@ struct EmotionBubbleView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
+            // Pasted / attached image preview thumbnails right above the input capsule
+            if !localState.pendingImages.isEmpty {
+                PendingImageAttachmentStrip(imagePaths: localState.pendingImages) { path in
+                    localState.pendingImages.removeAll { $0 == path }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(width: 320, alignment: .leading)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.blue.opacity(0.28), lineWidth: 0.9)
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             // Primary Minimal Frosted-Glass Pill Input Bar
             HStack(spacing: 8) {
                 Button {
@@ -39,7 +56,7 @@ struct EmotionBubbleView: View {
                 .buttonStyle(.plain)
                 .help("展开/收起生理状态与快捷投喂")
 
-                TextField("跟\(config.petName)说点什么，或贴网址…", text: $localState.inputText)
+                TextField("跟\(config.petName)说点什么，支持 ⌘V 贴图…", text: $localState.inputText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13, weight: .regular, design: .rounded))
                     .onSubmit { sendCurrentInput() }
@@ -48,6 +65,16 @@ struct EmotionBubbleView: View {
                             client.armBubbleAutoHideCountdown(reason: "typing")
                         }
                     }
+
+                Button {
+                    attachOrPasteImage()
+                } label: {
+                    Image(systemName: localState.pendingImages.isEmpty ? "photo.badge.plus" : "photo.stack.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(localState.pendingImages.isEmpty ? Color.secondary : Color.blue)
+                }
+                .buttonStyle(.plain)
+                .help("粘贴剪贴板图片（⌘V）或选择本地图片")
 
                 Button(action: sendCurrentInput) {
                     Image(systemName: "arrow.up")
@@ -94,6 +121,7 @@ struct EmotionBubbleView: View {
 
     private var canSend: Bool {
         !localState.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !localState.pendingImages.isEmpty
     }
 
     // MARK: - Optional Compact Drawer (Only Shown When Clicking `⋯`)
@@ -200,11 +228,27 @@ struct EmotionBubbleView: View {
         client.sendConsumable(item)
     }
 
+    private func attachOrPasteImage() {
+        let paths: [String]
+        if ClipboardImageHelper.clipboardHasImage() {
+            paths = ClipboardImageHelper.saveClipboardImages(petHome: config.petHome)
+        } else {
+            paths = ClipboardImageHelper.pickImagesViaOpenPanel(petHome: config.petHome)
+        }
+        guard !paths.isEmpty else { return }
+        for p in paths where !localState.pendingImages.contains(p) {
+            localState.pendingImages.append(p)
+        }
+        client.armBubbleAutoHideCountdown(reason: "image_attached")
+    }
+
     private func sendCurrentInput() {
         let trimmed = localState.inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let imgs = localState.pendingImages
+        guard !trimmed.isEmpty || !imgs.isEmpty else { return }
         localState.inputText = ""
+        localState.pendingImages = []
         localState.showExtrasDrawer = false
-        client.sendUserPrompt(trimmed)
+        client.sendUserPrompt(trimmed, imagePaths: imgs)
     }
 }

@@ -248,6 +248,15 @@ async fn main() -> Result<()> {
             if text.is_empty() {
                 bail!("usage: petctl chat <prompt> [--attach <path>]");
             }
+            let mut img_paths: Vec<String> = Vec::new();
+            for p in &attached_paths {
+                if matches!(
+                    p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()).as_deref(),
+                    Some("png") | Some("jpg") | Some("jpeg") | Some("webp")
+                ) {
+                    img_paths.push(p.to_string_lossy().to_string());
+                }
+            }
             let ticket = if attached_paths.is_empty() {
                 None
             } else {
@@ -264,6 +273,8 @@ async fn main() -> Result<()> {
                 OrganismEvent::UserPrompt {
                     text,
                     attached_ticket: ticket,
+                    image_paths: img_paths,
+                    image_ocr_text: None,
                 },
             )
             .await?;

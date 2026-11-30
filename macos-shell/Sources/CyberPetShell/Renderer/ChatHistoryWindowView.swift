@@ -4,6 +4,7 @@ import SwiftUI
 final class ChatHistoryLocalState: ObservableObject {
     @Published var searchText: String = ""
     @Published var draftReply: String = ""
+    @Published var pendingImages: [String] = []
 }
 
 /// Dedicated macOS window showing strictly host ↔ DaFeiYu chat history
@@ -107,9 +108,29 @@ struct ChatHistoryWindowView: View {
 
             Divider()
 
+            // Pending pasted / attached images preview strip
+            if !local.pendingImages.isEmpty {
+                PendingImageAttachmentStrip(imagePaths: local.pendingImages) { path in
+                    local.pendingImages.removeAll { $0 == path }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.blue.opacity(0.04))
+            }
+
             // Quick Reply Input Bar
             HStack(spacing: 8) {
-                TextField("继续跟\(config.petName)聊两句…", text: $local.draftReply)
+                Button {
+                    attachOrPasteImage()
+                } label: {
+                    Image(systemName: local.pendingImages.isEmpty ? "photo.badge.plus" : "photo.stack.fill")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(local.pendingImages.isEmpty ? Color.secondary : Color.blue)
+                }
+                .buttonStyle(.plain)
+                .help("粘贴剪贴板图片（⌘V）或选择本地图片")
+
+                TextField("继续跟\(config.petName)聊两句，支持 ⌘V 粘贴图片…", text: $local.draftReply)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13, design: .rounded))
                     .onSubmit { sendDraft() }
@@ -139,13 +160,28 @@ struct ChatHistoryWindowView: View {
 
     private var canSend: Bool {
         !local.draftReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !local.pendingImages.isEmpty
+    }
+
+    private func attachOrPasteImage() {
+        let paths: [String]
+        if ClipboardImageHelper.clipboardHasImage() {
+            paths = ClipboardImageHelper.saveClipboardImages(petHome: config.petHome)
+        } else {
+            paths = ClipboardImageHelper.pickImagesViaOpenPanel(petHome: config.petHome)
+        }
+        for p in paths where !local.pendingImages.contains(p) {
+            local.pendingImages.append(p)
+        }
     }
 
     private func sendDraft() {
         let text = local.draftReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let imgs = local.pendingImages
+        guard !text.isEmpty || !imgs.isEmpty else { return }
         local.draftReply = ""
-        client.sendUserPrompt(text)
+        local.pendingImages = []
+        client.sendUserPrompt(text, imagePaths: imgs)
     }
 
     @ViewBuilder
@@ -153,7 +189,11 @@ struct ChatHistoryWindowView: View {
         HStack(alignment: .bottom, spacing: 8) {
             if entry.isUser {
                 Spacer(minLength: 56)
-                VStack(alignment: .trailing, spacing: 3) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    if !entry.imagePaths.isEmpty {
+                        ExtractedImageStripView(imagePaths: entry.imagePaths, compact: true)
+                            .frame(maxWidth: 300, alignment: .trailing)
+                    }
                     Text(entry.text)
                         .font(.system(size: 13, design: .rounded))
                         .lineSpacing(3)

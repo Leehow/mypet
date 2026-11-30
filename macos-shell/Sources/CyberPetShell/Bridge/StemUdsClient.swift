@@ -150,14 +150,18 @@ final class StemUdsClient: ObservableObject {
 
     // MARK: - Outbound Shell -> Stem -> Kernel Actions
 
-    func sendUserPrompt(_ text: String, ticket: CapabilityTicket? = nil) {
+    func sendUserPrompt(_ text: String, ticket: CapabilityTicket? = nil, imagePaths: [String] = []) {
+        let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !imagePaths.isEmpty
+            ? "帮我看看这张图"
+            : text
         appendUserChatEntry(ChatLogEntry(
             isUser: true,
-            text: text,
+            text: effectiveText,
             mood: "user",
             surfUrl: nil,
-            toolTrace: ticket != nil ? ["drag-to-grant"] : [],
-            timestamp: Date()
+            toolTrace: ticket != nil ? ["drag-to-grant"] : (imagePaths.isEmpty ? [] : ["pasted-image:\(imagePaths.count)"]),
+            timestamp: Date(),
+            imagePaths: imagePaths
         ))
 
         // Optimistic immediate thought bubble at T=0ms so host gets instant feedback
@@ -167,30 +171,68 @@ final class StemUdsClient: ObservableObject {
         activeBubble = FloatingBubbleState(
             messageId: "pending-\(UUID().uuidString)",
             mode: .thinking,
-            thoughtText: "正在思考中…",
+            thoughtText: imagePaths.isEmpty ? "正在思考中…" : "🖼️ 正在端侧识图并思考中…",
             contentText: "",
             providerLabel: nil,
             updatedAt: Date(),
             stayUntilUserLeaves: true
         )
 
-        var eventDict: [String: Any] = [
-            "event_type": "user_prompt",
-            "text": text
-        ]
-        if let tk = ticket {
-            eventDict["attached_ticket"] = [
-                "ticket_id": tk.ticket_id,
-                "granted_paths": tk.granted_paths,
-                "read_only": tk.read_only,
-                "allow_network": tk.allow_network,
-                "expires_at_unix": tk.expires_at_unix
+        // Merge any pasted image paths into a read-only CapabilityTicket so Seatbelt scripts can inspect them too!
+        let mergedTicket: CapabilityTicket? = {
+            if imagePaths.isEmpty {
+                return ticket
+            }
+            var paths = ticket?.granted_paths ?? []
+            for p in imagePaths where !paths.contains(p) {
+                paths.append(p)
+            }
+            return CapabilityTicket(
+                ticket_id: ticket?.ticket_id ?? UUID().uuidString,
+                granted_paths: paths,
+                read_only: ticket?.read_only ?? true,
+                allow_network: ticket?.allow_network ?? false,
+                expires_at_unix: ticket?.expires_at_unix ?? UInt64(Date().timeIntervalSince1970) + 180
+            )
+        }()
+
+        let dispatchEnvelope: (String?) -> Void = { [weak self] ocrText in
+            guard let self = self else { return }
+            var eventDict: [String: Any] = [
+                "event_type": "user_prompt",
+                "text": effectiveText
             ]
+            if !imagePaths.isEmpty {
+                eventDict["image_paths"] = imagePaths
+            }
+            if let ocr = ocrText, !ocr.isEmpty {
+                eventDict["image_ocr_text"] = ocr
+            }
+            if let tk = mergedTicket {
+                eventDict["attached_ticket"] = [
+                    "ticket_id": tk.ticket_id,
+                    "granted_paths": tk.granted_paths,
+                    "read_only": tk.read_only,
+                    "allow_network": tk.allow_network,
+                    "expires_at_unix": tk.expires_at_unix
+                ]
+            }
+            self.sendEnvelope(message: [
+                "type": "organism_event",
+                "event": eventDict
+            ])
         }
-        sendEnvelope(message: [
-            "type": "organism_event",
-            "event": eventDict
-        ])
+
+        if imagePaths.isEmpty {
+            dispatchEnvelope(nil)
+        } else {
+            Task {
+                let ocr = await ClipboardImageHelper.runLocalVisionOCR(imagePaths: imagePaths)
+                await MainActor.run {
+                    dispatchEnvelope(ocr)
+                }
+            }
+        }
     }
 
     func sendConsumable(_ itemId: String) {

@@ -69,6 +69,10 @@ pub enum OrganismEvent {
     UserPrompt {
         text: String,
         attached_ticket: Option<CapabilityTicket>,
+        #[serde(default)]
+        image_paths: Vec<String>,
+        #[serde(default)]
+        image_ocr_text: Option<String>,
     },
     DesktopDigestChanged {
         app: String,

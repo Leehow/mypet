@@ -78,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let avatarLocalState = PetAvatarLocalState()
     private let settingsLocalState = SettingsLocalState()
     private let chatHistoryLocalState = ChatHistoryLocalState()
+    private var pasteMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -258,9 +259,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.openSettingsWindow(isOnboarding: true)
             }
         }
+
+        // Local Cmd+V monitor so pasting screenshots / copied images works seamlessly in both
+        // the floating quick-chat capsule AND the Chat History reply bar (normal text Cmd+V untouched!).
+        self.pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isCmdV = flags == .command && event.charactersIgnoringModifiers?.lowercased() == "v"
+            guard isCmdV, ClipboardImageHelper.clipboardHasImage() else {
+                return event
+            }
+            let saved = ClipboardImageHelper.saveClipboardImages(petHome: self.config.petHome)
+            guard !saved.isEmpty else { return event }
+            if self.chatHistoryWindow?.isKeyWindow == true {
+                for p in saved where !self.chatHistoryLocalState.pendingImages.contains(p) {
+                    self.chatHistoryLocalState.pendingImages.append(p)
+                }
+                return nil
+            }
+            if self.settingsWindow?.isKeyWindow == true {
+                return event
+            }
+            if !self.expansionStore.isExpanded {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                    self.expansionStore.isExpanded = true
+                }
+            }
+            for p in saved where !self.bubbleLocalState.pendingImages.contains(p) {
+                self.bubbleLocalState.pendingImages.append(p)
+            }
+            self.client.armBubbleAutoHideCountdown(reason: "paste_image")
+            return nil
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let m = pasteMonitor {
+            NSEvent.removeMonitor(m)
+            pasteMonitor = nil
+        }
         perception?.stop()
         ghostOverlay?.hideOverlay()
         client.stop()

@@ -136,6 +136,8 @@ fn golden_endocrine_two_process_duty_hormone_and_diet() {
         &[OrganismEvent::UserPrompt {
             text: "醒醒干活！".to_string(),
             attached_ticket: None,
+            image_paths: Vec::new(),
+            image_ocr_text: None,
         }],
     );
     assert_eq!(snap_wake.lifecycle_phase, LifecyclePhase::ActiveWork);
@@ -731,6 +733,8 @@ fn golden_subjective_affect_lovheim_and_anti_mirror_autonomy() {
             &[OrganismEvent::UserPrompt {
                 text: format!("你觉得我第 {i} 个想法对吧？"),
                 attached_ticket: None,
+                image_paths: Vec::new(),
+                image_ocr_text: None,
             }],
         );
     }

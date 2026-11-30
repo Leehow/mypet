@@ -534,10 +534,96 @@ impl LlmClient {
         Ok(None)
     }
 
+    /// Real-time SSE streaming completion supporting multimodal pasted images:
+    /// - Encodes local image files into base64 `image_url` parts and prefers native Vision (`grok-cli` / OpenAI-compat)
+    /// - Automatically falls back to text + local Apple Neural Engine Vision OCR on text-only providers!
+    pub async fn complete_streaming_multimodal(
+        &self,
+        messages: &[ChatMessage],
+        user_image_paths: &[String],
+        prefer_fast: bool,
+        chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<LlmStreamChunk>>,
+    ) -> Result<Option<LlmCompletion>> {
+        if user_image_paths.is_empty() {
+            return self.complete_streaming(messages, prefer_fast, chunk_tx).await;
+        }
+        let data_urls: Vec<String> = user_image_paths
+            .iter()
+            .take(3)
+            .filter_map(|p| encode_image_file_as_data_url(p))
+            .collect();
+        if data_urls.is_empty() {
+            return self.complete_streaming(messages, prefer_fast, chunk_tx).await;
+        }
+
+        let cfg = self.config.read().unwrap().clone();
+        if normalize_provider_alias(&cfg.provider) != "offline" {
+            // 1. Prefer Grok Vision (`grok-4.7-build-fast`) when logged in — native multimodal image understanding!
+            if grok_token().is_ok() {
+                let vision_grok = ResolvedProvider::GrokCli {
+                    model: if cfg.grok_model.is_empty() {
+                        DEFAULT_GROK_MODEL.to_string()
+                    } else {
+                        cfg.grok_model.clone()
+                    },
+                    reasoning_effort: Some(if cfg.grok_reasoning.is_empty() {
+                        "low".to_string()
+                    } else {
+                        cfg.grok_reasoning.clone()
+                    }),
+                };
+                if let Ok(Some(comp)) = self
+                    .complete_with_resolved_multimodal(
+                        vision_grok,
+                        messages,
+                        &data_urls,
+                        chunk_tx.clone(),
+                        1024,
+                    )
+                    .await
+                {
+                    return Ok(Some(comp));
+                }
+            }
+
+            // 2. If configured with a custom OpenAI-compatible multimodal gateway, try it with image_url too
+            let primary = self.resolve_provider(&cfg, prefer_fast);
+            if matches!(primary, ResolvedProvider::OpenAiCompat { .. }) {
+                if let Ok(Some(comp)) = self
+                    .complete_with_resolved_multimodal(
+                        primary,
+                        messages,
+                        &data_urls,
+                        chunk_tx.clone(),
+                        1024,
+                    )
+                    .await
+                {
+                    return Ok(Some(comp));
+                }
+            }
+        }
+
+        // 3. Seamless fallback to active text provider (which already has local Vision OCR text embedded!)
+        self.complete_streaming(messages, prefer_fast, chunk_tx).await
+    }
+
     async fn complete_with_resolved(
         &self,
         resolved: ResolvedProvider,
         messages: &[ChatMessage],
+        chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<LlmStreamChunk>>,
+        max_tokens: u32,
+    ) -> Result<Option<LlmCompletion>> {
+        self.complete_with_resolved_multimodal(resolved, messages, &[], chunk_tx, max_tokens)
+            .await
+    }
+
+    async fn complete_with_resolved_multimodal(
+        &self,
+        resolved: ResolvedProvider,
+        messages: &[ChatMessage],
+        last_user_image_urls: &[String],
         chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<LlmStreamChunk>>,
         max_tokens: u32,
     ) -> Result<Option<LlmCompletion>> {
@@ -610,10 +696,41 @@ impl LlmClient {
             }
         };
 
+        // Build JSON messages payload (attaching OpenAI-compatible `image_url` parts on the final user message when present!)
+        let messages_json: Vec<J> = if last_user_image_urls.is_empty() {
+            messages
+                .iter()
+                .map(|m| json!({ "role": m.role, "content": m.content }))
+                .collect()
+        } else {
+            let last_user_idx = messages.iter().rposition(|m| m.role == "user");
+            messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    if Some(i) == last_user_idx {
+                        let mut parts: Vec<J> = vec![json!({
+                            "type": "text",
+                            "text": m.content
+                        })];
+                        for data_url in last_user_image_urls {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": data_url }
+                            }));
+                        }
+                        json!({ "role": m.role, "content": parts })
+                    } else {
+                        json!({ "role": m.role, "content": m.content })
+                    }
+                })
+                .collect()
+        };
+
         // Note: intentionally omit `temperature` and `top_p` because Grok CLI proxy & OpenCode Go reject them!
         let mut body = json!({
             "model": model,
-            "messages": messages,
+            "messages": messages_json,
             "stream": true,
             "max_tokens": max_tokens
         });
@@ -849,4 +966,49 @@ fn opencode_session_id() -> String {
         format!("cyber-pet-{now}-{}", std::process::id())
     })
     .clone()
+}
+
+fn encode_image_file_as_data_url(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    let bytes = std::fs::read(p).ok()?;
+    // Guard against multi-dozen-MB raw files stalling HTTP upload (Swift normalizes to <=1600px PNG)
+    if bytes.is_empty() || bytes.len() > 6 * 1024 * 1024 {
+        return None;
+    }
+    let mime = match p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    };
+    Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }

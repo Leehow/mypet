@@ -171,12 +171,17 @@ struct FloatingBubbleView: View {
 
     private var activityWhisperPill: some View {
         HStack(alignment: .top, spacing: 8) {
-            Text(bubble.contentText)
-                .font(.system(size: 11.8, weight: .medium, design: .rounded))
-                .lineSpacing(3)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 280, alignment: .leading)
+            ScrollView {
+                Text(bubble.contentText)
+                    .font(.system(size: 11.8, weight: .medium, design: .rounded))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: 292, maxHeight: 220)
+            .fixedSize(horizontal: false, vertical: true)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 8.5, weight: .bold))

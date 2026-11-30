@@ -350,11 +350,21 @@ async fn main() -> Result<()> {
                 OrganismEvent::UserPrompt {
                     text,
                     attached_ticket,
+                    image_paths,
+                    image_ocr_text,
                 } => {
                     let b = handler_brain.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = b.handle_user_prompt(&text, attached_ticket).await {
-                            tracing::error!(error = %e, "handle_user_prompt failed");
+                        if let Err(e) = b
+                            .handle_user_prompt_with_images(
+                                &text,
+                                attached_ticket,
+                                image_paths,
+                                image_ocr_text,
+                            )
+                            .await
+                        {
+                            tracing::error!(error = %e, "handle_user_prompt_with_images failed");
                         }
                     });
                 }

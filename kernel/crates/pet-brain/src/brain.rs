@@ -448,6 +448,17 @@ impl BrainEngine {
         prompt: &str,
         ticket: Option<CapabilityTicket>,
     ) -> Result<BrainReply> {
+        self.handle_user_prompt_with_images(prompt, ticket, Vec::new(), None)
+            .await
+    }
+
+    pub async fn handle_user_prompt_with_images(
+        &self,
+        prompt: &str,
+        ticket: Option<CapabilityTicket>,
+        image_paths: Vec<String>,
+        image_ocr_text: Option<String>,
+    ) -> Result<BrainReply> {
         let msg_id = Uuid::new_v4().to_string();
         // Bump dialog generation & immediately cancel any in-flight background proactive chat or surfing
         // so background agents can NEVER hijack or race with the host's live conversation!
@@ -773,7 +784,8 @@ impl BrainEngine {
             }
         }
 
-        // Dropped file CapabilityTicket inspection
+        // Dropped non-image file CapabilityTicket inspection (pasted images go straight to Multimodal Vision + OCR!)
+        if image_paths.is_empty() {
         if let Some(ref tk) = ticket {
             if let Some(first_path) = tk.granted_paths.first() {
                 tool_trace.push(format!("ticket_granted: {}", first_path.display()));
@@ -818,9 +830,17 @@ impl BrainEngine {
                     .await;
             }
         }
+        }
 
         // Adaptive Computer-Use (Desktop CUA + Self-Discovery Friction Pivot -> Seatbelt Sandbox Script + PDF/PPT Figure Extractor!)
-        if ComputerTaskEngine::should_handle_as_computer_task(prompt) {
+        // When the user pasted image(s) directly to inspect ("帮我看看这张图"), don't mistakenly trigger PDF figure extraction!
+        let allow_computer_task = if !image_paths.is_empty() {
+            ComputerTaskEngine::should_handle_as_computer_task(prompt)
+                && !crate::computer_task::is_image_extraction_request(&lower)
+        } else {
+            ComputerTaskEngine::should_handle_as_computer_task(prompt)
+        };
+        if allow_computer_task {
             let mut act_hint = self.last_shown_bubble().unwrap_or_default();
             for act in self.recent_real_activities(4) {
                 act_hint.push(' ');
@@ -852,7 +872,7 @@ impl BrainEngine {
                         act_kind,
                         format!(
                             "刚帮主人执行电脑任务「{}」({:?})",
-                            prompt.chars().take(20).collect::<String>(),
+                            truncate_clean(prompt, 56),
                             outcome.route
                         ),
                         outcome
@@ -919,9 +939,36 @@ impl BrainEngine {
                 content: text,
             });
         }
+        let user_content_for_llm = if image_paths.is_empty() {
+            prompt.to_string()
+        } else {
+            tool_trace.push(format!("pasted_images:{}", image_paths.len()));
+            let names: Vec<String> = image_paths
+                .iter()
+                .map(|p| {
+                    std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(p)
+                        .to_string()
+                })
+                .collect();
+            match image_ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(ocr) => format!(
+                    "{prompt}\n\n[主人随这条消息粘贴了 {} 张图片：{}。端侧 Vision OCR 提取到的文字参考如下（你同时也能直接看到图片画面）：\n{ocr}]",
+                    image_paths.len(),
+                    names.join(", ")
+                ),
+                None => format!(
+                    "{prompt}\n\n[主人随这条消息粘贴了 {} 张图片：{}，请直接结合画面内容自然回应]",
+                    image_paths.len(),
+                    names.join(", ")
+                ),
+            }
+        };
         messages.push(ChatMessage {
             role: "user".to_string(),
-            content: prompt.to_string(),
+            content: user_content_for_llm,
         });
 
         let prefer_fast = snap.stamina < snap.stamina_cap * 0.30
@@ -1057,7 +1104,7 @@ impl BrainEngine {
 
         let llm_res = self
             .llm
-            .complete_streaming(&messages, prefer_fast, Some(chunk_tx))
+            .complete_streaming_multimodal(&messages, &image_paths, prefer_fast, Some(chunk_tx))
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "complete_streaming error; degrading gracefully");
@@ -1318,7 +1365,7 @@ impl BrainEngine {
                         "📖 好奇心爆棚（权重 {:.2}），正用沙盒工具 `{}` 研究你的「{}」…",
                         weighted_host.total_weight,
                         weighted_host.required_tool_name,
-                        weighted_host.artifact.title.chars().take(24).collect::<String>()
+                        truncate_clean(&weighted_host.artifact.title, 56)
                     );
                     self.record_real_activity(
                         if weighted_host.needs_new_tool { "forge_tool" } else { "study_paper" },
@@ -1337,7 +1384,7 @@ impl BrainEngine {
                         .await
                     {
                         Ok(out) => {
-                            let short_t: String = out.artifact_title.chars().take(24).collect();
+                            let short_t = truncate_clean(&out.artifact_title, 56);
                             let exact_bubble = if out.invented_new_tool {
                                 format!("✨ 沙盒小工具 `{}` 造好啦！顺手读完了你的「{}」，已记进索引和知识图谱~", out.tool_used, short_t)
                             } else {
@@ -1566,7 +1613,7 @@ impl BrainEngine {
                             let brief_title = title.clone().unwrap_or_else(|| topic_hint.clone());
                             let done_text = format!(
                                 "🌐 刚自己逛完「{}」，攒了点新鲜视角记进知识图谱~",
-                                brief_title.chars().take(26).collect::<String>()
+                                truncate_clean(&brief_title, 56)
                             );
                             if let Ok(mut g) = current_activity.write() {
                                 *g = done_text.clone();
@@ -1809,7 +1856,7 @@ impl BrainEngine {
         let msg_id = format!("proactive-{}", Uuid::new_v4());
         self.record_real_activity(
             "proactive_chat",
-            format!("刚主动找主人搭话：「{}」", line.chars().take(24).collect::<String>()),
+            format!("刚主动找主人搭话：「{}」", truncate_clean(&line, 160)),
             line.clone(),
             Some(line.clone()),
         );
@@ -2566,4 +2613,14 @@ fn persist_duty_hours_to_toml(
     let out = format!("{}\n", lines.join("\n"));
     std::fs::write(config_path, out)?;
     Ok(())
+}
+
+fn truncate_clean(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
 }
