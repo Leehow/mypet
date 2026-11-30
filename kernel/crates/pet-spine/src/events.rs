@@ -54,6 +54,8 @@ pub enum CommandAction {
         reasoning_effort: Option<String>,
     },
     ReloadConfig,
+    /// User single-clicked DaFeiYu to ask what she is doing & thinking right now
+    QueryCurrentStatus,
 }
 
 /// Neural Event Bus payload routed across three priorities.

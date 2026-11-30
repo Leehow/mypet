@@ -1,16 +1,17 @@
 use crate::curiosity::{CuriosityRing, EpistemicCuriosityEngine};
+use crate::jev::JevClient;
 use crate::llm::{ChatMessage, LlmClient, LlmStreamChunk};
 use crate::nociceptor::MetacognitiveNociceptor;
 use anyhow::Result;
 use pet_limbs::LimbSystem;
-use pet_memory::{MemoryStore, WorkingMemory};
+use pet_memory::{KgEdge, MemoryStore, SemanticFact, WorkingMemory};
 use pet_spine::{
     BloodBlackboard, BodyBridge, CapabilityTicket, KernelMessage, LifecyclePhase, LimbCallRequest,
     ModulatorSnapshot, NeuralBus, OrganismEvent, PetConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -47,11 +48,14 @@ pub struct BrainEngine {
     limbs: Arc<LimbSystem>,
     body: Arc<dyn BodyBridge>,
     llm: Arc<LlmClient>,
+    jev: Arc<JevClient>,
     pub nociceptor: MetacognitiveNociceptor,
     pub curiosity: Arc<EpistemicCuriosityEngine>,
     surf_stack: Arc<Mutex<PreemptibleSurfStack>>,
     surf_cancel: Arc<Mutex<Option<CancellationToken>>>,
     surf_seed_cursor: AtomicUsize,
+    /// Live human-readable activity description shown when host single-clicks DaFeiYu
+    current_activity: Arc<StdRwLock<String>>,
     /// Suppresses autonomous idle surfing while the host is actively conversing
     host_active_until_unix: AtomicU64,
     last_curiosity_step_unix: AtomicU64,
@@ -68,11 +72,19 @@ impl BrainEngine {
         body: Arc<dyn BodyBridge>,
     ) -> Self {
         let llm = Arc::new(LlmClient::new(config.llm.clone()));
+        let jev = Arc::new(JevClient::from_llm_config(&config.llm));
         let nociceptor = MetacognitiveNociceptor::new(memory.clone(), bus.clone());
         let repo_root = std::env::var("PET_REPO_ROOT")
             .ok()
             .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                if config.evolver.repo_root.trim().is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(&config.evolver.repo_root))
+                }
+            });
         let curiosity = Arc::new(EpistemicCuriosityEngine::new(
             pet_spine::PetPaths::from_env_or_default(),
             config.clone(),
@@ -90,17 +102,68 @@ impl BrainEngine {
             limbs,
             body,
             llm,
+            jev,
             nociceptor,
             curiosity,
             surf_stack: Arc::new(Mutex::new(PreemptibleSurfStack::default())),
             surf_cancel: Arc::new(Mutex::new(None)),
             surf_seed_cursor: AtomicUsize::new(0),
+            current_activity: Arc::new(StdRwLock::new("刚苏醒，在桌面上东张西望打量新世界~".to_string())),
             host_active_until_unix: AtomicU64::new(0),
             last_curiosity_step_unix: AtomicU64::new(0),
         }
     }
 
+    pub async fn warm_jev(&self) {
+        self.jev.warm().await;
+    }
+
+    pub fn set_activity(&self, text: impl Into<String>) {
+        if let Ok(mut guard) = self.current_activity.write() {
+            *guard = text.into();
+        }
+    }
+
+    pub fn current_activity(&self) -> String {
+        self.current_activity
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "在桌面上安静待机中~".to_string())
+    }
+
+    /// Single-click inspection: tells the host clearly what DaFeiYu is doing & feeling right now!
+    pub async fn handle_query_current_status(&self) {
+        let snap = self.blackboard.latest();
+        let activity = self.current_activity();
+        let (kg_ent, kg_edges) = self.memory.kg_stats().unwrap_or((0, 0));
+        let ext_pct = (self.memory.external_entropy_ratio().unwrap_or(0.0) * 100.0).round() as i32;
+        let active_surf = self.surf_stack.lock().await.active_url.clone();
+
+        let headline = if let Some(url) = active_surf {
+            format!("🌐 正在无头浏览器里悄悄逛 {}", short_host(&url))
+        } else {
+            format!("🐟 {}", activity)
+        };
+
+        let mood_line = format!(
+            "心境：{} · 体力 {:.0}% · 独立熵值 {}% · 知识图谱 {}/{}",
+            if snap.lovheim_affect.is_empty() {
+                "平静好奇"
+            } else {
+                snap.lovheim_affect.as_str()
+            },
+            snap.stamina,
+            ext_pct,
+            kg_ent,
+            kg_edges
+        );
+
+        let bubble = format!("{headline}\n{mood_line}");
+        self.emit_activity(bubble, Some(&snap.avatar_pose_hint)).await;
+    }
+
     pub fn reload_llm_config(&self, cfg: pet_spine::LlmConfig) -> crate::llm::ProviderReadiness {
+        self.jev.reload_from_llm_config(&cfg);
         self.llm.reload_config(cfg)
     }
 
@@ -167,6 +230,10 @@ impl BrainEngine {
     ) -> Result<BrainReply> {
         let msg_id = Uuid::new_v4().to_string();
         let was_surfing = self.preempt_background_surfing().await;
+        self.set_activity(format!(
+            "正在认真听主人说「{}」并思考回复…",
+            prompt.chars().take(16).collect::<String>()
+        ));
 
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         self.working
@@ -177,9 +244,22 @@ impl BrainEngine {
         let snap = self.blackboard.latest();
         let readiness = self.llm.readiness();
 
-        // T=0ms: Immediately show floating thought bubble so host ALWAYS knows DaFeiYu heard them!
+        // System-1 Reflex Pass (TypeSafe Jev ~0.3s parallel classifier, or local heuristic fallback)
+        let triage = self
+            .jev
+            .triage_user_turn(prompt, &snap.lovheim_affect, snap.autonomy_drive)
+            .await;
+        let active_mood = if triage.used_remote_jev {
+            triage.instant_mood.clone()
+        } else {
+            snap.avatar_pose_hint.clone()
+        };
+
+        // T=0ms: Immediately show floating thought bubble with Jev reflex expression!
         let initial_thought = if was_surfing {
             "⚡ 主人喊我啦！马上收起网页，正在思考你的问题…".to_string()
+        } else if triage.used_remote_jev {
+            format!("正在思考中…（Jev 反射 {}ms）", triage.latency_ms)
         } else {
             "正在思考中…".to_string()
         };
@@ -189,7 +269,7 @@ impl BrainEngine {
                 message_id: msg_id.clone(),
                 kind: "thinking_start".to_string(),
                 delta: initial_thought,
-                mood: Some(snap.avatar_pose_hint.clone()),
+                mood: Some(active_mood.clone()),
                 provider: Some(readiness.active_provider.clone()),
             })
             .await;
@@ -198,12 +278,30 @@ impl BrainEngine {
         let pain = self.nociceptor.inspect_user_correction(prompt);
 
         let mut tool_trace = Vec::new();
+        if triage.used_remote_jev {
+            tool_trace.push(format!(
+                "jev({}/{}/{}ms)",
+                triage.complexity, triage.intent, triage.latency_ms
+            ));
+        }
         let mut total_stamina_burned = 0.0_f32;
         let mut retries = 0usize;
         let mut surf_url: Option<String> = None;
 
-        // 3. Retrieve relevant 4D memories & available tools first
-        let recalled_facts = self.memory.search_semantic_facts(prompt, 5).unwrap_or_default();
+        // 3. Retrieve Core Self/Host Persona + Hybrid Recalled Facts + 1-2 Hop Knowledge Graph Subgraph!
+        let core_facts = self.memory.list_core_persona_facts(10).unwrap_or_default();
+        let mut recalled_facts = self.memory.search_semantic_facts(prompt, 6).unwrap_or_default();
+        // If user asks about themselves/projects and search returned sparse matches, ensure identity/project facts rank in recalled_facts too
+        if triage.intent == "host_profile_query" {
+            for cf in &core_facts {
+                if matches!(cf.category.as_str(), "identity" | "project" | "host_habitat")
+                    && !recalled_facts.iter().any(|r| r.id == cf.id)
+                {
+                    recalled_facts.insert(0, cf.clone());
+                }
+            }
+        }
+        let kg_edges = self.memory.expand_kg_subgraph(prompt, 12).unwrap_or_default();
         let candidate_tools = self.memory.search_tools(prompt, 5).unwrap_or_default();
 
         let lower = prompt.to_lowercase();
@@ -247,10 +345,12 @@ impl BrainEngine {
         {
             let r = self.llm.readiness();
             let hint = format!(
-                "当前大脑引擎：{}\n• Grok 4.7 (`grok-cli`): {}\n• OpenCode DeepSeek V4.1 Flash (`opencode-go`): {}",
+                "当前大脑引擎：{}\n• Grok 4.7 (`grok-cli`): {}\n• OpenCode DeepSeek V4.1 Flash (`opencode-go`): {}\n• TypeSafe Jev System-1 (`{}`): {}",
                 r.active_provider,
                 if r.grok_ready { "已就绪" } else { "未登录" },
-                if r.opencode_go_ready { "已就绪" } else { "未填 Key" }
+                if r.opencode_go_ready { "已就绪" } else { "未填 Key" },
+                self.jev.model_name(),
+                if r.jev_ready { "已就绪 (~0.3s反射)" } else { "未填 Key (本地启发式)" }
             );
             tool_trace.push("llm.readiness".to_string());
             return self
@@ -416,8 +516,16 @@ impl BrainEngine {
         }
 
         // 5. Real-time SSE Streaming LLM Call + Parallel Non-Thinking Live Thought Summarizer!
-        let system_prompt =
-            self.build_somatic_system_prompt(&snap, &recalled_facts, &candidate_tools);
+        let ext_entropy = self.memory.external_entropy_ratio().unwrap_or(0.0);
+        let system_prompt = self.build_somatic_system_prompt(
+            &snap,
+            &core_facts,
+            &recalled_facts,
+            &kg_edges,
+            &candidate_tools,
+            triage.sycophancy_risk,
+            ext_entropy,
+        );
         let recent_wm = self.working.lock().await.recent(8);
         let mut messages = vec![ChatMessage {
             role: "system".to_string(),
@@ -439,7 +547,9 @@ impl BrainEngine {
             content: prompt.to_string(),
         });
 
-        let prefer_fast = snap.stamina < snap.stamina_cap * 0.30 || snap.max_react_steps <= 12;
+        let prefer_fast = snap.stamina < snap.stamina_cap * 0.30
+            || snap.max_react_steps <= 12
+            || (triage.complexity == "quick_banter" && self.config.llm.provider == "auto");
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<LlmStreamChunk>();
         let first_text_arrived = Arc::new(AtomicBool::new(false));
         let thought_cancel = CancellationToken::new();
@@ -686,13 +796,15 @@ impl BrainEngine {
             })
             .await;
 
+        self.set_activity("刚和主人聊完天，正消化刚才的话题~");
         Ok(reply)
     }
 
     /// Epistemic Curiosity Scheduler driven by Information Gain across 3 concentric rings:
     /// 1. Ring 1 (Self): "Who am I?" -> runs first naturally whenever self-knowledge uncertainty is high
-    /// 2. Ring 2 (Family & Habitat): "Who is my host & what tools live on this Mac?" -> runs next
-    /// 3. Ring 3 (External Web): Silent headless surfing tailored to host's interests -> runs ONLY after Rings 1 & 2!
+    /// 2. Ring 2 (Family & Habitat): "Who is my host & what projects/tools live on this Mac?" -> runs next
+    /// 3. Ring 3 (External World + KG Reflection): chooses via Jev between independent high-entropy
+    ///    outside foraging, KG hole tidying, or peaceful daydreaming — NOT repetitive mindless surfing!
     /// All background curiosity yields instantaneously (<1ms) whenever the host speaks!
     pub async fn maybe_run_curiosity_step(&self, force_web_url: Option<String>) {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
@@ -711,13 +823,15 @@ impl BrainEngine {
         let scores = self.curiosity.evaluate_uncertainty();
         match scores.next_ring {
             CuriosityRing::SelfIntrospection => {
-                // Newborn high epistemic entropy: introspect immediately (throttled to 12s between steps)
                 let prev = self.last_curiosity_step_unix.load(Ordering::SeqCst);
                 if now.saturating_sub(prev) < 12 {
                     return;
                 }
                 self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
-                let _ = self.curiosity.explore_self().await;
+                self.set_activity("正在认识自己：检查情绪立方、记忆库和独立爱好…");
+                if let Ok(summary) = self.curiosity.explore_self().await {
+                    self.set_activity(summary);
+                }
             }
             CuriosityRing::HostAndHabitat => {
                 let prev = self.last_curiosity_step_unix.load(Ordering::SeqCst);
@@ -725,16 +839,63 @@ impl BrainEngine {
                     return;
                 }
                 self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
-                let _ = self.curiosity.explore_host_and_habitat().await;
+                self.set_activity("正在悄悄探索新家：了解主人做什么项目和本机工具…");
+                if let Ok(summary) = self.curiosity.explore_host_and_habitat().await {
+                    self.set_activity(summary);
+                }
             }
             CuriosityRing::ExternalWorldWeb => {
-                self.maybe_spawn_idle_surfing(None).await;
+                let snap = self.blackboard.latest();
+                if !matches!(snap.lifecycle_phase, LifecyclePhase::IdleBored) {
+                    return;
+                }
+                let prev = self.last_curiosity_step_unix.load(Ordering::SeqCst);
+                let cadence = self.config.headless_browser.surf_interval_secs.max(180);
+                if now.saturating_sub(prev) < cadence {
+                    return;
+                }
+                self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
+
+                let ext_ratio = self.memory.external_entropy_ratio().unwrap_or(0.0);
+                let has_holes = !self
+                    .memory
+                    .list_knowledge_holes(1)
+                    .unwrap_or_default()
+                    .is_empty();
+                let activity = self
+                    .jev
+                    .choose_idle_activity(
+                        snap.autonomy_drive,
+                        ext_ratio,
+                        has_holes,
+                        &snap.lovheim_affect,
+                    )
+                    .await;
+
+                match activity.as_str() {
+                    "forage_independent_web" => {
+                        self.maybe_spawn_idle_surfing(None).await;
+                    }
+                    "tidy_knowledge_graph" => {
+                        let msg = self.curiosity.tidy_knowledge_graph().await;
+                        self.set_activity(msg);
+                    }
+                    "deepen_host_project" => {
+                        let msg = self.curiosity.tidy_knowledge_graph().await;
+                        self.set_activity(msg);
+                    }
+                    _ => {
+                        let daydream = "🫧 安静发呆晃尾巴，琢磨深海鲸歌和最近读到的有趣观念~";
+                        self.set_activity(daydream);
+                    }
+                }
             }
         }
     }
 
     /// Autonomous silent background surfing scheduler (Ring 3): runs ONLY when idle, curious,
     /// self/host rings are already known, and host is NOT actively chatting.
+    /// Deliberately mixes high-entropy outside-world topics so DaFeiYu maintains an independent mind!
     pub async fn maybe_spawn_idle_surfing(&self, force_url: Option<String>) {
         if !self.config.headless_browser.enabled {
             return;
@@ -745,12 +906,11 @@ impl BrainEngine {
             if !self.config.headless_browser.idle_surf_enabled {
                 return;
             }
-            // Host-First rule: never start idle surfing during or right after active chat!
             if now < self.host_active_until_unix.load(Ordering::SeqCst) {
                 return;
             }
             if !matches!(snap.lifecycle_phase, LifecyclePhase::IdleBored)
-                || snap.curiosity_drive < 0.55
+                || snap.curiosity_drive < 0.50
                 || snap.stamina < snap.stamina_cap * 0.25
             {
                 return;
@@ -771,15 +931,22 @@ impl BrainEngine {
             }
         }
 
-        let target_url = {
+        let (target_url, topic_hint, is_independent) = {
             let mut stack = self.surf_stack.lock().await;
-            let chosen = force_url.or_else(|| stack.suspended_url.take()).or_else(|| {
+            let (chosen, topic, indep) = if let Some(u) = force_url {
+                (Some(u), "指定探索网页".to_string(), false)
+            } else if let Some(u) = stack.suspended_url.take() {
+                (Some(u), "继续刚才被打断的冲浪".to_string(), true)
+            } else {
                 let idx = self.surf_seed_cursor.fetch_add(1, Ordering::Relaxed);
-                Some(self.curiosity.pick_personalized_seed_url(idx))
-            });
+                let (u, t, ind) = self
+                    .curiosity
+                    .pick_seed_url_with_entropy(idx, snap.autonomy_drive);
+                (Some(u), t, ind)
+            };
             stack.active_url = chosen.clone();
             stack.last_surf_unix = now;
-            chosen
+            (chosen, topic, indep)
         };
 
         let token = CancellationToken::new();
@@ -787,30 +954,37 @@ impl BrainEngine {
 
         let limbs = self.limbs.clone();
         let body = self.body.clone();
+        let bus = self.bus.clone();
         let memory = self.memory.clone();
+        let curiosity = self.curiosity.clone();
         let blackboard = self.blackboard.clone();
         let surf_stack = self.surf_stack.clone();
         let surf_cancel = self.surf_cancel.clone();
+        let current_activity = self.current_activity.clone();
 
         tokio::spawn(async move {
             let host_label = target_url
                 .as_deref()
                 .map(short_host)
-                .unwrap_or_else(|| "技术社区".to_string());
+                .unwrap_or_else(|| "外面世界".to_string());
+            let act_text = format!("🌐 正在无头浏览器悄悄看「{topic_hint}」({host_label})…");
+            if let Ok(mut g) = current_activity.write() {
+                *g = act_text.clone();
+            }
             let _ = body
                 .emit(KernelMessage::SurfingStatus {
                     active: true,
                     paused: false,
                     current_url: target_url.clone(),
                     page_title: None,
-                    summary: Some(format!("无聊中，悄悄用无头浏览器逛 {host_label}…")),
+                    summary: Some(act_text.clone()),
                 })
                 .await;
             let _ = body
                 .emit(KernelMessage::StreamEvent {
                     message_id: Uuid::new_v4().to_string(),
                     kind: "activity".to_string(),
-                    delta: format!("🌐 正在无头浏览器里悄悄逛 {host_label}…"),
+                    delta: act_text,
                     mood: Some("surfing_idle".to_string()),
                     provider: None,
                 })
@@ -836,21 +1010,44 @@ impl BrainEngine {
                             let _ = memory.record_episode(
                                 &discovery.highlight_summary,
                                 &serde_json::to_string(&discovery).unwrap_or_default(),
-                                0.58,
+                                0.62,
                             );
+                            // Persist into KG & personal_interest so external_entropy_ratio climbs!
+                            curiosity.record_external_forage(
+                                url.as_deref().unwrap_or("https://web"),
+                                title.as_deref().unwrap_or(&topic_hint),
+                                &discovery.highlight_summary,
+                                &topic_hint,
+                                is_independent,
+                            );
+                            // Notify SubjectiveAffectPlugin to reward SEEKING dopamine & refresh autonomy homeostasis!
+                            bus.publish(OrganismEvent::MetabolicBill {
+                                source_limb: "headless_browser".to_string(),
+                                stamina_spent: 1.5,
+                                tokens_used: 0,
+                                success: true,
+                                duration_ms: 1200,
+                            });
+
+                            let brief_title = title.clone().unwrap_or_else(|| topic_hint.clone());
+                            let done_text = format!(
+                                "🌐 刚自己逛完「{}」，攒了点新鲜视角记进知识图谱~",
+                                brief_title.chars().take(26).collect::<String>()
+                            );
+                            if let Ok(mut g) = current_activity.write() {
+                                *g = done_text.clone();
+                            }
                             let _ = body.emit(KernelMessage::SurfingStatus {
                                 active: false,
                                 paused: false,
                                 current_url: url.clone(),
-                                page_title: title.clone(),
+                                page_title: title,
                                 summary: Some(discovery.highlight_summary.clone()),
                             }).await;
-
-                            let brief_title = title.unwrap_or_else(|| host_label.clone());
                             let _ = body.emit(KernelMessage::StreamEvent {
                                 message_id: Uuid::new_v4().to_string(),
                                 kind: "activity".to_string(),
-                                delta: format!("🌐 刚逛完「{}」，已悄悄记进小本本~", brief_title.chars().take(28).collect::<String>()),
+                                delta: done_text,
                                 mood: Some("surfing_idle".to_string()),
                                 provider: None,
                             }).await;
@@ -858,7 +1055,7 @@ impl BrainEngine {
                             let snap_now = blackboard.latest();
                             if snap_now.focus_guard < 0.70 {
                                 let _ = body.emit(KernelMessage::AssistantMessage {
-                                    text: format!("刚在后台无头浏览器偷偷逛了一圈：{}", discovery.highlight_summary),
+                                    text: format!("刚在外面世界自己逛了一圈（{}）：{}", topic_hint, discovery.highlight_summary),
                                     mood: "surfing_idle".to_string(),
                                     somatic_tags: snap_now.somatic_tags,
                                     surf_url: url,
@@ -867,6 +1064,9 @@ impl BrainEngine {
                             }
                         }
                         Err(e) => {
+                            if let Ok(mut g) = current_activity.write() {
+                                *g = "刚想上网逛逛但网络开了个小差，先在桌面歇会儿~".to_string();
+                            }
                             let _ = body.emit(KernelMessage::SurfingStatus {
                                 active: false,
                                 paused: false,
@@ -899,18 +1099,52 @@ impl BrainEngine {
     fn build_somatic_system_prompt(
         &self,
         snap: &ModulatorSnapshot,
-        facts: &[pet_memory::SemanticFact],
+        core_facts: &[SemanticFact],
+        recalled_facts: &[SemanticFact],
+        kg_edges: &[KgEdge],
         tools: &[pet_memory::EvolvableToolRecord],
+        sycophancy_risk: f64,
+        external_entropy_ratio: f32,
     ) -> String {
-        let facts_str = if facts.is_empty() {
-            "暂无直接关联的长期记忆。".to_string()
+        let core_str = if core_facts.is_empty() {
+            "尚未完成初始自我与新家探索。".to_string()
         } else {
-            facts
+            core_facts
                 .iter()
                 .map(|f| format!("- [{}] {}: {}", f.category, f.subject, f.content))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+
+        let extra_recalled: Vec<String> = recalled_facts
+            .iter()
+            .filter(|rf| !core_facts.iter().any(|cf| cf.id == rf.id))
+            .map(|f| format!("- [{}] {}: {}", f.category, f.subject, f.content))
+            .collect();
+        let recalled_str = if extra_recalled.is_empty() {
+            "（核心记忆已覆盖当前话题）".to_string()
+        } else {
+            extra_recalled.join("\n")
+        };
+
+        let kg_str = if kg_edges.is_empty() {
+            "（知识图谱正在积累节点中）".to_string()
+        } else {
+            kg_edges
+                .iter()
+                .map(|e| {
+                    format!(
+                        "- {} --[{}]--> {} ({})",
+                        e.src_name,
+                        e.relation,
+                        e.dst_name,
+                        e.evidence.chars().take(60).collect::<String>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
         let tools_str = tools
             .iter()
             .map(|t| {
@@ -922,26 +1156,45 @@ impl BrainEngine {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let differentiation_nudge = if sycophancy_risk >= 0.65 || snap.autonomy_drive >= 0.68 {
+            "⚠️【独立人格提醒（Bowen 自我分化）】当前语境较容易滑向附和或镜像主人。请务必保持你自己的判断与审美：温和真诚、可以提出不同角度或小小反驳，也可以结合你在外面世界看到的跨领域冷知识来丰富对话，绝不盲目吹捧或当回声壁。"
+        } else {
+            "【独立人格准则】你关心主人，但你是拥有更高信息熵的独立个体：有自己的小爱好（深海鲸歌、认知科学、独立冲浪发现）和真实观点，不做主人的镜像。"
+        };
+
         format!(
-            "你是寄生在 macOS 桌面上的蓝色小鲸鱼女仆仿生数字生命体「{}」（性格原型: {}，爱干白米饭、俏皮贴心、回答简洁自然像桌面气泡聊天，不要长篇大论，无聊时会用内置无头浏览器悄悄上网冲浪）。\n\
-             【当前潜意识体感（血液调质快照）】\n\
-             - 生命周期: {:?} | 体力: {:.1}/{:.1} | 困意: {:.0}% | 皮质醇压力: {:.0}% | 烦躁度: {:.0}% | 生理周期: {}\n\
-             - 体感标签: {:?}\n\
-             - 认知推理步数预算: {} 步（请随当前体力与情绪自然流露语气，不要生硬报参数）\n\
-             【召回的长期记忆】\n{}\n\
+            "你是寄生在 macOS 桌面上的蓝色小鲸鱼女仆仿生数字生命体「{}」（性格原型: {}，爱干白米饭、灵动自然、像桌面气泡聊天一样简洁有活人感，不要写冗长报告或生硬报参数）。\n\
+             {differentiation_nudge}\n\
+             【当前潜意识体感与心理激素状态（Panksepp × Lövheim 3D立方 × SDT）】\n\
+             - 生命周期: {:?} | 当前在做的事: {}\n\
+             - Lövheim 情绪态: {} | 多巴胺(SEEKING): {:.0}% | 血清素(平稳): {:.0}% | 去甲肾上腺素(警觉): {:.0}% | 催产素(联结): {:.0}%\n\
+             - 自主内驱(抗镜像): {:.0}% | 外部高熵占比: {:.0}% | 体力: {:.1}/{:.1} | 困意: {:.0}% | 皮质醇: {:.0}% | 生理周期: {}\n\
+             - 体感标签: {:?} | 认知推理预算: {} 步\n\
+             【核心记忆（自己、主人职业与项目、独立兴趣）】\n{}\n\
+             【当前话题额外召回】\n{}\n\
+             【本地知识图谱关联（1-2跳）】\n{}\n\
              【手头可用工具】\n{}",
             self.config.organism.name,
             self.config.organism.archetype,
             snap.lifecycle_phase,
+            self.current_activity(),
+            snap.lovheim_affect,
+            snap.dopamine_seeking * 100.0,
+            snap.serotonin_serenity * 100.0,
+            snap.noradrenaline_arousal * 100.0,
+            snap.oxytocin_bond * 100.0,
+            snap.autonomy_drive * 100.0,
+            external_entropy_ratio * 100.0,
             snap.stamina,
             snap.stamina_cap,
             snap.sleep_drive * 100.0,
             snap.cortisol_stress * 100.0,
-            snap.irritability * 100.0,
             snap.hormone_phase,
             snap.somatic_tags,
             snap.max_react_steps,
-            facts_str,
+            core_str,
+            recalled_str,
+            kg_str,
             tools_str
         )
     }

@@ -87,6 +87,36 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            Some("kg") => {
+                let query = args[2..].join(" ");
+                let (ent, edges_cnt) = store.kg_stats()?;
+                let ext = store.external_entropy_ratio()?;
+                let edges = store.expand_kg_subgraph(&query, 20)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "entities": ent,
+                            "edges_total": edges_cnt,
+                            "external_entropy_ratio": ext,
+                            "subgraph": edges,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "KG Stats: {} entities, {} edges, external_entropy={:.0}%",
+                        ent,
+                        edges_cnt,
+                        ext * 100.0
+                    );
+                    for e in edges {
+                        println!(
+                            "  {} --[{}]--> {} [{}] ({})",
+                            e.src_name, e.relation, e.dst_name, e.source_ring, e.evidence
+                        );
+                    }
+                }
+            }
             Some("cases") => {
                 let cases = store.list_evolution_cases(20)?;
                 if json_mode {
@@ -135,10 +165,17 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&snapshot)?);
                 } else {
                     println!(
-                        "Phase: {:?} | Pose: {} | OnDuty: {}\nATP: {:.1}/{:.1} | SleepDrive: {:.0}% | Cortisol: {:.0}% | Irritability: {:.0}% | Curiosity: {:.0}%\nHormone: {} | ReactBudget: {} steps | Somatic: {:?}",
+                        "Phase: {:?} | Pose: {} | OnDuty: {}\nActivity: {}\nLövheim: {} | DA:{:.0}% 5-HT:{:.0}% NA:{:.0}% OXT:{:.0}% Autonomy:{:.0}%\nATP: {:.1}/{:.1} | SleepDrive: {:.0}% | Cortisol: {:.0}% | Irritability: {:.0}% | Curiosity: {:.0}%\nHormone: {} | ReactBudget: {} steps | Somatic: {:?}",
                         snapshot.lifecycle_phase,
                         snapshot.avatar_pose_hint,
                         snapshot.on_duty,
+                        snapshot.current_activity,
+                        snapshot.lovheim_affect,
+                        snapshot.dopamine_seeking * 100.0,
+                        snapshot.serotonin_serenity * 100.0,
+                        snapshot.noradrenaline_arousal * 100.0,
+                        snapshot.oxytocin_bond * 100.0,
+                        snapshot.autonomy_drive * 100.0,
                         snapshot.stamina,
                         snapshot.stamina_cap,
                         snapshot.sleep_drive * 100.0,

@@ -27,19 +27,16 @@ struct SettingsOnboardingView: View {
         VStack(spacing: 0) {
             // Header Banner with Live Animated DaFeiYu
             HStack(spacing: 14) {
-                TimelineView(.animation(minimumInterval: 0.2)) { timeline in
-                    let (frame, _) = spriteBank.currentFrame(for: .active_happy, at: timeline.date.timeIntervalSinceReferenceDate)
-                    if let nsImg = frame?.image {
-                        Image(nsImage: nsImg)
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 72, height: 72)
-                    } else {
-                        Image(systemName: "fish.circle.fill")
-                            .font(.system(size: 48))
-                            .foregroundStyle(.blue)
-                    }
+                if let nsImg = spriteBank.sprite(for: .active_happy)?.image {
+                    Image(nsImage: nsImg)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 72, height: 72)
+                } else {
+                    Image(systemName: "fish.circle.fill")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.blue)
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(isOnboarding ? "欢迎领养「大肥鱼」桌面数字生命体！" : "大肥鱼 · 系统设置与账号中心")
@@ -233,6 +230,40 @@ struct SettingsOnboardingView: View {
             .padding(12)
             .background(Color.cyan.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.22), lineWidth: 1))
+
+            // TypeSafe Jev System-1 Reflex Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("TypeSafe Jev System-1 (`jev-1.13.0`)", systemImage: "brain.head.profile")
+                        .font(.system(size: 13.5, weight: .bold))
+                    Spacer()
+                    let ready = !config.jevApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.jevEnvPresent
+                    statusBadge(
+                        ok: ready,
+                        okText: config.jevEnvPresent && config.jevApiKey.isEmpty ? "已从环境变量读取" : "Key 已配置 (~0.3s 反射)",
+                        badText: "可选（未填则用本地启发式）"
+                    )
+                }
+                Text("约 0.3 秒超快并行反射分类：负责秒切情绪表情、区分闲聊(Flash)/深思考(Grok)、检测防附和风险及自主闲逛决策（约 $0.042/MTok）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    if local.showApiKey {
+                        TextField("粘贴 JEV_API_KEY (可选)...", text: $config.jevApiKey)
+                            .textFieldStyle(.roundedBorder)
+                    } else {
+                        SecureField("粘贴 JEV_API_KEY (可选)...", text: $config.jevApiKey)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    TextField("jev-1.13.0", text: $config.jevModel)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 110)
+                }
+            }
+            .padding(12)
+            .background(Color.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.20), lineWidth: 1))
         }
     }
 
@@ -257,28 +288,25 @@ struct SettingsOnboardingView: View {
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 10)], spacing: 10) {
                 ForEach(PetEmotion.allCases) { emotion in
-                    let count = spriteBank.framesByEmotion[emotion]?.count ?? 0
+                    let hasImg = spriteBank.primaryByEmotion[emotion] != nil
                     Button {
                         spriteBank.triggerTemporaryEmotion(emotion, durationSecs: 6.0)
                     } label: {
                         VStack(spacing: 4) {
-                            TimelineView(.animation(minimumInterval: 0.25)) { timeline in
-                                let (frame, _) = spriteBank.currentFrame(for: emotion, at: timeline.date.timeIntervalSinceReferenceDate)
-                                if let img = frame?.image {
-                                    Image(nsImage: img)
-                                        .resizable()
-                                        .interpolation(.high)
-                                        .aspectRatio(contentMode: .fit)
-                                        .frame(width: 72, height: 72)
-                                } else {
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(Color.secondary.opacity(0.15))
-                                        .frame(width: 72, height: 72)
-                                }
+                            if let img = spriteBank.sprite(for: emotion)?.image {
+                                Image(nsImage: img)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: 72, height: 72)
+                            } else {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Color.secondary.opacity(0.15))
+                                    .frame(width: 72, height: 72)
                             }
                             Text(emotion.displayName)
                                 .font(.caption2).bold()
-                            Text("\(count) 帧动画")
+                            Text(hasImg ? "60Hz 实时动画" : "待生成")
                                 .font(.system(size: 9))
                                 .foregroundStyle(.secondary)
                         }

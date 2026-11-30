@@ -101,7 +101,7 @@ struct EmotionBubbleView: View {
                     .frame(width: 7, height: 7)
                 Text("ATP \(Int(client.snapshot.stamina))/\(Int(client.snapshot.stamina_cap))")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                Text("· 困意 \(Int(client.snapshot.sleep_drive * 100))%")
+                Text("· 独立度 \(Int(client.snapshot.autonomy_drive * 100))%")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Text("· \(client.snapshot.hormone_phase)")

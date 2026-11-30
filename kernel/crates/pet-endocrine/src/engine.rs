@@ -1,5 +1,6 @@
 use crate::plugins::{
     DutyRosterPlugin, HormoneCyclePlugin, MetabolicDietPlugin, SoulWeightsPlugin,
+    SubjectiveAffectPlugin,
 };
 use pet_spine::{
     CommandAction, GlandPlugin, LifecyclePhase, ModulatorSnapshot, OrganismEvent, PetConfig,
@@ -66,6 +67,7 @@ impl EndocrineEngine {
             &cfg.hormone_cycle,
         )));
         engine.register_plugin(Box::new(MetabolicDietPlugin::default()));
+        engine.register_plugin(Box::new(SubjectiveAffectPlugin::default()));
         engine
     }
 
@@ -205,6 +207,13 @@ impl EndocrineEngine {
             sleep_inertia_secs: self.core.sleep_inertia_secs.ceil() as u64,
             hormone_phase: "neutral".to_string(),
             timestamp_unix: now_unix,
+            dopamine_seeking: 0.58,
+            serotonin_serenity: 0.70,
+            noradrenaline_arousal: 0.28,
+            oxytocin_bond: 0.52,
+            autonomy_drive: 0.55,
+            lovheim_affect: "安宁与独立自洽".to_string(),
+            current_activity: String::new(),
         };
 
         if self.core.sleep_inertia_secs > 0.0 {

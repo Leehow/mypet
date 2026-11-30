@@ -159,6 +159,12 @@ async fn main() -> Result<()> {
         body.clone(),
     ));
 
+    // Pre-warm TypeSafe Jev System-1 TLS socket in background if JEV_API_KEY is configured
+    let warm_brain = brain.clone();
+    tokio::spawn(async move {
+        warm_brain.warm_jev().await;
+    });
+
     let evolver = Arc::new(Mutex::new(EvolutionEngine::new(
         paths.clone(),
         memory.clone(),
@@ -197,7 +203,8 @@ async fn main() -> Result<()> {
             interval.tick().await;
             let now = chrono::Utc::now().timestamp().max(0) as u64;
             let batch = std::mem::take(&mut *tick_buf.lock().await);
-            let snap = tick_endocrine.lock().await.tick(1.0, now, &batch);
+            let mut snap = tick_endocrine.lock().await.tick(1.0, now, &batch);
+            snap.current_activity = tick_brain.current_activity();
             tick_blackboard.publish(snap.clone());
             let _ = tick_body
                 .emit(KernelMessage::ModulatorSnapshot {
@@ -210,11 +217,13 @@ async fn main() -> Result<()> {
                 match snap.lifecycle_phase {
                     LifecyclePhase::NremConsolidating => {
                         tracing::info!("Entered NREM sleep: running episodic consolidation & chronic audit");
+                        let msg = "💤 困啦，抱住小鲸鱼进入浅睡，把今天的记忆整理进脑海…";
+                        tick_brain.set_activity(msg);
                         let _ = tick_body
                             .emit(KernelMessage::StreamEvent {
                                 message_id: Uuid::new_v4().to_string(),
                                 kind: "activity".to_string(),
-                                delta: "💤 困啦，抱住小鲸鱼进入浅睡，把今天的记忆整理进脑海…".to_string(),
+                                delta: msg.to_string(),
                                 mood: Some("sleeping_nrem".to_string()),
                                 provider: None,
                             })
@@ -226,11 +235,13 @@ async fn main() -> Result<()> {
                     }
                     LifecyclePhase::RemDreaming => {
                         tracing::info!("Entered REM dream: scanning DreamForge candidates");
+                        let msg = "✨ 进入 REM 梦境：检查有没有常用脚本可以淬火打铁成 Wasm…";
+                        tick_brain.set_activity(msg);
                         let _ = tick_body
                             .emit(KernelMessage::StreamEvent {
                                 message_id: Uuid::new_v4().to_string(),
                                 kind: "activity".to_string(),
-                                delta: "✨ 进入 REM 梦境：检查有没有常用脚本可以淬火打铁成 Wasm…".to_string(),
+                                delta: msg.to_string(),
                                 mood: Some("dreaming_rem".to_string()),
                                 provider: None,
                             })
@@ -240,26 +251,30 @@ async fn main() -> Result<()> {
                         }
                     }
                     LifecyclePhase::IdleBored => {
+                        let msg = "🫧 摸鱼发呆中，等会儿自己琢磨点新东西或逛逛外面世界~";
+                        tick_brain.set_activity(msg);
                         let _ = tick_body
                             .emit(KernelMessage::StreamEvent {
                                 message_id: Uuid::new_v4().to_string(),
                                 kind: "activity".to_string(),
-                                delta: "🫧 摸鱼发呆中，等会儿打算偷偷上网逛逛~".to_string(),
+                                delta: msg.to_string(),
                                 mood: Some("active_happy".to_string()),
                                 provider: None,
                             })
                             .await;
                     }
                     LifecyclePhase::ActiveWork if matches!(prev_phase, LifecyclePhase::RemDreaming | LifecyclePhase::NremConsolidating) => {
+                        let msg = if snap.sleep_inertia_secs > 0 {
+                            "💢 呜…刚睡着就被叫醒了，有点起床气哦！"
+                        } else {
+                            "☀️ 睡饱醒来啦，精力满格喵！"
+                        };
+                        tick_brain.set_activity(msg);
                         let _ = tick_body
                             .emit(KernelMessage::StreamEvent {
                                 message_id: Uuid::new_v4().to_string(),
                                 kind: "activity".to_string(),
-                                delta: if snap.sleep_inertia_secs > 0 {
-                                    "💢 呜…刚睡着就被叫醒了，有点起床气哦！".to_string()
-                                } else {
-                                    "☀️ 睡饱醒来啦，精力满格喵！".to_string()
-                                },
+                                delta: msg.to_string(),
                                 mood: Some(snap.avatar_pose_hint.clone()),
                                 provider: None,
                             })
@@ -382,6 +397,12 @@ async fn main() -> Result<()> {
                             .mark_case_rolled_back(case_id.trim(), &context_dump);
                     }
                 }
+                OrganismEvent::Command(CommandAction::QueryCurrentStatus) => {
+                    let b = handler_brain.clone();
+                    tokio::spawn(async move {
+                        b.handle_query_current_status().await;
+                    });
+                }
                 OrganismEvent::Command(CommandAction::TriggerSilentSurf { url }) => {
                     handler_brain.maybe_spawn_idle_surfing(url).await;
                 }
@@ -401,10 +422,11 @@ async fn main() -> Result<()> {
                         .await
                         .set_evolution_mode(fresh_cfg.organism.evolution_mode);
                     let reload_msg = format!(
-                        "⚙ 配置已生效：{}（Grok: {} · DeepSeek Flash: {}）",
+                        "⚙ 配置已生效：{}（Grok: {} · DeepSeek: {} · Jev: {}）",
                         r.active_provider,
                         if r.grok_ready { "就绪" } else { "未登录" },
-                        if r.opencode_go_ready { "就绪" } else { "未填Key" }
+                        if r.opencode_go_ready { "就绪" } else { "未填Key" },
+                        if r.jev_ready { "就绪" } else { "未填Key" }
                     );
                     let _ = handler_body
                         .emit(KernelMessage::StreamEvent {

@@ -135,23 +135,33 @@ struct FloatingBubbleView: View {
         .shadow(color: Color.black.opacity(0.16), radius: 18, y: 8)
     }
 
-    // MARK: - 3. Compact Live Activity Whisper Pill
+    // MARK: - 3. Compact Live Activity / Current Status Card
 
     private var activityWhisperPill: some View {
-        HStack(spacing: 6) {
+        HStack(alignment: .top, spacing: 8) {
             Text(bubble.contentText)
-                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .font(.system(size: 11.8, weight: .medium, design: .rounded))
+                .lineSpacing(3)
                 .foregroundStyle(.primary)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 280, alignment: .leading)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.ultraThickMaterial, in: Capsule())
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
+        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            Capsule()
-                .stroke(Color.blue.opacity(0.24), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.blue.opacity(0.28), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.12), radius: 10, y: 4)
+        .shadow(color: Color.black.opacity(0.14), radius: 12, y: 5)
     }
 
     // MARK: - Bubble Tails

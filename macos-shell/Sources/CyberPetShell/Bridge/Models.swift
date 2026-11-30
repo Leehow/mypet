@@ -16,6 +16,97 @@ struct ModulatorSnapshot: Codable, Equatable {
     var sleep_inertia_secs: UInt64
     var hormone_phase: String
     var timestamp_unix: UInt64
+    // Psychology-grounded subjective neuromodulators (Panksepp × Lövheim × SDT/Bowen)
+    var dopamine_seeking: Double
+    var serotonin_serenity: Double
+    var noradrenaline_arousal: Double
+    var oxytocin_bond: Double
+    var autonomy_drive: Double
+    var lovheim_affect: String
+    var current_activity: String
+
+    enum CodingKeys: String, CodingKey {
+        case lifecycle_phase, stamina, stamina_cap, sleep_drive, curiosity_drive
+        case cortisol_stress, irritability, focus_guard, max_react_steps
+        case somatic_tags, avatar_pose_hint, on_duty, sleep_inertia_secs
+        case hormone_phase, timestamp_unix
+        case dopamine_seeking, serotonin_serenity, noradrenaline_arousal
+        case oxytocin_bond, autonomy_drive, lovheim_affect, current_activity
+    }
+
+    init(
+        lifecycle_phase: String,
+        stamina: Double,
+        stamina_cap: Double,
+        sleep_drive: Double,
+        curiosity_drive: Double,
+        cortisol_stress: Double,
+        irritability: Double,
+        focus_guard: Double,
+        max_react_steps: Int,
+        somatic_tags: [String],
+        avatar_pose_hint: String,
+        on_duty: Bool,
+        sleep_inertia_secs: UInt64,
+        hormone_phase: String,
+        timestamp_unix: UInt64,
+        dopamine_seeking: Double = 0.58,
+        serotonin_serenity: Double = 0.70,
+        noradrenaline_arousal: Double = 0.28,
+        oxytocin_bond: Double = 0.52,
+        autonomy_drive: Double = 0.55,
+        lovheim_affect: String = "愉悦与沉浸 (Joy / Flow)",
+        current_activity: String = "在桌面上安静打量世界~"
+    ) {
+        self.lifecycle_phase = lifecycle_phase
+        self.stamina = stamina
+        self.stamina_cap = stamina_cap
+        self.sleep_drive = sleep_drive
+        self.curiosity_drive = curiosity_drive
+        self.cortisol_stress = cortisol_stress
+        self.irritability = irritability
+        self.focus_guard = focus_guard
+        self.max_react_steps = max_react_steps
+        self.somatic_tags = somatic_tags
+        self.avatar_pose_hint = avatar_pose_hint
+        self.on_duty = on_duty
+        self.sleep_inertia_secs = sleep_inertia_secs
+        self.hormone_phase = hormone_phase
+        self.timestamp_unix = timestamp_unix
+        self.dopamine_seeking = dopamine_seeking
+        self.serotonin_serenity = serotonin_serenity
+        self.noradrenaline_arousal = noradrenaline_arousal
+        self.oxytocin_bond = oxytocin_bond
+        self.autonomy_drive = autonomy_drive
+        self.lovheim_affect = lovheim_affect
+        self.current_activity = current_activity
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.lifecycle_phase = try c.decodeIfPresent(String.self, forKey: .lifecycle_phase) ?? "ActiveWork"
+        self.stamina = try c.decodeIfPresent(Double.self, forKey: .stamina) ?? 85
+        self.stamina_cap = try c.decodeIfPresent(Double.self, forKey: .stamina_cap) ?? 100
+        self.sleep_drive = try c.decodeIfPresent(Double.self, forKey: .sleep_drive) ?? 0.12
+        self.curiosity_drive = try c.decodeIfPresent(Double.self, forKey: .curiosity_drive) ?? 0.35
+        self.cortisol_stress = try c.decodeIfPresent(Double.self, forKey: .cortisol_stress) ?? 0.08
+        self.irritability = try c.decodeIfPresent(Double.self, forKey: .irritability) ?? 0.05
+        self.focus_guard = try c.decodeIfPresent(Double.self, forKey: .focus_guard) ?? 0.2
+        self.max_react_steps = try c.decodeIfPresent(Int.self, forKey: .max_react_steps) ?? 24
+        self.somatic_tags = try c.decodeIfPresent([String].self, forKey: .somatic_tags) ?? []
+        self.avatar_pose_hint = try c.decodeIfPresent(String.self, forKey: .avatar_pose_hint) ?? "active_happy"
+        self.on_duty = try c.decodeIfPresent(Bool.self, forKey: .on_duty) ?? false
+        self.sleep_inertia_secs = try c.decodeIfPresent(UInt64.self, forKey: .sleep_inertia_secs) ?? 0
+        self.hormone_phase = try c.decodeIfPresent(String.self, forKey: .hormone_phase) ?? "follicular"
+        self.timestamp_unix = try c.decodeIfPresent(UInt64.self, forKey: .timestamp_unix) ?? 0
+        self.dopamine_seeking = try c.decodeIfPresent(Double.self, forKey: .dopamine_seeking) ?? 0.58
+        self.serotonin_serenity = try c.decodeIfPresent(Double.self, forKey: .serotonin_serenity) ?? 0.70
+        self.noradrenaline_arousal = try c.decodeIfPresent(Double.self, forKey: .noradrenaline_arousal) ?? 0.28
+        self.oxytocin_bond = try c.decodeIfPresent(Double.self, forKey: .oxytocin_bond) ?? 0.52
+        self.autonomy_drive = try c.decodeIfPresent(Double.self, forKey: .autonomy_drive) ?? 0.55
+        self.lovheim_affect = try c.decodeIfPresent(String.self, forKey: .lovheim_affect) ?? "愉悦与沉浸 (Joy / Flow)"
+        self.current_activity = try c.decodeIfPresent(String.self, forKey: .current_activity) ?? "在桌面上安静打量世界~"
+    }
 
     static let initial = ModulatorSnapshot(
         lifecycle_phase: "ActiveWork",

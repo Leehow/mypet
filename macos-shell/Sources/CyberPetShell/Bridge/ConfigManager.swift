@@ -19,6 +19,8 @@ final class ConfigManager: ObservableObject {
     @Published var opencodeModel: String = "deepseek-v4.1-flash"
     @Published var opencodeReasoning: String = "none"
     @Published var opencodeApiKey: String = ""
+    @Published var jevApiKey: String = ""
+    @Published var jevModel: String = "jev-1.13.0"
 
     @Published var dutyStartHour: Int = 9
     @Published var dutyStartMinute: Int = 30
@@ -29,12 +31,13 @@ final class ConfigManager: ObservableObject {
     @Published var hormoneDay: Int = 10
 
     @Published var idleSurfEnabled: Bool = true
-    @Published var surfIntervalSecs: Int = 180
+    @Published var surfIntervalSecs: Int = 240
     @Published var petSize: Double = 210.0
 
     @Published var grokLoggedIn: Bool = false
     @Published var grokCliFound: Bool = false
     @Published var opencodeEnvPresent: Bool = false
+    @Published var jevEnvPresent: Bool = false
     @Published var onboardingCompleted: Bool = false
 
     let petHome: String
@@ -102,6 +105,11 @@ final class ConfigManager: ObservableObject {
         } else {
             self.opencodeEnvPresent = false
         }
+        if let jKey = ProcessInfo.processInfo.environment["JEV_API_KEY"], !jKey.isEmpty {
+            self.jevEnvPresent = true
+        } else {
+            self.jevEnvPresent = false
+        }
     }
 
     func loadAll() {
@@ -132,6 +140,11 @@ final class ConfigManager: ObservableObject {
 
         let cleanKey = opencodeApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\"", with: "")
+        let cleanJevKey = jevApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\"", with: "")
+        let cleanJevModel = jevModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "jev-1.13.0"
+            : jevModel.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\"", with: "")
         let cleanName = petName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "大肥鱼"
             : petName.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\"", with: "")
@@ -166,7 +179,9 @@ final class ConfigManager: ObservableObject {
         opencode_model = "\(opencodeModel)"
         opencode_reasoning = "\(opencodeReasoning)"
         opencode_api_key = "\(cleanKey)"
-        aux_provider = "auto"
+        jev_api_key = "\(cleanJevKey)"
+        jev_model = "\(cleanJevModel)"
+        aux_provider = "opencode-go"
         base_url = ""
         timeout_secs = 180
 
@@ -242,6 +257,8 @@ final class ConfigManager: ObservableObject {
             case ("llm", "opencode_model"): self.opencodeModel = unquoted
             case ("llm", "opencode_reasoning"): self.opencodeReasoning = unquoted
             case ("llm", "opencode_api_key"): self.opencodeApiKey = unquoted
+            case ("llm", "jev_api_key"): self.jevApiKey = unquoted
+            case ("llm", "jev_model"): self.jevModel = unquoted.isEmpty ? "jev-1.13.0" : unquoted
             case ("duty_roster", "start_hour"): self.dutyStartHour = Int(unquoted) ?? 9
             case ("duty_roster", "start_minute"): self.dutyStartMinute = Int(unquoted) ?? 30
             case ("duty_roster", "end_hour"): self.dutyEndHour = Int(unquoted) ?? 18

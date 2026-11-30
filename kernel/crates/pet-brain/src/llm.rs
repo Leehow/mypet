@@ -66,6 +66,7 @@ pub struct ProviderReadiness {
     pub grok_ready: bool,
     pub grok_cli_version: Option<String>,
     pub opencode_go_ready: bool,
+    pub jev_ready: bool,
 }
 
 /// Multi-provider streaming LLM client supporting:
@@ -129,11 +130,17 @@ impl LlmClient {
             ResolvedProvider::OpenAiCompat { ref model, .. } => format!("openai-compat ({model})"),
             ResolvedProvider::Offline => "offline".to_string(),
         };
+        let jev_ready = !cfg.jev_api_key.trim().is_empty()
+            || std::env::var("JEV_API_KEY")
+                .ok()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
         ProviderReadiness {
             active_provider: active,
             grok_ready: grok_token().is_ok(),
             grok_cli_version: grok_cli_version(),
             opencode_go_ready: resolve_opencode_api_key(&cfg).is_some(),
+            jev_ready,
         }
     }
 
@@ -163,12 +170,23 @@ impl LlmClient {
                 .filter(|s| !s.trim().is_empty())
         };
 
-        let selected_raw = if prefer_fast && cfg.aux_provider != "auto" && !cfg.aux_provider.is_empty() {
+        let base_provider = env_provider.as_deref().unwrap_or(cfg.provider.as_str());
+        let aux_norm = normalize_provider_alias(&cfg.aux_provider);
+        let aux_is_ready = match aux_norm {
+            "opencode-go" => resolve_opencode_api_key(cfg).is_some(),
+            "grok-cli" => grok_token().is_ok(),
+            _ => false,
+        };
+
+        let selected_raw = if prefer_fast
+            && normalize_provider_alias(base_provider) != "offline"
+            && cfg.aux_provider != "auto"
+            && !cfg.aux_provider.is_empty()
+            && aux_is_ready
+        {
             cfg.aux_provider.as_str()
-        } else if let Some(ref ep) = env_provider {
-            ep.as_str()
         } else {
-            cfg.provider.as_str()
+            base_provider
         };
         let selected = normalize_provider_alias(selected_raw);
 

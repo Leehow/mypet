@@ -83,6 +83,36 @@ pub struct NremConsolidationReport {
     pub folded_summaries: usize,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KgEntity {
+    pub id: String,
+    pub name: String,
+    pub entity_type: String,
+    pub source_ring: String,
+    pub summary: String,
+    pub confidence: f64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KgEdge {
+    pub id: String,
+    pub src_name: String,
+    pub relation: String,
+    pub dst_name: String,
+    pub source_ring: String,
+    pub weight: f64,
+    pub evidence: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnowledgeHole {
+    pub entity_name: String,
+    pub reason: String,
+    pub source_ring: String,
+}
+
 /// Thread-safe handle to Cyber-Pet's single-file WAL SQLite 4D memory database.
 #[derive(Clone)]
 pub struct MemoryStore {
@@ -215,13 +245,39 @@ impl MemoryStore {
                 trial_report_json TEXT,
                 created_at INTEGER NOT NULL
             );
+
+            -- 6. Lightweight Local Knowledge Graph (1-2 hop relational memory + epistemic hole detection)
+            CREATE TABLE IF NOT EXISTS kg_entities (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                entity_type TEXT NOT NULL,
+                source_ring TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                confidence REAL DEFAULT 1.0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kg_edges (
+                id TEXT PRIMARY KEY,
+                src_name TEXT NOT NULL,
+                relation TEXT NOT NULL,
+                dst_name TEXT NOT NULL,
+                source_ring TEXT NOT NULL,
+                weight REAL DEFAULT 1.0,
+                evidence TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(src_name, relation, dst_name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges(src_name);
+            CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges(dst_name);
             "#,
         )
         .context("initialize SQLite memory schema")?;
         Ok(())
     }
 
-    // ---- Dimension 2: Semantic Persona (FTS5 + Dense Vector + RRF) ----
+    // ---- Dimension 2: Semantic Persona (FTS5 + CJK Bigram + Dense Vector + RRF) ----
 
     pub fn upsert_semantic_fact(
         &self,
@@ -232,17 +288,38 @@ impl MemoryStore {
         source_episode_id: Option<&str>,
     ) -> Result<String> {
         let now = chrono::Utc::now().timestamp();
-        let id = Uuid::new_v4().to_string();
         let vec_blob = encode_vector_blob(&embed_text(&format!("{subject} {content}")));
 
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            r#"
-            INSERT INTO semantic_facts (id, category, subject, content, confidence, source_episode_id, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            "#,
-            params![id, category, subject, content, confidence, source_episode_id, now],
-        )?;
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM semantic_facts WHERE category = ?1 AND subject = ?2 ORDER BY updated_at DESC LIMIT 1",
+                params![category, subject],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let id = if let Some(eid) = existing_id {
+            conn.execute(
+                r#"
+                UPDATE semantic_facts
+                SET content = ?1, confidence = ?2, source_episode_id = COALESCE(?3, source_episode_id), updated_at = ?4
+                WHERE id = ?5
+                "#,
+                params![content, confidence, source_episode_id, now, eid],
+            )?;
+            eid
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            conn.execute(
+                r#"
+                INSERT INTO semantic_facts (id, category, subject, content, confidence, source_episode_id, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![new_id, category, subject, content, confidence, source_episode_id, now],
+            )?;
+            new_id
+        };
         conn.execute(
             r#"
             INSERT OR REPLACE INTO semantic_fact_vectors (fact_id, vector_blob)
@@ -251,6 +328,60 @@ impl MemoryStore {
             params![id, vec_blob],
         )?;
         Ok(id)
+    }
+
+    /// Always-available core persona & worldview facts (Self, Host, Projects, Habitat, Own Opinions/Interests).
+    /// Prevents short Chinese queries from ever losing sight of who DaFeiYu or her host is.
+    pub fn list_core_persona_facts(&self, limit: usize) -> Result<Vec<SemanticFact>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, category, subject, content, confidence, source_episode_id, updated_at
+            FROM semantic_facts
+            WHERE category IN (
+                'self_identity', 'identity', 'host_habitat', 'project',
+                'preference', 'own_opinion', 'personal_interest'
+            )
+            ORDER BY
+                CASE category
+                    WHEN 'identity' THEN 1
+                    WHEN 'project' THEN 2
+                    WHEN 'host_habitat' THEN 3
+                    WHEN 'own_opinion' THEN 4
+                    WHEN 'personal_interest' THEN 5
+                    WHEN 'preference' THEN 6
+                    WHEN 'self_identity' THEN 7
+                    ELSE 8
+                END ASC,
+                updated_at DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![(limit * 2) as i64], |row| {
+            Ok(SemanticFact {
+                id: row.get(0)?,
+                category: row.get(1)?,
+                subject: row.get(2)?,
+                content: row.get(3)?,
+                confidence: row.get(4)?,
+                source_episode_id: row.get(5)?,
+                updated_at: row.get(6)?,
+                rrf_score: 1.0,
+            })
+        })?;
+        // Deduplicate by (category, subject), keeping newest
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for fact in rows.flatten() {
+            let key = (fact.category.clone(), fact.subject.clone());
+            if seen.insert(key) {
+                out.push(fact);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn count_semantic_facts_in_categories(&self, categories: &[&str]) -> Result<usize> {
@@ -298,7 +429,8 @@ impl MemoryStore {
             }
         }
 
-        // 2. Exact short-term substring boost (critical for CJK & short config flags!)
+        // 2. Exact substring + CJK bigram & Chinese intent-anchor leg
+        // Fixes short Chinese queries like "我是做什么的" where FTS5 unicode61 sees 1 unspaced token.
         let q_lower = query.trim().to_lowercase();
         if !q_lower.is_empty() {
             let like_pattern = format!("%{}%", q_lower);
@@ -314,8 +446,48 @@ impl MemoryStore {
                 for (rank, id_res) in rows.enumerate() {
                     if let Ok(id) = id_res {
                         *rrf_scores.entry(id).or_insert(0.0) +=
-                            1.15 / (k_const + (rank + 1) as f64);
+                            1.25 / (k_const + (rank + 1) as f64);
                     }
+                }
+            }
+
+            // CJK bigrams + semantic intent anchors
+            let terms = extract_query_terms(&q_lower);
+            if !terms.is_empty() {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT id, lower(category), lower(subject), lower(content)
+                    FROM semantic_facts
+                    "#,
+                )?;
+                let mut term_hits: Vec<(String, f64)> = Vec::new();
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for r in rows.flatten() {
+                        let mut score = 0.0_f64;
+                        for (term, weight) in &terms {
+                            if r.2.contains(term) {
+                                score += 1.6 * weight;
+                            } else if r.3.contains(term) {
+                                score += 1.0 * weight;
+                            } else if r.1.contains(term) {
+                                score += 0.9 * weight;
+                            }
+                        }
+                        if score > 0.0 {
+                            term_hits.push((r.0, score));
+                        }
+                    }
+                }
+                term_hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                for (rank, (id, _)) in term_hits.into_iter().take(25).enumerate() {
+                    *rrf_scores.entry(id).or_insert(0.0) += 1.15 / (k_const + (rank + 1) as f64);
                 }
             }
         }
@@ -808,6 +980,283 @@ impl MemoryStore {
         })?;
         Ok(rows.flatten().collect())
     }
+
+    // ---- Dimension 5: Lightweight SQLite Knowledge Graph (1-2 Hop Subgraph + Knowledge Holes) ----
+
+    pub fn upsert_kg_entity(
+        &self,
+        name: &str,
+        entity_type: &str,
+        source_ring: &str,
+        summary: &str,
+        confidence: f64,
+    ) -> Result<String> {
+        let now = chrono::Utc::now().timestamp();
+        let id = Uuid::new_v4().to_string();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO kg_entities (id, name, entity_type, source_ring, summary, confidence, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(name) DO UPDATE SET
+                entity_type = excluded.entity_type,
+                source_ring = excluded.source_ring,
+                summary = excluded.summary,
+                confidence = MAX(kg_entities.confidence, excluded.confidence),
+                updated_at = excluded.updated_at
+            "#,
+            params![id, name.trim(), entity_type, source_ring, summary, confidence, now],
+        )?;
+        let actual_id: String = conn.query_row(
+            "SELECT id FROM kg_entities WHERE name = ?1",
+            params![name.trim()],
+            |r| r.get(0),
+        )?;
+        Ok(actual_id)
+    }
+
+    pub fn upsert_kg_edge(
+        &self,
+        src_name: &str,
+        relation: &str,
+        dst_name: &str,
+        source_ring: &str,
+        weight: f64,
+        evidence: &str,
+    ) -> Result<String> {
+        let now = chrono::Utc::now().timestamp();
+        let id = Uuid::new_v4().to_string();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO kg_edges (id, src_name, relation, dst_name, source_ring, weight, evidence, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(src_name, relation, dst_name) DO UPDATE SET
+                source_ring = excluded.source_ring,
+                weight = MAX(kg_edges.weight, excluded.weight),
+                evidence = excluded.evidence,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                id,
+                src_name.trim(),
+                relation.trim(),
+                dst_name.trim(),
+                source_ring,
+                weight,
+                evidence,
+                now
+            ],
+        )?;
+        let actual_id: String = conn.query_row(
+            "SELECT id FROM kg_edges WHERE src_name = ?1 AND relation = ?2 AND dst_name = ?3",
+            params![src_name.trim(), relation.trim(), dst_name.trim()],
+            |r| r.get(0),
+        )?;
+        Ok(actual_id)
+    }
+
+    /// Expands a 1-2 hop KG subgraph around entities matching `query` (including CJK intent anchors).
+    pub fn expand_kg_subgraph(&self, query: &str, max_edges: usize) -> Result<Vec<KgEdge>> {
+        let conn = self.conn.lock().unwrap();
+        let q_lower = query.trim().to_lowercase();
+        let terms = extract_query_terms(&q_lower);
+
+        // 1. Find matching seed entity names
+        let mut seed_names: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT name, lower(name), lower(entity_type), lower(summary) FROM kg_entities ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            let mut scored: Vec<(String, f64)> = Vec::new();
+            for (name, n_low, t_low, s_low) in rows.flatten() {
+                let mut sc = 0.0_f64;
+                if !q_lower.is_empty() && (n_low.contains(&q_lower) || q_lower.contains(&n_low)) {
+                    sc += 4.0;
+                }
+                for (term, weight) in &terms {
+                    if n_low.contains(term) {
+                        sc += 2.0 * weight;
+                    } else if s_low.contains(term) || t_low.contains(term) {
+                        sc += 1.0 * weight;
+                    }
+                }
+                if sc > 0.0 {
+                    scored.push((name, sc));
+                }
+            }
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            for (name, _) in scored.into_iter().take(6) {
+                seed_names.push(name);
+            }
+        }
+
+        // If query asks about host or no specific entity matched, anchor on host & self nodes
+        if seed_names.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM kg_entities WHERE entity_type IN ('host', 'self', 'project', 'interest') ORDER BY updated_at DESC LIMIT 4",
+            )?;
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                seed_names.extend(rows.flatten());
+            }
+        }
+
+        if seed_names.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // 2. Collect 1-hop edges from seeds, then expand 2nd hop from discovered neighbors
+        let mut edges_by_id: HashMap<String, KgEdge> = HashMap::new();
+        let mut frontier = seed_names;
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for _hop in 0..2 {
+            let mut next_frontier = Vec::new();
+            for node in frontier {
+                if !visited.insert(node.clone()) {
+                    continue;
+                }
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT id, src_name, relation, dst_name, source_ring, weight, evidence, updated_at
+                    FROM kg_edges
+                    WHERE src_name = ?1 OR dst_name = ?1
+                    ORDER BY weight DESC, updated_at DESC
+                    LIMIT 12
+                    "#,
+                )?;
+                let rows = stmt.query_map(params![node], |row| {
+                    Ok(KgEdge {
+                        id: row.get(0)?,
+                        src_name: row.get(1)?,
+                        relation: row.get(2)?,
+                        dst_name: row.get(3)?,
+                        source_ring: row.get(4)?,
+                        weight: row.get(5)?,
+                        evidence: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                })?;
+                for edge in rows.flatten() {
+                    if !visited.contains(&edge.src_name) {
+                        next_frontier.push(edge.src_name.clone());
+                    }
+                    if !visited.contains(&edge.dst_name) {
+                        next_frontier.push(edge.dst_name.clone());
+                    }
+                    edges_by_id.insert(edge.id.clone(), edge);
+                }
+            }
+            frontier = next_frontier;
+            if edges_by_id.len() >= max_edges * 2 {
+                break;
+            }
+        }
+
+        let mut out: Vec<KgEdge> = edges_by_id.into_values().collect();
+        out.sort_by(|a, b| {
+            b.weight
+                .partial_cmp(&a.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        out.truncate(max_edges);
+        Ok(out)
+    }
+
+    /// Identifies structural knowledge holes in the KG (dangling destinations or sparse 1-edge entities)
+    /// so DaFeiYu's curiosity follows real epistemic gaps instead of random surfing!
+    pub fn list_knowledge_holes(&self, limit: usize) -> Result<Vec<KnowledgeHole>> {
+        let conn = self.conn.lock().unwrap();
+        let mut holes = Vec::new();
+
+        // 1. Dangling edge targets not yet modeled as full entities
+        {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT DISTINCT e.dst_name, e.source_ring
+                FROM kg_edges e
+                LEFT JOIN kg_entities ent ON ent.name = e.dst_name
+                WHERE ent.id IS NULL
+                ORDER BY e.updated_at DESC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![limit as i64], |row| {
+                Ok(KnowledgeHole {
+                    entity_name: row.get(0)?,
+                    source_ring: row.get(1)?,
+                    reason: "在关系边里出现过，但还没深入认识它".to_string(),
+                })
+            })?;
+            holes.extend(rows.flatten());
+        }
+
+        // 2. Sparse entities with <= 1 connected edges
+        if holes.len() < limit {
+            let rem = (limit - holes.len()) as i64;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT ent.name, ent.source_ring
+                FROM kg_entities ent
+                LEFT JOIN kg_edges e ON e.src_name = ent.name OR e.dst_name = ent.name
+                GROUP BY ent.name
+                HAVING COUNT(e.id) <= 1
+                ORDER BY ent.updated_at ASC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![rem], |row| {
+                Ok(KnowledgeHole {
+                    entity_name: row.get(0)?,
+                    source_ring: row.get(1)?,
+                    reason: "孤立知识点，值得延伸探索关联".to_string(),
+                })
+            })?;
+            holes.extend(rows.flatten());
+        }
+
+        Ok(holes)
+    }
+
+    /// Measures what fraction of DaFeiYu's worldview comes from independent external foraging
+    /// & her own opinions/interests (anti-mirroring high-entropy health metric, 0.0..=1.0).
+    pub fn external_entropy_ratio(&self) -> Result<f32> {
+        let conn = self.conn.lock().unwrap();
+        let ext_entities: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM kg_entities WHERE source_ring = 'external_web'",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_entities: i64 = conn.query_row("SELECT COUNT(*) FROM kg_entities", [], |r| r.get(0))?;
+
+        let ext_facts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM semantic_facts WHERE category IN ('own_opinion', 'personal_interest', 'external_discovery')",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_facts: i64 =
+            conn.query_row("SELECT COUNT(*) FROM semantic_facts", [], |r| r.get(0))?;
+
+        let num = (ext_entities + ext_facts) as f32;
+        let den = (total_entities + total_facts).max(1) as f32;
+        Ok((num / den).clamp(0.0, 1.0))
+    }
+
+    pub fn kg_stats(&self) -> Result<(usize, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let entities: i64 = conn.query_row("SELECT COUNT(*) FROM kg_entities", [], |r| r.get(0))?;
+        let edges: i64 = conn.query_row("SELECT COUNT(*) FROM kg_edges", [], |r| r.get(0))?;
+        Ok((entities.max(0) as usize, edges.max(0) as usize))
+    }
 }
 
 fn row_to_tool(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvolvableToolRecord> {
@@ -825,6 +1274,67 @@ fn row_to_tool(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvolvableToolRecord>
         success_count: row.get(10)?,
         avg_latency_ms: row.get(11)?,
     })
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+/// Extracts ASCII tokens, CJK bigrams, and Chinese intent-anchor synonyms for robust CJK recall.
+fn extract_query_terms(q_lower: &str) -> Vec<(String, f64)> {
+    let mut terms: Vec<(String, f64)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. ASCII / alphanumeric tokens (len >= 2)
+    for tok in q_lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        if tok.len() >= 2 && seen.insert(tok.to_string()) {
+            terms.push((tok.to_string(), 1.2));
+        }
+    }
+
+    // 2. CJK character bigrams (skip generic filler bigrams)
+    let stop = ["的是", "什么", "怎么", "知道", "告诉", "一下", "可以", "不是", "我是", "你是"];
+    let cjk_chars: Vec<char> = q_lower.chars().filter(|c| is_cjk(*c)).collect();
+    for win in cjk_chars.windows(2) {
+        let bi: String = win.iter().collect();
+        if !stop.contains(&bi.as_str()) && seen.insert(bi.clone()) {
+            terms.push((bi, 1.0));
+        }
+    }
+
+    // 3. Semantic intent anchors for natural Chinese host/self questions
+    let asks_about_host = q_lower.contains("我是")
+        || q_lower.contains("做什么")
+        || q_lower.contains("干什么")
+        || q_lower.contains("干嘛")
+        || q_lower.contains("职业")
+        || q_lower.contains("工作")
+        || q_lower.contains("我的电脑")
+        || q_lower.contains("我平时")
+        || q_lower.contains("我的项目")
+        || q_lower.contains("主人");
+    if asks_about_host {
+        for anchor in ["主人", "项目", "技术栈", "开发", "identity", "project", "host_habitat"] {
+            if seen.insert(anchor.to_string()) {
+                terms.push((anchor.to_string(), 1.35));
+            }
+        }
+    }
+
+    let asks_about_self = q_lower.contains("你是谁")
+        || q_lower.contains("你自己")
+        || q_lower.contains("大肥鱼")
+        || q_lower.contains("你的看法")
+        || q_lower.contains("你喜欢");
+    if asks_about_self {
+        for anchor in ["大肥鱼", "self_identity", "own_opinion", "personal_interest"] {
+            if seen.insert(anchor.to_string()) {
+                terms.push((anchor.to_string(), 1.2));
+            }
+        }
+    }
+
+    terms
 }
 
 fn sanitize_fts_query(raw: &str) -> String {

@@ -14,7 +14,7 @@ final class StemUdsClient: ObservableObject {
         messageId: "welcome",
         mode: .activity,
         thoughtText: nil,
-        contentText: "嗨！我是蓝色大肥鱼喵~ 点我聊天，右键打开设置 ✨",
+        contentText: "嗨！我是蓝色大肥鱼喵~ 单击看我在做什么，双击聊天，右键设置 ✨",
         providerLabel: nil,
         updatedAt: Date()
     )

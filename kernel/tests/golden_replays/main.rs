@@ -626,3 +626,227 @@ async fn golden_three_ring_epistemic_curiosity_and_sse_streaming() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn golden_chinese_host_recall_and_sqlite_knowledge_graph() {
+    let store = MemoryStore::open_in_memory().expect("open in-memory db");
+
+    // 1. Store self + host occupation facts and verify short unspaced Chinese query "我是做什么的" recalls host!
+    store
+        .upsert_semantic_fact(
+            "self_identity",
+            "我是谁",
+            "我是蓝色大肥鱼，桌面仿生数字生命体。",
+            1.0,
+            None,
+        )
+        .unwrap();
+    store
+        .upsert_semantic_fact(
+            "identity",
+            "我的主人与职业方向",
+            "我的主人叫「haoli」，主要是 AI Agent / Rust 系统工程师，主力打造 chatcoc 与 Cyber-Pet。",
+            0.98,
+            None,
+        )
+        .unwrap();
+
+    let hits = store.search_semantic_facts("我是做什么的", 5).unwrap();
+    assert!(!hits.is_empty(), "Expected Chinese occupation query to return hits");
+    assert!(
+        hits.iter().any(|f| f.category == "identity" && f.content.contains("haoli")),
+        "Expected host identity fact in top-5 for '我是做什么的', got: {hits:?}"
+    );
+
+    let core = store.list_core_persona_facts(10).unwrap();
+    assert!(core.iter().any(|f| f.category == "identity"));
+    assert!(core.iter().any(|f| f.category == "self_identity"));
+
+    // 2. Verify SQLite Knowledge Graph 2-hop expansion + dangling knowledge hole detection + external entropy
+    store
+        .upsert_kg_entity("haoli", "host", "host", "主人：AI Agent 与 Rust 开发者", 0.96)
+        .unwrap();
+    store
+        .upsert_kg_entity("chatcoc", "project", "host", "Rust AI TRPG Keeper 引擎", 0.94)
+        .unwrap();
+    store
+        .upsert_kg_entity("Rust", "tech_stack", "host", "系统级编程语言", 0.92)
+        .unwrap();
+    store
+        .upsert_kg_edge("haoli", "develops", "chatcoc", "host", 0.95, "工作区 README")
+        .unwrap();
+    store
+        .upsert_kg_edge("chatcoc", "built_with", "Rust", "host", 0.90, "Cargo.toml")
+        .unwrap();
+    // Dangling target -> should be flagged as a structural Knowledge Hole!
+    store
+        .upsert_kg_edge("大肥鱼", "curious_about", "深海声学", "external_web", 0.85, "独立好奇种子")
+        .unwrap();
+
+    let sub = store.expand_kg_subgraph("haoli 的项目", 10).unwrap();
+    assert!(
+        sub.iter().any(|e| e.src_name == "haoli" && e.dst_name == "chatcoc"),
+        "Expected 1-hop edge haoli->chatcoc"
+    );
+    assert!(
+        sub.iter().any(|e| e.src_name == "chatcoc" && e.dst_name == "Rust"),
+        "Expected 2-hop edge chatcoc->Rust"
+    );
+
+    let holes = store.list_knowledge_holes(5).unwrap();
+    assert!(
+        holes.iter().any(|h| h.entity_name == "深海声学"),
+        "Expected dangling KG target '深海声学' in knowledge holes, got: {holes:?}"
+    );
+
+    let ext_before = store.external_entropy_ratio().unwrap();
+    store
+        .upsert_kg_entity("深海声学", "external_topic", "external_web", "鲸歌低频传播机制", 0.88)
+        .unwrap();
+    store
+        .upsert_semantic_fact("personal_interest", "网上新发现：鲸歌", "座头鲸歌声具有跨海盆文化传播现象", 0.9, None)
+        .unwrap();
+    let ext_after = store.external_entropy_ratio().unwrap();
+    assert!(
+        ext_after > ext_before,
+        "Expected external_entropy_ratio to rise after external foraging ({ext_before} -> {ext_after})"
+    );
+}
+
+#[test]
+fn golden_subjective_affect_lovheim_and_anti_mirror_autonomy() {
+    let cfg = PetConfig::default();
+    let mut engine = EndocrineEngine::from_config(&cfg);
+    let now = 1_764_500_000_u64;
+
+    let base = engine.tick(1.0, now, &[]);
+    assert!(!base.lovheim_affect.is_empty());
+
+    // 4 consecutive host-only turns must raise autonomy_drive (anti-echo-chamber homeostasis)
+    let mut snap = base.clone();
+    for i in 1..=4 {
+        snap = engine.tick(
+            1.0,
+            now + i,
+            &[OrganismEvent::UserPrompt {
+                text: format!("你觉得我第 {i} 个想法对吧？"),
+                attached_ticket: None,
+            }],
+        );
+    }
+    assert!(
+        snap.autonomy_drive > base.autonomy_drive,
+        "Expected autonomy_drive to rise after consecutive host-only turns ({} -> {})",
+        base.autonomy_drive,
+        snap.autonomy_drive
+    );
+
+    // Independent external web foraging refreshes autonomy pressure & rewards SEEKING dopamine
+    let after_forage = engine.tick(
+        1.0,
+        now + 5,
+        &[OrganismEvent::MetabolicBill {
+            source_limb: "headless_browser".to_string(),
+            stamina_spent: 1.5,
+            tokens_used: 0,
+            success: true,
+            duration_ms: 950,
+        }],
+    );
+    assert!(after_forage.autonomy_drive < snap.autonomy_drive);
+    assert!(after_forage.dopamine_seeking > snap.dopamine_seeking);
+}
+
+#[tokio::test]
+async fn golden_jev_system1_parallel_triage_and_status_query() {
+    use pet_brain::JevClient;
+    use pet_spine::KernelMessage;
+
+    // 1. Mock TypeSafe Jev System-1 endpoint verifying exact wire format
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = vec![0u8; 8192];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req.contains("Authorization: Bearer test-jev-key") || req.contains("authorization: Bearer test-jev-key"));
+            assert!(req.contains("\"jev-1.13.0\""));
+            assert!(req.contains("\"sycophancy_risk\""));
+
+            let body = r#"{
+              "model": "jev-1.13.0",
+              "usage": { "input_tokens": 180 },
+              "answers": {
+                "complexity": { "type": "choice", "choice": "quick_banter", "confidence": 0.92, "probabilities": { "quick_banter": 0.92, "deep_reasoning": 0.08 } },
+                "emotion": { "type": "choice", "choice": "eating_happy", "confidence": 0.89, "probabilities": { "eating_happy": 0.89 } },
+                "intent": { "type": "choice", "choice": "host_profile_query", "confidence": 0.95, "probabilities": { "host_profile_query": 0.95 } },
+                "sycophancy_risk": { "type": "noul", "noul": 0.81 }
+              }
+            }"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut llm_cfg = LlmConfig::default();
+    llm_cfg.jev_api_key = "test-jev-key".to_string();
+    llm_cfg.jev_model = "jev-1.13.0".to_string();
+    let jev = JevClient::from_llm_config(&llm_cfg).with_endpoint(format!("http://127.0.0.1:{port}/v1/systemone"));
+    assert!(jev.is_ready());
+
+    let triage = jev
+        .triage_user_turn("你知道我是做什么的吧？夸夸我", "愉悦与沉浸", 0.65)
+        .await;
+    assert!(triage.used_remote_jev);
+    assert_eq!(triage.complexity, "quick_banter");
+    assert_eq!(triage.instant_mood, "eating_happy");
+    assert_eq!(triage.intent, "host_profile_query");
+    assert!(triage.sycophancy_risk > 0.75);
+    server.await.unwrap();
+
+    // 2. Single-click QueryCurrentStatus emits live activity + Lövheim mood bubble
+    let paths = temp_pet_paths("status-query");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let bus = NeuralBus::new(32);
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let brain = BrainEngine::new(
+        cfg,
+        blackboard,
+        bus,
+        memory,
+        Arc::new(Mutex::new(WorkingMemory::default())),
+        limbs,
+        body.clone(),
+    );
+    brain.set_activity("正在整理知识图谱里的深海鲸歌笔记");
+    brain.handle_query_current_status().await;
+
+    let msgs = body.messages();
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        KernelMessage::StreamEvent { kind, delta, .. }
+            if kind == "activity" && delta.contains("深海鲸歌笔记") && delta.contains("心境")
+    )));
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

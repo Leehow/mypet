@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 
 struct PetContextActions {
+    var onInspectActivity: () -> Void
+    var onPet: () -> Void
     var onToggleInput: () -> Void
     var onOpenSettings: () -> Void
     var onSwitchModel: (String) -> Void
@@ -63,8 +65,10 @@ struct RightClickMenuBridge: NSViewRepresentable {
             let menu = NSMenu(title: "大肥鱼")
             menu.delegate = self
 
-            menu.addItem(makeItem("⚙ 设置与账号登录 (Grok / OpenCode)…", action: #selector(openSettings)))
-            menu.addItem(makeItem("💬 打开/收起对话框", action: #selector(toggleInput)))
+            menu.addItem(makeItem("⚙ 设置与账号登录 (Grok / OpenCode / Jev)…", action: #selector(openSettings)))
+            menu.addItem(makeItem("🔍 看看大肥鱼现在在做什么", action: #selector(inspectActivity)))
+            menu.addItem(makeItem("✋ 摸摸大肥鱼", action: #selector(petPet)))
+            menu.addItem(makeItem("💬 打开/收起输入框 (双击)", action: #selector(toggleInput)))
             menu.addItem(.separator())
 
             // Model switcher submenu
@@ -131,6 +135,8 @@ struct RightClickMenuBridge: NSViewRepresentable {
             }
         }
 
+        @objc private func inspectActivity() { actions.onInspectActivity() }
+        @objc private func petPet() { actions.onPet() }
         @objc private func openSettings() { actions.onOpenSettings() }
         @objc private func toggleInput() { actions.onToggleInput() }
         @objc private func switchModel(_ sender: NSMenuItem) {

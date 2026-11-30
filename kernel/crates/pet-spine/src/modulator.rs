@@ -21,7 +21,28 @@ pub struct ModulatorSnapshot {
     pub sleep_inertia_secs: u64,
     pub hormone_phase: String,
     pub timestamp_unix: u64,
+    /// Panksepp + Lövheim Cube + Deci-Ryan SDT Subjective Neuromodulators
+    #[serde(default = "default_mid")]
+    pub dopamine_seeking: f32,
+    #[serde(default = "default_high")]
+    pub serotonin_serenity: f32,
+    #[serde(default = "default_low")]
+    pub noradrenaline_arousal: f32,
+    #[serde(default = "default_mid")]
+    pub oxytocin_bond: f32,
+    /// Self-Determination Autonomy / Anti-Mirror Entropy Drive (0..1):
+    /// Rises when input comes only from host, driving independent external exploration & distinct voice.
+    #[serde(default = "default_mid")]
+    pub autonomy_drive: f32,
+    #[serde(default)]
+    pub lovheim_affect: String,
+    #[serde(default)]
+    pub current_activity: String,
 }
+
+fn default_mid() -> f32 { 0.55 }
+fn default_high() -> f32 { 0.68 }
+fn default_low() -> f32 { 0.25 }
 
 impl Default for ModulatorSnapshot {
     fn default() -> Self {
@@ -41,6 +62,13 @@ impl Default for ModulatorSnapshot {
             sleep_inertia_secs: 0,
             hormone_phase: "follicular".to_string(),
             timestamp_unix: 0,
+            dopamine_seeking: 0.58,
+            serotonin_serenity: 0.70,
+            noradrenaline_arousal: 0.28,
+            oxytocin_bond: 0.52,
+            autonomy_drive: 0.55,
+            lovheim_affect: "兴趣与探索 (Interest/SEEKING)".to_string(),
+            current_activity: "刚苏醒，在桌面上东张西望中~".to_string(),
         }
     }
 }

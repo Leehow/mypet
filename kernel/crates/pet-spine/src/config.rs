@@ -120,6 +120,9 @@ pub struct LlmConfig {
     pub opencode_model: String,
     pub opencode_reasoning: String,
     pub opencode_api_key: String,
+    /// TypeSafe Jev System-1 fast parallel classifier (`JEV_API_KEY`, ~0.3s)
+    pub jev_api_key: String,
+    pub jev_model: String,
     /// Fast auxiliary provider for background summaries ("auto" | "opencode-go" | "grok-cli" | ...)
     pub aux_provider: String,
     /// Custom OpenAI-compatible / Ollama base URL
@@ -138,6 +141,8 @@ impl Default for LlmConfig {
             opencode_model: "deepseek-v4.1-flash".to_string(),
             opencode_reasoning: "none".to_string(),
             opencode_api_key: String::new(),
+            jev_api_key: String::new(),
+            jev_model: "jev-1.13.0".to_string(),
             aux_provider: "auto".to_string(),
             base_url: String::new(),
             timeout_secs: 180,

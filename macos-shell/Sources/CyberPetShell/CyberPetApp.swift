@@ -77,9 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let panelWidth: CGFloat = 390
         let panelHeight: CGFloat = 640
+        // Keep generous clearance above macOS Dock so the minimal input capsule is never clipped!
         let origin = NSPoint(
             x: screenFrame.maxX - panelWidth - 28,
-            y: screenFrame.minY + 24
+            y: screenFrame.minY + 92
         )
         let petPanel = PetPanel(contentRect: NSRect(origin: origin, size: NSSize(width: panelWidth, height: panelHeight)))
         petPanel.petDisplaySize = CGFloat(config.petSize)
@@ -101,6 +102,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let contextActions = PetContextActions(
+            onInspectActivity: { [weak self] in
+                self?.avatarLocalState.triggerBounce(strength: 0.9)
+                self?.client.sendCommand(["action": "query_current_status"])
+            },
+            onPet: { [weak self] in
+                self?.avatarLocalState.triggerBounce(strength: 1.1)
+                self?.spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 3.5)
+                self?.client.sendPetted(intensity: 0.9)
+            },
             onToggleInput: { [weak self] in self?.toggleBubble() },
             onOpenSettings: { [weak self] in self?.openSettingsWindow(isOnboarding: false) },
             onSwitchModel: { [weak self] provider in
@@ -160,6 +170,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             petPanel?.hasFloatingBubble = (bubble != nil)
             petPanel?.hasSignOffCard = (signOff != nil)
             if expanded {
+                // Ensure the panel clears the macOS Dock when opening the bottom input capsule
+                if let p = petPanel,
+                   let vis = (p.screen ?? NSScreen.main)?.visibleFrame,
+                   p.frame.minY < vis.minY + 56 {
+                    var lifted = p.frame.origin
+                    lifted.y = vis.minY + 76
+                    p.setFrameOrigin(lifted)
+                }
                 petPanel?.makeKey()
             }
         }

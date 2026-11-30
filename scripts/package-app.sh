@@ -32,8 +32,7 @@ cp "$ROOT_DIR/kernel/target/release/pet-stem" "$APP_DIR/Contents/MacOS/pet-stem"
 cp "$ROOT_DIR/kernel/target/release/pet-kernel" "$APP_DIR/Contents/MacOS/pet-kernel"
 cp "$ROOT_DIR/kernel/target/release/petctl" "$APP_DIR/Contents/MacOS/petctl"
 
-# Copy all DaFeiYu smooth 16fps APNG animations, fallback PNG frames & generator tools
-cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/"*.apng "$APP_DIR/Contents/Resources/Sprites/" 2>/dev/null || true
+# Copy crisp single-frame DaFeiYu PNG sprites (60Hz GPU rig animation — zero ghosting!) & helper tools
 cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/"*.png "$APP_DIR/Contents/Resources/Sprites/"
 cp "$ROOT_DIR/scripts/generate-dafeiyu-sprites.sh" "$APP_DIR/Contents/Resources/generate-dafeiyu-sprites.sh"
 cp "$ROOT_DIR/scripts/generate-dafeiyu-video.sh" "$APP_DIR/Contents/Resources/generate-dafeiyu-video.sh"
