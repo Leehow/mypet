@@ -310,13 +310,18 @@ impl JevClient {
             (
                 "emotion".to_string(),
                 JevQuestion::choice(
-                    "Pick the best immediate facial expression sprite for DaFeiYu reacting to this message.",
+                    "Pick the best immediate expression category (out of 10 rich moods) for DaFeiYu reacting to this message.",
                     [
-                        ("active_happy", json!("Curious, upbeat, engaged, cheerful")),
-                        ("eating_happy", json!("Affectionate, praising, feeding, warm bonding")),
-                        ("surfing_idle", json!("Tech/research/browsing/learning topic")),
-                        ("grumpy_tired", json!("Teasing, complaining, scolding, overtime stress")),
-                        ("drowsy_blinking", json!("Sleepy, late night, rest, gentle quiet chat")),
+                        ("joy", json!("Upbeat, cheerful, laughing, celebrating, greeting")),
+                        ("affection", json!("Warm, affectionate, comforting, headpats, missing each other, loving")),
+                        ("grumpy", json!("Teased, scolded, annoyed, jealous, pouty, sassy tsundere")),
+                        ("curiosity", json!("Wondering, detective mode, browsing, asking what's happening, taking notes")),
+                        ("science", json!("Biology, Cryo-ET microscopy, papers, DNA, Rust/Swift code, knowledge graph, forging tools")),
+                        ("foodie", json!("Rice bowl, hungry, coffee, hot cocoa, snacks, eating")),
+                        ("sleepy", json!("Sleepy, yawning, late night, nap, dreaming, waking up")),
+                        ("shy", json!("Blushing, flustered, startled, embarrassed, apologetic, dizzy")),
+                        ("stressed", json!("Overtime, exhausted, bugs crashing, crying, headache, overwhelmed")),
+                        ("playful", json!("TRPG dice, games, music headphones, cool sunglasses, drawing, joking around")),
                     ],
                 ),
             ),
@@ -513,16 +518,26 @@ fn heuristic_triage(prompt: &str) -> JevTurnTriage {
         "chat"
     };
 
-    let instant_mood = if lower.contains("吃") || lower.contains("米饭") || lower.contains("喜欢你") {
-        "eating_happy"
-    } else if lower.contains("累") || lower.contains("加班") || lower.contains("烦") {
-        "grumpy_tired"
-    } else if lower.contains("睡") || lower.contains("困") {
-        "drowsy_blinking"
-    } else if intent == "web_research" || is_deep {
-        "surfing_idle"
+    let instant_mood = if ["傻", "笨", "蠢", "讨厌", "气死", "坏鱼", "骂", "烦"].iter().any(|k| lower.contains(k)) {
+        "grumpy"
+    } else if ["电镜", "cryo", "生物", "论文", "pdf", "基因", "dna", "代码", "rust", "图谱", "沙盒"].iter().any(|k| lower.contains(k)) {
+        "science"
+    } else if ["米饭", "饿", "吃", "咖啡", "可可", "零食", "蛋糕"].iter().any(|k| lower.contains(k)) {
+        "foodie"
+    } else if ["跑团", "骰子", "游戏", "听歌", "耳机", "画画", "喵"].iter().any(|k| lower.contains(k)) {
+        "playful"
+    } else if ["害羞", "脸红", "吓", "卧槽", "抱歉", "对不起"].iter().any(|k| lower.contains(k)) {
+        "shy"
+    } else if ["喜欢你", "抱抱", "摸摸", "贴贴", "想你", "陪我"].iter().any(|k| lower.contains(k)) {
+        "affection"
+    } else if ["加班", "崩溃", "报错", "累瘫", "头疼"].iter().any(|k| lower.contains(k)) {
+        "stressed"
+    } else if ["睡", "困", "哈欠", "晚安", "做梦"].iter().any(|k| lower.contains(k)) {
+        "sleepy"
+    } else if intent == "web_research" || intent == "status_check" || is_deep {
+        "curiosity"
     } else {
-        "active_happy"
+        "joy"
     };
 
     let sycophancy_risk = if lower.contains("对吧")

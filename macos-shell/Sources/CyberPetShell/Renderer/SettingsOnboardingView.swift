@@ -6,7 +6,8 @@ final class SettingsLocalState: ObservableObject {
     @Published var selectedTab: Int = 0
     @Published var showApiKey: Bool = false
     @Published var savedToast: String?
-    @Published var customMoodId: String = "active_happy"
+    @Published var selectedExprCategory: String = "all"
+    @Published var customMoodId: String = "joy_wave"
     @Published var customMoodPrompt: String = ""
     @Published var isGeneratingSprites: Bool = false
     @Published var genLog: String = ""
@@ -282,56 +283,92 @@ struct SettingsOnboardingView: View {
                     .frame(width: 150)
             }
 
-            Text("已装载的大肥鱼 8 组情绪动画（点击任意卡片在桌面实时预览 6 秒）")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 10)], spacing: 10) {
-                ForEach(PetEmotion.allCases) { emotion in
-                    let hasImg = spriteBank.primaryByEmotion[emotion] != nil
-                    Button {
-                        spriteBank.triggerTemporaryEmotion(emotion, durationSecs: 6.0)
-                    } label: {
-                        VStack(spacing: 4) {
-                            if let img = spriteBank.sprite(for: emotion)?.image {
-                                Image(nsImage: img)
-                                    .resizable()
-                                    .interpolation(.high)
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(width: 72, height: 72)
-                            } else {
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(Color.secondary.opacity(0.15))
-                                    .frame(width: 72, height: 72)
-                            }
-                            Text(emotion.displayName)
-                                .font(.caption2).bold()
-                            Text(hasImg ? "60Hz 实时动画" : "待生成")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(8)
-                        .frame(maxWidth: .infinity)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
+            HStack {
+                Text("已装载的大肥鱼 \(spriteBank.catalog.count) 组表情（点击任意卡片在桌面预览 8 秒）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("🎲 随机预览") {
+                    spriteBank.triggerRandomExpression(durationSecs: 8.0)
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
+
+            // 10-Category Filter Bar
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    categoryFilterPill(id: "all", label: "全部 (\(spriteBank.catalog.count))")
+                    ForEach(spriteBank.categories) { cat in
+                        let cnt = spriteBank.expressions(in: cat.id).count
+                        categoryFilterPill(id: cat.id, label: "\(cat.icon) \(cat.name) (\(cnt))")
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            // Lazy 100-Expression Thumbnail Gallery
+            let visibleExprs = spriteBank.expressions(in: local.selectedExprCategory)
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 8)], spacing: 8) {
+                    ForEach(visibleExprs) { expr in
+                        let isActive = spriteBank.currentDisplayedExpressionId == expr.id
+                        Button {
+                            local.customMoodId = expr.id
+                            spriteBank.triggerTemporaryExpression(expr.id, durationSecs: 8.0)
+                        } label: {
+                            VStack(spacing: 3) {
+                                if let img = spriteBank.thumbnailImage(forId: expr.id) {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .aspectRatio(contentMode: .fit)
+                                        .frame(width: 64, height: 64)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.secondary.opacity(0.15))
+                                        .frame(width: 64, height: 64)
+                                }
+                                Text(expr.display_name)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                    .lineLimit(1)
+                                Text(expr.id)
+                                    .font(.system(size: 8.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(6)
+                            .frame(maxWidth: .infinity)
+                            .background(
+                                isActive ? Color.blue.opacity(0.14) : Color.primary.opacity(0.04),
+                                in: RoundedRectangle(cornerRadius: 10)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(isActive ? Color.blue.opacity(0.55) : Color.clear, lineWidth: 1.2)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(height: 250)
 
             // Grok CLI Sprite Re-generator
             VStack(alignment: .leading, spacing: 8) {
-                Label("用 Grok Build CLI 重绘/生成新情绪动画", systemImage: "wand.and.stars")
+                Label("用 Grok Build CLI 重绘/微调任意表情槽位", systemImage: "wand.and.stars")
                     .font(.system(size: 13, weight: .bold))
                 HStack {
-                    Picker("目标情绪槽位", selection: $local.customMoodId) {
-                        ForEach(PetEmotion.allCases) { emo in
-                            Text("\(emo.displayName) (\(emo.rawValue))").tag(emo.rawValue)
+                    Picker("目标表情槽位", selection: $local.customMoodId) {
+                        ForEach(spriteBank.catalog) { expr in
+                            Text("\(expr.display_name) (\(expr.id))").tag(expr.id)
                         }
                     }
-                    .frame(width: 230)
+                    .frame(width: 240)
                     Button("重载本地素材") {
                         spriteBank.reloadSprites()
-                        local.savedToast = "已重新加载精灵图素材"
+                        local.savedToast = "已重新加载 100 组精灵图素材"
                     }
                     .buttonStyle(.bordered)
                 }
@@ -390,9 +427,10 @@ struct SettingsOnboardingView: View {
                         .buttonStyle(.bordered).controlSize(.mini)
                 }
                 Slider(value: $config.bubbleAutoHideSecs, in: 0...60, step: 1)
-                Text("鼠标悬停在气泡上会自动暂停倒计时，点击气泡可永久钉住不消失。")
+                Text("你发消息的回复气泡弹出后默认停留，等你开始在输入框打字或点击别处后再倒计时隐藏；她自己冒泡的动态/搭话会按此时间自动隐藏（悬停暂停，点气泡永久固定）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(12)
             .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
@@ -427,6 +465,24 @@ struct SettingsOnboardingView: View {
             .background(Color.purple.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.15), lineWidth: 1))
         }
+    }
+
+    private func categoryFilterPill(id: String, label: String) -> some View {
+        let selected = local.selectedExprCategory == id
+        return Button {
+            local.selectedExprCategory = id
+        } label: {
+            Text(label)
+                .font(.system(size: 11, weight: selected ? .bold : .medium, design: .rounded))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    selected ? Color.blue.opacity(0.85) : Color.primary.opacity(0.06),
+                    in: Capsule()
+                )
+                .foregroundStyle(selected ? .white : .primary)
+        }
+        .buttonStyle(.plain)
     }
 
     private func statusBadge(ok: Bool, okText: String, badText: String) -> some View {
@@ -492,9 +548,7 @@ struct SettingsOnboardingView: View {
                     local.isGeneratingSprites = false
                     if proc.terminationStatus == 0 {
                         spriteBank.reloadSprites()
-                        if let emo = PetEmotion(rawValue: mood) {
-                            spriteBank.triggerTemporaryEmotion(emo, durationSecs: 8.0)
-                        }
+                        spriteBank.triggerTemporaryExpression(mood, durationSecs: 8.0)
                         local.genLog = "生成并抠图完成！已在桌面切换预览。"
                     } else {
                         local.genLog = "生成失败：\(output.suffix(220))"

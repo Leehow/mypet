@@ -28,6 +28,9 @@ final class StemUdsClient: ObservableObject {
     @Published var isBubblePinned: Bool = false
     /// True while the user's pointer is hovering over the floating bubble (pauses auto-hide)
     @Published var isBubbleHovered: Bool = false
+    /// True once an auto-hide countdown has been armed (immediately for autonomous popups;
+    /// for host-initiated replies, only after user starts typing or clicks elsewhere!).
+    @Published var isBubbleCountdownArmed: Bool = false
     /// Configurable bubble auto-hide timeout in seconds (default 10s; <= 0 disables auto-hide)
     var bubbleAutoHideSecs: Double = 10.0
 
@@ -55,6 +58,7 @@ final class StemUdsClient: ObservableObject {
             self.socketPath = home + "/run/stem.sock"
         }
         loadChatHistory()
+        isBubbleCountdownArmed = true
         scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: "welcome")
     }
 
@@ -75,15 +79,32 @@ final class StemUdsClient: ObservableObject {
         activityAutoHideWork?.cancel()
         isBubblePinned = false
         isBubbleHovered = false
+        isBubbleCountdownArmed = false
         activeBubble = nil
     }
 
-    /// Hovering over the text bubble pauses the auto-dismiss timer; leaving restarts it unless pinned.
+    /// Hovering over the text bubble pauses any armed auto-dismiss timer; leaving resumes it ONLY if already armed & unpinned.
     func setBubbleHovered(_ hovering: Bool) {
         isBubbleHovered = hovering
         if hovering {
             activityAutoHideWork?.cancel()
-        } else if !isBubblePinned, let cur = activeBubble, (cur.mode == .reply || cur.mode == .activity) {
+        } else if isBubbleCountdownArmed && !isBubblePinned,
+                  let cur = activeBubble,
+                  (cur.mode == .reply || cur.mode == .activity) {
+            scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: cur.messageId)
+        }
+    }
+
+    /// Arms the configurable auto-hide countdown (default 10s) for a host-initiated reply bubble
+    /// when the user starts typing in the input box or clicks somewhere else outside the bubble.
+    func armBubbleAutoHideCountdown(reason: String) {
+        guard let cur = activeBubble, (cur.mode == .reply || cur.mode == .activity) else { return }
+        guard !isBubblePinned else { return }
+        guard bubbleAutoHideSecs > 0.5 else { return }
+        // Don't keep restarting the countdown if already armed for this bubble!
+        guard !isBubbleCountdownArmed else { return }
+        isBubbleCountdownArmed = true
+        if !isBubbleHovered {
             scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: cur.messageId)
         }
     }
@@ -92,6 +113,7 @@ final class StemUdsClient: ObservableObject {
     func pinBubble() {
         guard activeBubble != nil else { return }
         isBubblePinned = true
+        isBubbleCountdownArmed = false
         activityAutoHideWork?.cancel()
     }
 
@@ -140,13 +162,16 @@ final class StemUdsClient: ObservableObject {
 
         // Optimistic immediate thought bubble at T=0ms so host gets instant feedback
         activityAutoHideWork?.cancel()
+        isBubblePinned = false
+        isBubbleCountdownArmed = false
         activeBubble = FloatingBubbleState(
             messageId: "pending-\(UUID().uuidString)",
             mode: .thinking,
             thoughtText: "正在思考中…",
             contentText: "",
             providerLabel: nil,
-            updatedAt: Date()
+            updatedAt: Date(),
+            stayUntilUserLeaves: true
         )
 
         var eventDict: [String: Any] = [
@@ -361,10 +386,11 @@ final class StemUdsClient: ObservableObject {
                     if isBackgroundMsg && userTurnActive {
                         return
                     }
-                    self.applyReactionMood(mood, durationSecs: 10.0)
+                    self.applyReactionMood(mood, durationSecs: 14.0)
                     // Ensure bubble shows final text if not already streamed
                     if self.activeBubble == nil || self.activeBubble?.mode == .thinking {
                         let mid = "msg-\(UUID().uuidString)"
+                        let isHostReply = !isBackgroundMsg && !isSelfActivityOrSystem
                         self.isBubblePinned = false
                         self.activityAutoHideWork?.cancel()
                         self.activeBubble = FloatingBubbleState(
@@ -373,9 +399,16 @@ final class StemUdsClient: ObservableObject {
                             thoughtText: self.activeBubble?.thoughtText,
                             contentText: text,
                             providerLabel: trace.first,
-                            updatedAt: Date()
+                            updatedAt: Date(),
+                            stayUntilUserLeaves: isHostReply
                         )
-                        self.scheduleBubbleAutoHide(after: self.bubbleAutoHideSecs, expectedMessageId: mid)
+                        if isHostReply {
+                            // Host-initiated reply stays visible until user starts typing or clicks elsewhere!
+                            self.isBubbleCountdownArmed = false
+                        } else {
+                            self.isBubbleCountdownArmed = true
+                            self.scheduleBubbleAutoHide(after: self.bubbleAutoHideSecs, expectedMessageId: mid)
+                        }
                     }
                 }
 
@@ -449,8 +482,9 @@ final class StemUdsClient: ObservableObject {
 
         switch kind {
         case "thinking_start":
-            applyReactionMood(mood, durationSecs: 14.0)
+            applyReactionMood(mood, durationSecs: 18.0)
             isBubblePinned = false
+            isBubbleCountdownArmed = false
             activityAutoHideWork?.cancel()
             activeBubble = FloatingBubbleState(
                 messageId: messageId,
@@ -458,11 +492,12 @@ final class StemUdsClient: ObservableObject {
                 thoughtText: delta.isEmpty ? "正在思考中…" : delta,
                 contentText: "",
                 providerLabel: provider,
-                updatedAt: Date()
+                updatedAt: Date(),
+                stayUntilUserLeaves: !isProactive
             )
 
         case "thinking_summary":
-            applyReactionMood(mood, durationSecs: 14.0)
+            applyReactionMood(mood, durationSecs: 18.0)
             if var cur = activeBubble, cur.messageId == messageId, cur.mode == .thinking {
                 cur.thoughtText = delta
                 if let p = provider { cur.providerLabel = p }
@@ -470,6 +505,7 @@ final class StemUdsClient: ObservableObject {
                 activeBubble = cur
             } else if activeBubble == nil || activeBubble?.mode != .streaming {
                 isBubblePinned = false
+                isBubbleCountdownArmed = false
                 activityAutoHideWork?.cancel()
                 activeBubble = FloatingBubbleState(
                     messageId: messageId,
@@ -477,12 +513,13 @@ final class StemUdsClient: ObservableObject {
                     thoughtText: delta,
                     contentText: "",
                     providerLabel: provider,
-                    updatedAt: Date()
+                    updatedAt: Date(),
+                    stayUntilUserLeaves: !isProactive
                 )
             }
 
         case "text_delta":
-            applyReactionMood(mood, durationSecs: 12.0)
+            applyReactionMood(mood, durationSecs: 16.0)
             activityAutoHideWork?.cancel()
             if var cur = activeBubble, cur.messageId == messageId {
                 cur.mode = .streaming
@@ -491,23 +528,33 @@ final class StemUdsClient: ObservableObject {
                 activeBubble = cur
             } else {
                 isBubblePinned = false
+                isBubbleCountdownArmed = false
                 activeBubble = FloatingBubbleState(
                     messageId: messageId,
                     mode: .streaming,
                     thoughtText: activeBubble?.thoughtText,
                     contentText: delta,
                     providerLabel: provider,
-                    updatedAt: Date()
+                    updatedAt: Date(),
+                    stayUntilUserLeaves: !isProactive
                 )
             }
 
         case "done":
-            applyReactionMood(mood, durationSecs: 10.0)
+            applyReactionMood(mood, durationSecs: 14.0)
             if var cur = activeBubble, cur.messageId == messageId {
                 cur.mode = .reply
                 cur.updatedAt = Date()
                 activeBubble = cur
-                scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: messageId)
+                if cur.stayUntilUserLeaves {
+                    // Reply to user's message: stay open until user starts typing or clicks elsewhere!
+                    isBubbleCountdownArmed = false
+                    activityAutoHideWork?.cancel()
+                } else {
+                    // Self-initiated proactive nudge: auto-hide automatically after bubbleAutoHideSecs!
+                    isBubbleCountdownArmed = true
+                    scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: messageId)
+                }
             }
 
         case "activity":
@@ -515,15 +562,17 @@ final class StemUdsClient: ObservableObject {
             if let cur = activeBubble, (cur.mode == .thinking || cur.mode == .streaming) {
                 return
             }
-            applyReactionMood(mood, durationSecs: max(6.0, bubbleAutoHideSecs))
+            applyReactionMood(mood, durationSecs: max(8.0, bubbleAutoHideSecs))
             isBubblePinned = false
+            isBubbleCountdownArmed = true
             activeBubble = FloatingBubbleState(
                 messageId: messageId,
                 mode: .activity,
                 thoughtText: nil,
                 contentText: delta,
                 providerLabel: provider,
-                updatedAt: Date()
+                updatedAt: Date(),
+                stayUntilUserLeaves: false
             )
             scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: messageId)
 

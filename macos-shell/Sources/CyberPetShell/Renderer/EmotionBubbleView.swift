@@ -43,6 +43,11 @@ struct EmotionBubbleView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 13, weight: .regular, design: .rounded))
                     .onSubmit { sendCurrentInput() }
+                    .onChange(of: localState.inputText) { _, newValue in
+                        if !newValue.isEmpty {
+                            client.armBubbleAutoHideCountdown(reason: "typing")
+                        }
+                    }
 
                 Button(action: sendCurrentInput) {
                     Image(systemName: "arrow.up")
@@ -182,7 +187,16 @@ struct EmotionBubbleView: View {
     }
 
     private func feed(_ item: String) {
-        spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 6.0)
+        let expr: String
+        switch item {
+        case "white_rice", "rice": expr = "food_rice_bowl"
+        case "americano_coffee", "coffee": expr = "food_coffee"
+        case "hot_cocoa": expr = "food_cocoa"
+        case "heat_patch": expr = "stress_heatpatch"
+        case "snack": expr = "food_cookie"
+        default: expr = "food_rice_chomp"
+        }
+        spriteBank.triggerTemporaryExpression(expr, durationSecs: 6.5)
         client.sendConsumable(item)
     }
 

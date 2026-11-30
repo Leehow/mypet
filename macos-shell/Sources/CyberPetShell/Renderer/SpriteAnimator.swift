@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+/// Legacy 8-mood enum kept for backwards compatibility with older callers & fallback assets.
 enum PetEmotion: String, CaseIterable, Identifiable {
     case active_happy
     case drowsy_blinking
@@ -27,6 +28,19 @@ enum PetEmotion: String, CaseIterable, Identifiable {
         }
     }
 
+    var defaultExpressionId: String {
+        switch self {
+        case .active_happy: return "joy_wave"
+        case .drowsy_blinking: return "sleep_yawn"
+        case .sleeping_nrem: return "sleep_curled"
+        case .dreaming_rem: return "sleep_dream_float"
+        case .surfing_idle: return "cur_browse_tablet"
+        case .stressed_overtime: return "stress_overtime"
+        case .grumpy_tired: return "grump_pout"
+        case .eating_happy: return "food_rice_bowl"
+        }
+    }
+
     static func fromPoseHint(_ hint: String, isSurfing: Bool) -> PetEmotion {
         if isSurfing { return .surfing_idle }
         switch hint {
@@ -40,6 +54,28 @@ enum PetEmotion: String, CaseIterable, Identifiable {
         default: return .active_happy
         }
     }
+}
+
+struct ExpressionCategory: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let icon: String
+}
+
+struct ExpressionDescriptor: Codable, Identifiable, Equatable {
+    let id: String
+    let category: String
+    let display_name: String
+    let motion_profile: String
+    let prompt: String?
+    let keywords: [String]?
+}
+
+struct ExpressionCatalogManifest: Codable {
+    let version: Int
+    let categories: [ExpressionCategory]
+    let legacy_map: [String: String]
+    let expressions: [ExpressionDescriptor]
 }
 
 struct SpriteFrame {
@@ -61,14 +97,24 @@ struct SpriteFrame {
     }
 }
 
-/// Loads ONE razor-sharp transparent PNG per emotion (`<mood>_0.png`) with ZERO cross-fade/frame-swap ghosting!
-/// Motion is driven purely by real-time 60Hz GPU transforms, damped spring physics, and vector particle Canvas
-/// inside `PetAvatarView` for crisp, dizzy-free desktop animation.
+/// Dynamic 100-Expression Sprite Engine with lightweight LRU lazy caching:
+/// - Loads `expressions.json` (10 categories x 10 expressions = 100 unique razor-sharp PNG poses)
+/// - Decodes PNGs lazily on demand and keeps up to 32 hot frames cached in RAM (~10 MB total!)
+/// - Preserves 100% compatibility with legacy 8-mood hints and custom user sprites in `~/.pet/live/sprites/`
+/// - ZERO APNG/GIF frame-swap ghosting: 60Hz GPU transforms + vector particles driven by `motion_profile`!
 @MainActor
 final class SpriteBank: ObservableObject {
-    @Published private(set) var primaryByEmotion: [PetEmotion: SpriteFrame] = [:]
-    @Published var temporaryOverride: PetEmotion?
-    @Published var currentDisplayedEmotion: PetEmotion = .active_happy
+    @Published private(set) var categories: [ExpressionCategory] = []
+    @Published private(set) var catalog: [ExpressionDescriptor] = []
+    @Published var temporaryOverrideId: String?
+    @Published var currentDisplayedExpressionId: String = "joy_wave"
+
+    private var descriptorById: [String: ExpressionDescriptor] = [:]
+    private var legacyMap: [String: String] = [:]
+    private var lruCache: [String: SpriteFrame] = [:]
+    private var lruOrder: [String] = []
+    private let maxCachedFrames: Int = 32
+    private var thumbnailCache: [String: NSImage] = [:]
 
     private var overrideResetTask: DispatchWorkItem?
     private let customSpritesDir: URL
@@ -79,46 +125,169 @@ final class SpriteBank: ObservableObject {
     }
 
     func reloadSprites() {
-        var loaded: [PetEmotion: SpriteFrame] = [:]
-        for emotion in PetEmotion.allCases {
-            // Pick the cleanest single static PNG keyframe (`<mood>_0.png`, fallback `_3.png`, `_1.png`, `_2.png`)
-            // NEVER load blended APNG/GIF frame loops so there is ZERO double-image ghosting!
-            let candidates = [
-                "\(emotion.rawValue)_0.png",
-                "\(emotion.rawValue)_3.png",
-                "\(emotion.rawValue)_1.png",
-                "\(emotion.rawValue)_2.png",
-                "\(emotion.rawValue).png"
-            ]
-            for filename in candidates {
-                if let url = locateResource(named: filename),
-                   let img = NSImage(contentsOf: url),
-                   let frame = Self.makeSpriteFrame(img) {
-                    loaded[emotion] = frame
-                    break
-                }
-            }
-        }
-        self.primaryByEmotion = loaded
+        lruCache.removeAll()
+        lruOrder.removeAll()
+        thumbnailCache.removeAll()
+        loadCatalogManifest()
+        // Pre-warm primary idle sprite so first frame renders with zero latency
+        _ = sprite(forId: "joy_wave")
     }
 
-    func triggerTemporaryEmotion(_ emotion: PetEmotion, durationSecs: Double = 6.0) {
+    private func loadCatalogManifest() {
+        if let url = locateManifest(),
+           let data = try? Data(contentsOf: url),
+           let manifest = try? JSONDecoder().decode(ExpressionCatalogManifest.self, from: data),
+           !manifest.expressions.isEmpty {
+            self.categories = manifest.categories
+            self.catalog = manifest.expressions
+            self.legacyMap = manifest.legacy_map
+            var map: [String: ExpressionDescriptor] = [:]
+            for item in manifest.expressions {
+                map[item.id] = item
+            }
+            self.descriptorById = map
+            return
+        }
+
+        // Fallback manifest from legacy 8 moods if expressions.json is somehow missing
+        self.categories = [ExpressionCategory(id: "legacy", name: "基础表情", icon: "🐟")]
+        self.catalog = PetEmotion.allCases.map { emo in
+            ExpressionDescriptor(
+                id: emo.rawValue,
+                category: "legacy",
+                display_name: emo.displayName,
+                motion_profile: defaultMotionProfile(for: emo.rawValue),
+                prompt: nil,
+                keywords: nil
+            )
+        }
+        self.legacyMap = [:]
+        var map: [String: ExpressionDescriptor] = [:]
+        for item in self.catalog { map[item.id] = item }
+        self.descriptorById = map
+    }
+
+    func expressions(in categoryId: String) -> [ExpressionDescriptor] {
+        if categoryId == "all" {
+            return catalog
+        }
+        return catalog.filter { $0.category == categoryId }
+    }
+
+    func descriptor(for id: String) -> ExpressionDescriptor? {
+        descriptorById[id]
+    }
+
+    func motionProfile(for id: String) -> String {
+        if let desc = descriptorById[id] {
+            return desc.motion_profile
+        }
+        return defaultMotionProfile(for: id)
+    }
+
+    func displayName(for id: String) -> String {
+        descriptorById[id]?.display_name ?? id
+    }
+
+    func triggerTemporaryExpression(_ expressionId: String, durationSecs: Double = 8.0) {
+        let resolved = resolveExpressionId(from: expressionId, isSurfing: false)
         overrideResetTask?.cancel()
-        temporaryOverride = emotion
+        temporaryOverrideId = resolved
         let task = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                self?.temporaryOverride = nil
+                self?.temporaryOverrideId = nil
             }
         }
         overrideResetTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + durationSecs, execute: task)
     }
 
-    func sprite(for emotion: PetEmotion) -> SpriteFrame? {
-        primaryByEmotion[emotion] ?? primaryByEmotion[.active_happy]
+    func triggerTemporaryEmotion(_ emotion: PetEmotion, durationSecs: Double = 6.0) {
+        triggerTemporaryExpression(emotion.defaultExpressionId, durationSecs: durationSecs)
     }
 
-    /// Exact pixel-level alpha sampling against DaFeiYu's crisp static silhouette.
+    func triggerRandomExpression(durationSecs: Double = 8.0) {
+        guard !catalog.isEmpty else { return }
+        let candidates = catalog.filter { $0.id != currentDisplayedExpressionId }
+        if let picked = (candidates.isEmpty ? catalog : candidates).randomElement() {
+            triggerTemporaryExpression(picked.id, durationSecs: durationSecs)
+        }
+    }
+
+    /// Resolves any expression ID, category name, or legacy 8-mood hint into a canonical expression ID.
+    func resolveExpressionId(from rawHint: String, isSurfing: Bool) -> String {
+        if isSurfing {
+            return descriptorById["cur_browse_tablet"] != nil ? "cur_browse_tablet" : "surfing_idle"
+        }
+        let cleaned = rawHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if descriptorById[cleaned] != nil {
+            return cleaned
+        }
+        if let mapped = legacyMap[cleaned], descriptorById[mapped] != nil {
+            return mapped
+        }
+        // If caller passed a category name (e.g. "science" or "grumpy"), pick first item in category
+        if let firstInCat = catalog.first(where: { $0.category == cleaned }) {
+            return firstInCat.id
+        }
+        // Legacy fallback map
+        if let legacy = PetEmotion(rawValue: cleaned) {
+            let defId = legacy.defaultExpressionId
+            if descriptorById[defId] != nil {
+                return defId
+            }
+            return legacy.rawValue
+        }
+        return descriptorById["joy_wave"] != nil ? "joy_wave" : "active_happy"
+    }
+
+    /// Returns a crisp cached SpriteFrame (with pixel alpha mask) for any of the 100 expressions!
+    func sprite(forId rawId: String) -> SpriteFrame? {
+        let id = resolveExpressionId(from: rawId, isSurfing: false)
+        if let hit = lruCache[id] {
+            touchLRU(id)
+            return hit
+        }
+        if let loaded = loadSpriteFrameFromDisk(id: id) {
+            insertLRU(id: id, frame: loaded)
+            return loaded
+        }
+        // Fallback to joy_wave or active_happy
+        if id != "joy_wave", let fallback = lruCache["joy_wave"] ?? loadSpriteFrameFromDisk(id: "joy_wave") {
+            insertLRU(id: "joy_wave", frame: fallback)
+            return fallback
+        }
+        if id != "active_happy", let legacy = loadSpriteFrameFromDisk(id: "active_happy") {
+            insertLRU(id: "active_happy", frame: legacy)
+            return legacy
+        }
+        return nil
+    }
+
+    /// Backwards-compatible accessor for PetEmotion callers (e.g., Settings header, Chat History avatar).
+    func sprite(for emotion: PetEmotion) -> SpriteFrame? {
+        sprite(forId: emotion.defaultExpressionId) ?? sprite(forId: emotion.rawValue)
+    }
+
+    /// Lightweight thumbnail loader for the 100-expression Settings gallery (avoids computing alpha masks for all 100).
+    func thumbnailImage(forId id: String) -> NSImage? {
+        if let hit = thumbnailCache[id] {
+            return hit
+        }
+        if let frame = lruCache[id] {
+            return frame.image
+        }
+        guard let url = locateSpriteFile(forId: id), let img = NSImage(contentsOf: url) else {
+            return nil
+        }
+        if thumbnailCache.count >= 120 {
+            thumbnailCache.removeAll()
+        }
+        thumbnailCache[id] = img
+        return img
+    }
+
+    /// Exact pixel-level alpha sampling against DaFeiYu's currently displayed silhouette.
     func alphaAt(panelPoint: NSPoint, panelSize: CGSize, petSize: CGFloat) -> CGFloat {
         let petRect = CGRect(
             x: panelSize.width - petSize,
@@ -130,30 +299,121 @@ final class SpriteBank: ObservableObject {
         let nx = (panelPoint.x - petRect.minX) / petRect.width
         let ny = (panelPoint.y - petRect.minY) / petRect.height
 
-        if let frame = sprite(for: currentDisplayedEmotion) {
+        if let frame = sprite(forId: currentDisplayedExpressionId) {
             return frame.alphaAt(nx: nx, nyBottomUp: ny)
         }
         let d = hypot((nx - 0.5) / 0.36, (ny - 0.5) / 0.42)
         return d <= 1.0 ? 1.0 : 0.0
     }
 
-    private func locateResource(named filename: String) -> URL? {
-        // 1. User-generated override in ~/.pet/live/sprites/
-        let customUrl = customSpritesDir.appendingPathComponent(filename)
+    // MARK: - LRU Cache & Resource Resolution
+
+    private func touchLRU(_ id: String) {
+        if let idx = lruOrder.firstIndex(of: id) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(id)
+    }
+
+    private func insertLRU(id: String, frame: SpriteFrame) {
+        lruCache[id] = frame
+        touchLRU(id)
+        while lruOrder.count > maxCachedFrames {
+            let oldest = lruOrder.removeFirst()
+            if oldest != currentDisplayedExpressionId && oldest != "joy_wave" {
+                lruCache.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    private func loadSpriteFrameFromDisk(id: String) -> SpriteFrame? {
+        guard let url = locateSpriteFile(forId: id),
+              let img = NSImage(contentsOf: url) else {
+            return nil
+        }
+        return Self.makeSpriteFrame(img)
+    }
+
+    private func locateManifest() -> URL? {
+        let customUrl = customSpritesDir.appendingPathComponent("expressions.json")
         if FileManager.default.fileExists(atPath: customUrl.path) {
             return customUrl
         }
-        // 2. App bundle Contents/Resources/Sprites/
-        if let resUrl = Bundle.main.resourceURL?.appendingPathComponent("Sprites/\(filename)"),
+        if let resUrl = Bundle.main.resourceURL?.appendingPathComponent("Sprites/expressions.json"),
            FileManager.default.fileExists(atPath: resUrl.path) {
             return resUrl
         }
-        // 3. SwiftPM Bundle.module Resources/Sprites/
-        if let modUrl = Bundle.module.resourceURL?.appendingPathComponent("Resources/Sprites/\(filename)"),
-           FileManager.default.fileExists(atPath: modUrl.path) {
-            return modUrl
+        if let modRoot = Self.safeSwiftPMBundleResourceURL() {
+            for rel in ["Resources/Sprites/expressions.json", "Sprites/expressions.json"] {
+                let u = modRoot.appendingPathComponent(rel)
+                if FileManager.default.fileExists(atPath: u.path) {
+                    return u
+                }
+            }
         }
         return nil
+    }
+
+    private func locateSpriteFile(forId id: String) -> URL? {
+        let relativeCandidates = [
+            "expressions/\(id).png",
+            "\(id).png",
+            "\(id)_0.png",
+            "\(id)_3.png",
+            "\(id)_1.png",
+            "\(id)_2.png"
+        ]
+        for rel in relativeCandidates {
+            // 1. User override in ~/.pet/live/sprites/
+            let customUrl = customSpritesDir.appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: customUrl.path) {
+                return customUrl
+            }
+            // 2. App bundle Contents/Resources/Sprites/
+            if let resUrl = Bundle.main.resourceURL?.appendingPathComponent("Sprites/\(rel)"),
+               FileManager.default.fileExists(atPath: resUrl.path) {
+                return resUrl
+            }
+            // 3. Safe SwiftPM dev bundle fallback (NEVER invokes crashing Bundle.module fatalError!)
+            if let modRoot = Self.safeSwiftPMBundleResourceURL() {
+                for prefix in ["Resources/Sprites/", "Sprites/"] {
+                    let u = modRoot.appendingPathComponent("\(prefix)\(rel)")
+                    if FileManager.default.fileExists(atPath: u.path) {
+                        return u
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func safeSwiftPMBundleResourceURL() -> URL? {
+        let bundleName = "CyberPetShell_CyberPetShell.bundle"
+        let exeDir = Bundle.main.executableURL?.deletingLastPathComponent()
+        let probes: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent(bundleName),
+            Bundle.main.bundleURL.appendingPathComponent(bundleName),
+            exeDir?.appendingPathComponent(bundleName)
+        ]
+        for p in probes.compactMap({ $0 }) {
+            if let b = Bundle(url: p), let res = b.resourceURL {
+                return res
+            }
+        }
+        return nil
+    }
+
+    private func defaultMotionProfile(for id: String) -> String {
+        if id.hasPrefix("aff_") { return "heart" }
+        if id.hasPrefix("grump_") || id == "grumpy_tired" { return "puff" }
+        if id.hasPrefix("sci_") { return "glow" }
+        if id.hasPrefix("cur_") || id == "surfing_idle" { return "idea" }
+        if id.hasPrefix("sleep_dream") || id == "dreaming_rem" { return "float" }
+        if id.hasPrefix("sleep_yawn") || id.hasPrefix("sleep_droopy") || id == "drowsy_blinking" { return "nod" }
+        if id.hasPrefix("sleep_") || id == "sleeping_nrem" { return "sleep" }
+        if id.hasPrefix("shy_") || id.hasPrefix("stress_") || id == "stressed_overtime" { return "shiver" }
+        if id.hasPrefix("play_") { return "sparkle" }
+        return "bounce"
     }
 
     private static func makeSpriteFrame(_ image: NSImage) -> SpriteFrame? {

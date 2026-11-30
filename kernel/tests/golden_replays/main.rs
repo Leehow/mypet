@@ -1050,7 +1050,8 @@ async fn golden_weighted_curiosity_sandbox_tool_forging_and_rem_dream() {
     assert_eq!(tool_before.call_count, 3);
     assert_eq!(memory.list_golden_traces(&tool_before.tool_id).unwrap().len(), 3);
 
-    // 4. REM Dream Cycle upgrades hot tool (`draft_script` -> `upgraded_script`) & synthesizes artifacts (`stage 1 -> 2`)!
+    // 4. REM Dream Cycle upgrades hot tool (`draft_script` -> native `compiled_rust` with auto unit-tests +
+    //    100% Seatbelt golden trace replay + full build leftover cleanup!) & synthesizes artifacts (`stage 1 -> 2`)!
     let dream = brain.run_rem_dream_study().await.expect("run REM dream study");
     assert!(
         !dream.tools_upgraded.is_empty(),
@@ -1063,11 +1064,128 @@ async fn golden_weighted_curiosity_sandbox_tool_forging_and_rem_dream() {
         .get_tool_by_name("inspect_markdown_file")
         .unwrap()
         .unwrap();
-    assert_eq!(tool_after.active_tier, "upgraded_script");
-    assert!(tool_after.stamina_cost < tool_before.stamina_cost);
+    assert_eq!(
+        tool_after.active_tier, "compiled_rust",
+        "Expected REM DreamForge to forge `inspect_markdown_file` into a native stripped Rust binary!"
+    );
+    assert!(
+        tool_after.stamina_cost <= 0.65 && tool_after.stamina_cost < tool_before.stamina_cost,
+        "Expected native Rust tool to have drastically lower ATP cost, got {}",
+        tool_after.stamina_cost
+    );
+
+    // 5. Verify ZERO Rust build leftover directories (`forge_rust_*`, `target/`, `wasm_src/`) remain on disk!
+    for entry in std::fs::read_dir(paths.workbench_runs_dir()).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with("forge_rust_") && !name.starts_with("forge_wasm_"),
+            "Stale Rust build leftover found in workbench/runs: {name}"
+        );
+    }
+    let tool_dir = paths.workbench_tools_dir().join("inspect_markdown_file");
+    assert!(!tool_dir.join("target").exists(), "target/ leftover must be cleaned up!");
+
+    // 6. Execute the promoted native Rust binary inside Seatbelt on a fresh 4th file to prove it works live!
+    let f_new = notes_dir.join("ultrathin_sections.md");
+    std::fs::write(
+        &f_new,
+        "# Ultrathin Cryo Sections\nCryo-EM lamella preparation via FIB milling for cellular structural biology.",
+    )
+    .unwrap();
+    let now_u = chrono::Utc::now().timestamp().max(0) as u64;
+    let live_res = brain
+        .dream_study
+        .study_artifact_with_sandbox_tool(
+            &HostArtifactRecord {
+                path: f_new.to_string_lossy().to_string(),
+                kind: "research_note_md".to_string(),
+                title: "Ultrathin Cryo Sections".to_string(),
+                domain: "cryo_em".to_string(),
+                mtime_unix: now_u as i64,
+                size_bytes: 110,
+                excerpt: String::new(),
+                summary: String::new(),
+                analyzed_stage: 0,
+                updated_at: 0,
+            },
+            "haoli",
+        )
+        .await
+        .expect("promoted native Rust binary must run cleanly inside Seatbelt!");
+    assert!(!live_res.invented_new_tool);
+    assert!(live_res.artifact_title.contains("Ultrathin Cryo Sections"));
 
     let (total, indexed, dreamed) = memory.host_artifact_stats().unwrap();
     assert_eq!((total, indexed, dreamed), (3, 3, 3));
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn golden_100_expressions_and_activity_ledger_consistency() {
+    use pet_brain::{all_100_expression_ids, is_valid_expression_id, BrainEngine, ExpressionPicker};
+
+    // 1. Catalog must contain exactly 100 distinct, non-empty canonical expression IDs
+    let all = all_100_expression_ids();
+    assert_eq!(all.len(), 100, "Expected exactly 100 canonical expression IDs");
+    let unique: std::collections::HashSet<&str> = all.iter().copied().collect();
+    assert_eq!(unique.len(), 100, "All 100 expression IDs must be unique");
+
+    // 2. Contextual selection across domains + anti-repetition
+    let picker = ExpressionPicker::new();
+    let snap = pet_spine::ModulatorSnapshot::default();
+    let e_cryo = picker.pick_instant_dialog("帮我看看冷冻电镜 Cryo-ET 的断层图", "science", &snap);
+    assert!(e_cryo.starts_with("sci_"), "Cryo-ET prompt should pick science expression, got {e_cryo}");
+    let e_trpg = picker.pick_instant_dialog("今晚继续用 chatcoc 跑团丢骰子！", "playful", &snap);
+    assert_eq!(e_trpg, "play_dice");
+    let e_grump = picker.pick_instant_dialog("你个笨蛋傻鱼", "grumpy", &snap);
+    assert!(e_grump.starts_with("grump_"), "Teasing prompt should pick grumpy expression, got {e_grump}");
+    let e_grump2 = picker.pick_instant_dialog("你个笨蛋傻鱼", "grumpy", &snap);
+    assert!(e_grump2.starts_with("grump_") && e_grump2 != e_grump, "Anti-repetition should vary poses: {e_grump} vs {e_grump2}");
+    let e_rice = picker.pick_instant_dialog("给你盛一碗香喷喷白米饭", "foodie", &snap);
+    assert!(e_rice.starts_with("food_"), "Rice prompt should pick foodie expression, got {e_rice}");
+    assert!(is_valid_expression_id(&e_cryo) && is_valid_expression_id(&e_rice));
+
+    // 3. Activity ledger consistency: asking "你在做什么" MUST NOT overwrite DaFeiYu's real just-performed activity!
+    let paths = temp_pet_paths("activity_ledger");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let bus = NeuralBus::new(32);
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let working = Arc::new(Mutex::new(WorkingMemory::default()));
+    let brain = BrainEngine::new(cfg, blackboard, bus, memory, working, limbs, body);
+
+    let real_bubble = "📖 刚用 `inspect_pdf_file` 细读了你的「Yi2024-Mapping-of-indivi」，把新概念连进图谱里等做梦慢慢琢磨~";
+    brain.record_real_activity(
+        "study_paper",
+        real_bubble,
+        "完整标题：《Yi2024-Mapping-of-individual-fibroblasts》",
+        Some(real_bubble.to_string()),
+    );
+
+    let reply = brain.handle_user_prompt("你在做什么？", None).await.unwrap();
+    assert!(is_valid_expression_id(&reply.mood), "Reply mood should be a valid 100-catalog expression, got {}", reply.mood);
+    assert_eq!(
+        brain.current_activity(),
+        real_bubble,
+        "User prompt MUST NOT overwrite DaFeiYu's real activity ledger!"
+    );
+    assert_eq!(brain.last_shown_bubble().as_deref(), Some(real_bubble));
+    assert_eq!(brain.recent_real_activities(3)[0].kind, "study_paper");
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }

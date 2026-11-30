@@ -108,6 +108,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        petPanel.onClickedOutsideBubble = { [weak self] in
+            Task { @MainActor in
+                self?.client.armBubbleAutoHideCountdown(reason: "clicked_elsewhere")
+            }
+        }
 
         let contextActions = PetContextActions(
             onInspectActivity: { [weak self] in
@@ -116,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onPet: { [weak self] in
                 self?.avatarLocalState.triggerBounce(strength: 1.1)
-                self?.spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 3.5)
+                self?.spriteBank.triggerTemporaryExpression("aff_pat_enjoy", durationSecs: 4.5)
                 self?.client.sendPetted(intensity: 0.9)
             },
             onToggleInput: { [weak self] in
@@ -129,11 +134,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.client.sendCommand(["action": "switch_llm_provider", "provider": provider])
             },
             onFeed: { [weak self] item in self?.feed(item) },
-            onPreviewEmotion: { [weak self] emo in
-                self?.spriteBank.triggerTemporaryEmotion(emo, durationSecs: 6.0)
+            onPreviewExpression: { [weak self] exprId in
+                self?.spriteBank.triggerTemporaryExpression(exprId, durationSecs: 8.0)
+            },
+            onRandomExpression: { [weak self] in
+                self?.spriteBank.triggerRandomExpression(durationSecs: 8.0)
             },
             onSurfNow: { [weak self] in
-                self?.spriteBank.triggerTemporaryEmotion(.surfing_idle, durationSecs: 10.0)
+                self?.spriteBank.triggerTemporaryExpression("cur_browse_tablet", durationSecs: 10.0)
                 self?.client.sendCommand(["action": "trigger_silent_surf"])
             },
             onSleep: { [weak self] in self?.client.sendCommand(["action": "trigger_sleep"]) },
@@ -265,7 +273,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func feed(_ item: String) {
-        spriteBank.triggerTemporaryEmotion(.eating_happy, durationSecs: 6.0)
+        let expr: String
+        switch item {
+        case "white_rice", "rice": expr = "food_rice_bowl"
+        case "americano_coffee", "coffee": expr = "food_coffee"
+        case "hot_cocoa": expr = "food_cocoa"
+        case "heat_patch": expr = "stress_heatpatch"
+        case "snack": expr = "food_cookie"
+        default: expr = "food_rice_chomp"
+        }
+        spriteBank.triggerTemporaryExpression(expr, durationSecs: 6.5)
         client.sendConsumable(item)
     }
 

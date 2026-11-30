@@ -1,5 +1,6 @@
 use crate::curiosity::{CuriosityRing, EpistemicCuriosityEngine};
 use crate::dream_study::{DreamStudyEngine, RemDreamOutcome};
+use crate::expressions::ExpressionPicker;
 use crate::jev::JevClient;
 use crate::llm::{ChatMessage, LlmClient, LlmStreamChunk};
 use crate::nociceptor::MetacognitiveNociceptor;
@@ -11,11 +12,23 @@ use pet_spine::{
     ModulatorSnapshot, NeuralBus, OrganismEvent, PetConfig,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Ground-truth record of a real action DaFeiYu performed (studying a host paper, forging a sandbox tool,
+/// browsing a webpage, REM dreaming, etc.). Kept strictly separate from transient "thinking..." states
+/// so when the host asks "what are you doing?", her answer ALWAYS matches what she really just did!
+#[derive(Clone, Debug)]
+pub struct ActivityRecord {
+    pub time_hm: String,
+    pub kind: String,
+    pub summary: String,
+    pub detail: String,
+}
 
 /// Suspended background surfing stack saved during urgent host preemption.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -58,6 +71,12 @@ pub struct BrainEngine {
     surf_seed_cursor: AtomicUsize,
     /// Live human-readable activity description shown when host single-clicks DaFeiYu
     current_activity: Arc<StdRwLock<String>>,
+    /// Chronological ground-truth ledger of DaFeiYu's recent real autonomous actions (newest first)
+    recent_activities: Arc<StdRwLock<VecDeque<ActivityRecord>>>,
+    /// Exact text of the most recent activity bubble shown on screen above DaFeiYu's head
+    last_shown_activity_bubble: Arc<StdRwLock<Option<String>>>,
+    /// 100-expression anti-repetition contextual expression picker
+    pub expressions: Arc<ExpressionPicker>,
     /// Suppresses autonomous idle surfing while the host is actively conversing
     host_active_until_unix: AtomicU64,
     last_curiosity_step_unix: AtomicU64,
@@ -136,6 +155,9 @@ impl BrainEngine {
             surf_cancel: Arc::new(Mutex::new(None)),
             surf_seed_cursor: AtomicUsize::new(0),
             current_activity: Arc::new(StdRwLock::new("刚苏醒，在桌面上东张西望打量新世界~".to_string())),
+            recent_activities: Arc::new(StdRwLock::new(VecDeque::with_capacity(12))),
+            last_shown_activity_bubble: Arc::new(StdRwLock::new(None)),
+            expressions: Arc::new(ExpressionPicker::new()),
             host_active_until_unix: AtomicU64::new(0),
             last_curiosity_step_unix: AtomicU64::new(0),
             curiosity_in_flight: AtomicBool::new(false),
@@ -192,6 +214,59 @@ impl BrainEngine {
         if let Ok(mut guard) = self.current_activity.write() {
             *guard = text.into();
         }
+    }
+
+    /// Records a REAL action DaFeiYu actually performed (studying a paper, forging a tool, surfing a page,
+    /// REM dreaming, exploring habitat) into the ground-truth ledger so her chat answers ALWAYS match what she just did!
+    pub fn record_real_activity(
+        &self,
+        kind: &str,
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+        shown_bubble: Option<String>,
+    ) {
+        let sum = summary.into();
+        let det = detail.into();
+        self.set_activity(sum.clone());
+        if let Some(b) = shown_bubble {
+            if let Ok(mut g) = self.last_shown_activity_bubble.write() {
+                *g = Some(b);
+            }
+        }
+        let time_hm = chrono::Local::now().format("%H:%M").to_string();
+        if let Ok(mut g) = self.recent_activities.write() {
+            // Avoid consecutive identical summary duplicates
+            if g.front().map(|r| r.summary.as_str()) == Some(sum.as_str()) {
+                if let Some(front) = g.front_mut() {
+                    front.detail = det;
+                    front.time_hm = time_hm;
+                }
+            } else {
+                g.push_front(ActivityRecord {
+                    time_hm,
+                    kind: kind.to_string(),
+                    summary: sum,
+                    detail: det,
+                });
+                while g.len() > 8 {
+                    g.pop_back();
+                }
+            }
+        }
+    }
+
+    pub fn recent_real_activities(&self, limit: usize) -> Vec<ActivityRecord> {
+        self.recent_activities
+            .read()
+            .map(|g| g.iter().take(limit).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn last_shown_bubble(&self) -> Option<String> {
+        self.last_shown_activity_bubble
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn current_activity(&self) -> String {
@@ -257,9 +332,14 @@ impl BrainEngine {
                 }
             }
         }
-        self.set_activity("🌙 正在 REM 梦境里升级沙盒工具并慢慢分析你的论文与项目…");
+        self.record_real_activity(
+            "rem_dream",
+            "🌙 正在 REM 梦境里升级沙盒工具并慢慢分析你的论文与项目…",
+            "进入 REM 慢思考与工具打铁周期",
+            None,
+        );
         let outcome = self.dream_study.run_rem_dream_cycle(&host_label).await?;
-        self.set_activity(format!(
+        let done_sum = format!(
             "🌙 刚做完梦：深析了 {} 份资料{}",
             outcome.artifacts_synthesized,
             if outcome.tools_upgraded.is_empty() {
@@ -267,7 +347,13 @@ impl BrainEngine {
             } else {
                 format!("，升级了 {} 个自研工具", outcome.tools_upgraded.len())
             }
-        ));
+        );
+        self.record_real_activity(
+            "rem_dream",
+            done_sum.clone(),
+            outcome.dream_insight.chars().take(240).collect::<String>(),
+            Some(done_sum),
+        );
         Ok(outcome)
     }
 
@@ -362,10 +448,9 @@ impl BrainEngine {
         let replied_after_proactive = self.unanswered_proactive_count.load(Ordering::SeqCst) > 0;
         self.record_host_interaction();
         let was_surfing = self.preempt_background_surfing().await;
-        self.set_activity(format!(
-            "正在认真听主人说「{}」并思考回复…",
-            prompt.chars().take(16).collect::<String>()
-        ));
+        // NOTE: Do NOT overwrite `current_activity` or `recent_activities` with "listening to host..." here!
+        // Preserving her real just-performed activity (e.g., studying a specific PDF paper or surfing) guarantees
+        // that when the host asks "你在做什么？", her answer matches 100% what she actually just did!
 
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         // Read PRIOR dialog history ONLY (user/assistant turns — NEVER inject `desktop` OCR events as fake user messages!)
@@ -395,7 +480,9 @@ impl BrainEngine {
             .await;
         let chat_receptivity =
             self.update_chat_receptivity(&triage.engagement, replied_after_proactive);
-        let active_mood = resolve_instant_dialog_mood(prompt, &triage.instant_mood, &snap.avatar_pose_hint);
+        let active_mood = self
+            .expressions
+            .pick_instant_dialog(prompt, &triage.instant_mood, &snap);
 
         // T=0ms: Immediately show floating thought bubble with Jev reflex expression!
         let initial_thought = if was_surfing {
@@ -535,7 +622,7 @@ impl BrainEngine {
                     message_id: msg_id.clone(),
                     kind: "thinking_summary".to_string(),
                     delta: format!("正在用内置无头浏览器悄悄打开 {}…", short_host(&url)),
-                    mood: Some("surfing_idle".to_string()),
+                    mood: Some("cur_browse_tablet".to_string()),
                     provider: Some("headless-cdp".to_string()),
                 })
                 .await;
@@ -587,7 +674,7 @@ impl BrainEngine {
                     message_id: msg_id.clone(),
                     kind: "thinking_summary".to_string(),
                     delta: "正在启动内置无头浏览器去网上溜达一圈…".to_string(),
-                    mood: Some("surfing_idle".to_string()),
+                    mood: Some("cur_browse_tablet".to_string()),
                     provider: Some("headless-cdp".to_string()),
                 })
                 .await;
@@ -888,7 +975,9 @@ impl BrainEngine {
             });
         }
 
-        let final_mood = infer_reply_emotion(prompt, &reply_text, &active_mood);
+        let final_mood = self
+            .expressions
+            .pick_reply_expression(prompt, &reply_text, &active_mood, &snap);
         let mut snap_with_mood = snap.clone();
         snap_with_mood.avatar_pose_hint = final_mood;
 
@@ -975,7 +1064,6 @@ impl BrainEngine {
             })
             .await;
 
-        self.set_activity("刚和主人聊完天，正消化刚才的话题~");
         Ok(reply)
     }
 
@@ -1017,9 +1105,14 @@ impl BrainEngine {
                     return;
                 }
                 self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
-                self.set_activity("正在认识自己：检查情绪立方、记忆库和独立爱好…");
+                self.record_real_activity(
+                    "self_introspection",
+                    "正在认识自己：检查情绪立方、记忆库和独立爱好…",
+                    "进行自我认知内省",
+                    None,
+                );
                 if let Ok(summary) = self.curiosity.explore_self().await {
-                    self.set_activity(summary);
+                    self.record_real_activity("self_introspection", summary.clone(), summary.clone(), Some(summary));
                 }
             }
             CuriosityRing::HostAndHabitat => {
@@ -1028,10 +1121,15 @@ impl BrainEngine {
                     return;
                 }
                 self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
-                self.set_activity("正在悄悄探索新家：了解主人的论文、科研方向、项目和本机工具…");
+                self.record_real_activity(
+                    "explore_host",
+                    "正在悄悄探索新家：了解主人的论文、科研方向、项目和本机工具…",
+                    "扫描主人工作区与研究资料目录",
+                    None,
+                );
                 if let Ok(summary) = self.curiosity.explore_host_and_habitat().await {
                     let _ = self.dream_study.catalog_host_artifacts().await;
-                    self.set_activity(summary);
+                    self.record_real_activity("explore_host", summary.clone(), summary.clone(), Some(summary));
                 }
             }
             CuriosityRing::ExternalWorldWeb => {
@@ -1054,22 +1152,53 @@ impl BrainEngine {
                     }
                     self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
                     let host_label = self.resolve_host_label();
-                    self.set_activity(format!(
-                        "📖 好奇心爆棚（权重 {:.2}），正用沙盒工具研究主人的「{}」…",
+                    let start_msg = format!(
+                        "📖 好奇心爆棚（权重 {:.2}），正用沙盒工具 `{}` 研究你的「{}」…",
                         weighted_host.total_weight,
-                        weighted_host.artifact.title.chars().take(20).collect::<String>()
-                    ));
+                        weighted_host.required_tool_name,
+                        weighted_host.artifact.title.chars().take(24).collect::<String>()
+                    );
+                    self.record_real_activity(
+                        if weighted_host.needs_new_tool { "forge_tool" } else { "study_paper" },
+                        start_msg,
+                        format!(
+                            "目标文件：{}（领域：{}，沙盒工具：{}）",
+                            weighted_host.artifact.title,
+                            weighted_host.artifact.domain,
+                            weighted_host.required_tool_name
+                        ),
+                        None,
+                    );
                     match self
                         .dream_study
                         .study_artifact_with_sandbox_tool(&weighted_host.artifact, &host_label)
                         .await
                     {
                         Ok(out) => {
-                            self.set_activity(format!(
-                                "📖 刚用 `{}` 细读完「{}」，攒了新概念等做梦慢慢琢磨~",
+                            let short_t: String = out.artifact_title.chars().take(24).collect();
+                            let exact_bubble = if out.invented_new_tool {
+                                format!("✨ 沙盒小工具 `{}` 造好啦！顺手读完了你的「{}」，已记进索引和知识图谱~", out.tool_used, short_t)
+                            } else {
+                                format!("📖 刚用 `{}` 细读了你的「{}」，把新概念连进图谱里等做梦慢慢琢磨~", out.tool_used, short_t)
+                            };
+                            let detail = format!(
+                                "完整标题：《{}》｜使用自研沙盒工具：`{}`{}｜提取概念：{}｜内容摘要：{}",
+                                out.artifact_title,
                                 out.tool_used,
-                                out.artifact_title.chars().take(20).collect::<String>()
-                            ));
+                                if out.invented_new_tool { "（刚刚在沙盒里新造的！）" } else { "" },
+                                if out.concepts_added.is_empty() {
+                                    "无".to_string()
+                                } else {
+                                    out.concepts_added.join("、")
+                                },
+                                out.summary.chars().take(220).collect::<String>()
+                            );
+                            self.record_real_activity(
+                                "study_paper",
+                                exact_bubble.clone(),
+                                detail,
+                                Some(exact_bubble),
+                            );
                         }
                         Err(e) => {
                             tracing::debug!(error = %e, "curiosity artifact study skipped");
@@ -1107,17 +1236,13 @@ impl BrainEngine {
                     "forage_independent_web" => {
                         self.maybe_spawn_idle_surfing(None).await;
                     }
-                    "tidy_knowledge_graph" => {
+                    "tidy_knowledge_graph" | "deepen_host_project" => {
                         let msg = self.curiosity.tidy_knowledge_graph().await;
-                        self.set_activity(msg);
-                    }
-                    "deepen_host_project" => {
-                        let msg = self.curiosity.tidy_knowledge_graph().await;
-                        self.set_activity(msg);
+                        self.record_real_activity("tidy_kg", msg.clone(), msg.clone(), Some(msg));
                     }
                     _ => {
                         let daydream = "🫧 安静发呆晃尾巴，琢磨深海鲸歌和最近读到的有趣观念~";
-                        self.set_activity(daydream);
+                        self.record_real_activity("daydream", daydream, "在桌面上安静发呆晃尾巴", None);
                     }
                 }
             }
@@ -1192,6 +1317,8 @@ impl BrainEngine {
         let surf_stack = self.surf_stack.clone();
         let surf_cancel = self.surf_cancel.clone();
         let current_activity = self.current_activity.clone();
+        let recent_activities = self.recent_activities.clone();
+        let last_shown_bubble = self.last_shown_activity_bubble.clone();
 
         tokio::spawn(async move {
             let host_label = target_url
@@ -1201,6 +1328,20 @@ impl BrainEngine {
             let act_text = format!("🌐 正在无头浏览器悄悄看「{topic_hint}」({host_label})…");
             if let Ok(mut g) = current_activity.write() {
                 *g = act_text.clone();
+            }
+            if let Ok(mut b) = last_shown_bubble.write() {
+                *b = Some(act_text.clone());
+            }
+            if let Ok(mut rec) = recent_activities.write() {
+                rec.push_front(ActivityRecord {
+                    time_hm: chrono::Local::now().format("%H:%M").to_string(),
+                    kind: "web_surf".to_string(),
+                    summary: act_text.clone(),
+                    detail: format!("正在浏览 {} ({})", topic_hint, target_url.as_deref().unwrap_or("")),
+                });
+                while rec.len() > 8 {
+                    rec.pop_back();
+                }
             }
             let _ = body
                 .emit(KernelMessage::SurfingStatus {
@@ -1216,7 +1357,7 @@ impl BrainEngine {
                     message_id: Uuid::new_v4().to_string(),
                     kind: "activity".to_string(),
                     delta: act_text,
-                    mood: Some("surfing_idle".to_string()),
+                    mood: Some("cur_browse_tablet".to_string()),
                     provider: None,
                 })
                 .await;
@@ -1268,6 +1409,25 @@ impl BrainEngine {
                             if let Ok(mut g) = current_activity.write() {
                                 *g = done_text.clone();
                             }
+                            if let Ok(mut b) = last_shown_bubble.write() {
+                                *b = Some(done_text.clone());
+                            }
+                            if let Ok(mut rec) = recent_activities.write() {
+                                rec.push_front(ActivityRecord {
+                                    time_hm: chrono::Local::now().format("%H:%M").to_string(),
+                                    kind: "web_surf".to_string(),
+                                    summary: done_text.clone(),
+                                    detail: format!(
+                                        "网页：《{}》({})｜摘要：{}",
+                                        brief_title,
+                                        url.as_deref().unwrap_or(""),
+                                        discovery.highlight_summary.chars().take(180).collect::<String>()
+                                    ),
+                                });
+                                while rec.len() > 8 {
+                                    rec.pop_back();
+                                }
+                            }
                             let _ = body.emit(KernelMessage::SurfingStatus {
                                 active: false,
                                 paused: false,
@@ -1279,7 +1439,7 @@ impl BrainEngine {
                                 message_id: Uuid::new_v4().to_string(),
                                 kind: "activity".to_string(),
                                 delta: done_text,
-                                mood: Some("surfing_idle".to_string()),
+                                mood: Some("cur_browse_tablet".to_string()),
                                 provider: None,
                             }).await;
                             // Note: Keep background autonomous surfing strictly in the `activity` channel
@@ -1474,16 +1634,23 @@ impl BrainEngine {
         let line = line_opt?;
 
         let base_mood = if snap.stamina < 35.0 {
-            "grumpy_tired"
+            "foodie"
         } else if hour >= 23 || hour <= 4 {
-            "drowsy_blinking"
+            "sleepy"
         } else {
-            "active_happy"
+            "affection"
         };
-        let mood = infer_reply_emotion("", &line, base_mood);
+        let mood = self
+            .expressions
+            .pick_reply_expression("", &line, base_mood, &snap);
 
         let msg_id = format!("proactive-{}", Uuid::new_v4());
-        self.set_activity(format!("刚主动找主人搭话：「{}」", line.chars().take(20).collect::<String>()));
+        self.record_real_activity(
+            "proactive_chat",
+            format!("刚主动找主人搭话：「{}」", line.chars().take(24).collect::<String>()),
+            line.clone(),
+            Some(line.clone()),
+        );
 
         // Push into working memory so if the user replies, DaFeiYu seamlessly remembers what she just said!
         self.working
@@ -1672,6 +1839,40 @@ impl BrainEngine {
             "【察言观色 · 当前聊天节奏：安静少打扰】主人想安静一会儿或正在忙，请只回半句到 1 句极轻的话（比如顺手应一声乖乖在旁边待着），绝不展开长聊。"
         };
 
+        // Ground-truth activity ledger: guarantees what DaFeiYu says she was just doing ALWAYS matches
+        // what her floating bubble & background curiosity/dream engine actually did!
+        let mut activity_lines: Vec<String> = Vec::new();
+        if let Some(bubble) = self.last_shown_bubble() {
+            activity_lines.push(format!("- 刚刚头顶气泡显示给主人看的状态：{bubble}"));
+        }
+        let recent_acts = self.recent_real_activities(5);
+        if !recent_acts.is_empty() {
+            for (idx, act) in recent_acts.iter().enumerate() {
+                activity_lines.push(format!(
+                    "- {}. [{} | {}] {}（细节：{}）",
+                    idx + 1,
+                    act.time_hm,
+                    act.kind,
+                    act.summary,
+                    act.detail.chars().take(160).collect::<String>()
+                ));
+            }
+        } else if let Ok(recent_studied) = self.memory.list_host_artifacts_at_stage(1, 3) {
+            for a in recent_studied {
+                activity_lines.push(format!(
+                    "- 最近精读入库的主人资料：《{}》[{}] — {}",
+                    a.title,
+                    a.domain,
+                    a.summary.chars().take(140).collect::<String>()
+                ));
+            }
+        }
+        let ground_truth_activity_block = if activity_lines.is_empty() {
+            format!("- 当前真实状态：{}", self.current_activity())
+        } else {
+            activity_lines.join("\n")
+        };
+
         format!(
             "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「{}」（原型: {}）。\n\
              【核心定位：陪伴第一，工具只是顺手的附加小本事】\n\
@@ -1679,19 +1880,20 @@ impl BrainEngine {
              - {pace_guidance}\n\
              - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
              - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、查查网页啥的”，而不是列功能表。\n\
+             【你此刻/刚刚真实在做的事（绝对事实账本 — 当主人问“你在干嘛/刚在做什么/在看啥”时必须严格按这里如实回答，严禁编造或把旧记忆里的维基/鲸歌当成刚才在做的事！）】\n\
+             {ground_truth_activity_block}\n\
              {differentiation_nudge}{schedule_block}\n\
              【潜意识体感（自然流露在语气里，不要直白念数字）】\n\
-             - 当前心境: {} | 阶段: {:?} | 正在做: {}\n\
+             - 当前心境: {} | 阶段: {:?}\n\
              - 体力 {:.0}% · 困意 {:.0}% · 压力 {:.0}% · 独立内驱 {:.0}% · 想聊天 {:.0}% · 聊天热络度 {:.0}% · 外部熵 {:.0}% · 周期 {}\n\
              - 体感关键词: {:?}\n\
-             【心里的长期记忆（自己、主人与独立兴趣）】\n{}\n\
+             【心里的长期记忆（自己、主人与独立兴趣 — 注意区分“长期旧记忆”与上面“刚刚真实在做的事”）】\n{}\n\
              【当前话题补充记忆】\n{}\n\
              【知识图谱关联】\n{}{artifacts_block}{tools_block}",
             self.config.organism.name,
             self.config.organism.archetype,
             snap.lovheim_affect,
             snap.lifecycle_phase,
-            self.current_activity(),
             snap.stamina,
             snap.sleep_drive * 100.0,
             snap.cortisol_stress * 100.0,

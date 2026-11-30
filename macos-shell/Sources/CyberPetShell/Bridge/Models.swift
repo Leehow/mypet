@@ -189,4 +189,7 @@ struct FloatingBubbleState: Equatable {
     var contentText: String
     var providerLabel: String?
     var updatedAt: Date
+    /// True for replies to host-initiated conversation (stays open until user starts typing or clicks elsewhere);
+    /// false for DaFeiYu's self-initiated popups (activity whispers, proactive nudges, welcome) which auto-hide right away.
+    var stayUntilUserLeaves: Bool = false
 }

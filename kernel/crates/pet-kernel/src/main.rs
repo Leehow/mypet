@@ -369,27 +369,42 @@ async fn main() -> Result<()> {
                 }
                 OrganismEvent::ConsumableFed { item_id } => {
                     handler_brain.record_host_interaction();
-                    let msg = match item_id.as_str() {
-                        "white_rice" | "rice" => "吧唧吧唧炫完一大碗香喷喷的大白米饭，这下吃饱喵！🍚✨",
-                        "americano_coffee" | "coffee" => "咕嘟咕嘟喝完冰美式！困意暂时退散~ ☕",
-                        "hot_cocoa" => "捧着热可可暖呼呼的，烦躁度下降啦~ 🍫",
-                        "heat_patch" => "贴上暖贴舒服多了，谢谢主人的温柔照顾 🩹",
-                        "snack" => "咔嚓咔嚓吃掉小点心，体力回了一点！🍪",
-                        other => &format!("收到了投喂：{other}"),
+                    let (msg, expr) = match item_id.as_str() {
+                        "white_rice" | "rice" => (
+                            "吧唧吧唧炫完一大碗香喷喷的大白米饭，这下吃饱喵！🍚✨".to_string(),
+                            "food_rice_bowl",
+                        ),
+                        "americano_coffee" | "coffee" => (
+                            "咕嘟咕嘟喝完冰美式！困意暂时退散~ ☕".to_string(),
+                            "food_coffee",
+                        ),
+                        "hot_cocoa" => (
+                            "捧着热可可暖呼呼的，烦躁度下降啦~ 🍫".to_string(),
+                            "food_cocoa",
+                        ),
+                        "heat_patch" => (
+                            "贴上暖贴舒服多了，谢谢主人的温柔照顾 🩹".to_string(),
+                            "stress_heatpatch",
+                        ),
+                        "snack" => (
+                            "咔嚓咔嚓吃掉小点心，体力回了一点！🍪".to_string(),
+                            "food_cookie",
+                        ),
+                        other => (format!("收到了投喂：{other}"), "food_rice_chomp"),
                     };
                     let _ = handler_body
                         .emit(KernelMessage::StreamEvent {
                             message_id: Uuid::new_v4().to_string(),
                             kind: "activity".to_string(),
-                            delta: msg.to_string(),
-                            mood: Some("eating_happy".to_string()),
+                            delta: msg.clone(),
+                            mood: Some(expr.to_string()),
                             provider: None,
                         })
                         .await;
                     let _ = handler_body
                         .emit(KernelMessage::AssistantMessage {
-                            text: msg.to_string(),
-                            mood: "eating_happy".to_string(),
+                            text: msg,
+                            mood: expr.to_string(),
                             somatic_tags: vec!["干饭开心".to_string()],
                             surf_url: None,
                             tool_trace: vec![format!("consumable:{item_id}")],
@@ -403,7 +418,7 @@ async fn main() -> Result<()> {
                             message_id: Uuid::new_v4().to_string(),
                             kind: "activity".to_string(),
                             delta: "♥ 唔嘿嘿~ 被主人摸头好舒服喵！".to_string(),
-                            mood: Some("eating_happy".to_string()),
+                            mood: Some("aff_pat_enjoy".to_string()),
                             provider: None,
                         })
                         .await;

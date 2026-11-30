@@ -33,6 +33,7 @@ final class PetPanel: NSPanel {
 
     var alphaLookup: ((NSPoint, CGSize) -> CGFloat)?
     var onDismissInputBar: (() -> Void)?
+    var onClickedOutsideBubble: (() -> Void)?
 
     private var globalMouseMonitor: Any?
     private var globalClickMonitor: Any?
@@ -85,14 +86,19 @@ final class PetPanel: NSPanel {
         ) { [weak self] _ in
             self?.updateClickThroughForCurrentMouse()
         }
-        // Dismiss input bar when user clicks anywhere outside Cyber-Pet (desktop / other apps)
+        // Dismiss input bar & arm reply-bubble countdown when user clicks anywhere outside Cyber-Pet (desktop / other apps)
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
-            guard let self = self, self.inputBarVisible, !self.contextMenuOpen else { return }
+            guard let self = self, !self.contextMenuOpen else { return }
             let screenPt = NSEvent.mouseLocation
             if !self.frame.contains(screenPt) {
-                self.onDismissInputBar?()
+                if self.hasFloatingBubble {
+                    self.onClickedOutsideBubble?()
+                }
+                if self.inputBarVisible {
+                    self.onDismissInputBar?()
+                }
             }
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(
@@ -101,12 +107,12 @@ final class PetPanel: NSPanel {
             self?.updateClickThroughForCurrentMouse()
             return event
         }
-        // Also dismiss input bar if user clicks transparent empty area inside the panel frame or presses Esc
+        // Also dismiss input bar or arm bubble countdown if user clicks outside the floating bubble inside panel, or presses Esc
         localClickMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .keyDown]
         ) { [weak self] event in
-            guard let self = self, self.inputBarVisible, !self.contextMenuOpen, !self.isDraggingPet else { return event }
-            if event.type == .keyDown && event.keyCode == 53 { // Escape
+            guard let self = self, !self.contextMenuOpen, !self.isDraggingPet else { return event }
+            if event.type == .keyDown && event.keyCode == 53 && self.inputBarVisible { // Escape
                 self.onDismissInputBar?()
                 return nil
             }
@@ -114,11 +120,16 @@ final class PetPanel: NSPanel {
                 let screenPt = NSEvent.mouseLocation
                 let localPt = NSPoint(x: screenPt.x - self.frame.minX, y: screenPt.y - self.frame.minY)
                 let maxInputY: CGFloat = self.extrasDrawerOpen ? 260 : 60
-                let inInputRegion = localPt.y <= maxInputY && localPt.x >= self.frame.width - 336
-                let petShifted = NSPoint(x: localPt.x, y: localPt.y - 58)
+                let inInputRegion = self.inputBarVisible && localPt.y <= maxInputY && localPt.x >= self.frame.width - 336
+                let petOffsetY: CGFloat = self.inputBarVisible ? 58 : 0
+                let petShifted = NSPoint(x: localPt.x, y: localPt.y - petOffsetY)
                 let inPet = (self.alphaLookup?(petShifted, self.frame.size) ?? 0.0) > 0.05
-                let inBubble = self.hasFloatingBubble && localPt.y >= (58 + self.petDisplaySize - 10)
-                if !inInputRegion && !inPet && !inBubble {
+                let bubbleBaseY: CGFloat = (self.inputBarVisible ? 66 : 0) + self.petDisplaySize
+                let inBubble = self.hasFloatingBubble && localPt.y >= bubbleBaseY - 12 && localPt.x >= self.frame.width - 350
+                if self.hasFloatingBubble && !inBubble && !inPet {
+                    self.onClickedOutsideBubble?()
+                }
+                if self.inputBarVisible && !inInputRegion && !inPet && !inBubble {
                     self.onDismissInputBar?()
                 }
             }

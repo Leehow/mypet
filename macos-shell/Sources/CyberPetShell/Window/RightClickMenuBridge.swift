@@ -9,7 +9,8 @@ struct PetContextActions {
     var onOpenSettings: () -> Void
     var onSwitchModel: (String) -> Void
     var onFeed: (String) -> Void
-    var onPreviewEmotion: (PetEmotion) -> Void
+    var onPreviewExpression: (String) -> Void
+    var onRandomExpression: () -> Void
     var onSurfNow: () -> Void
     var onSleep: () -> Void
     var onWake: () -> Void
@@ -24,13 +25,14 @@ struct PetContextActions {
 /// Native AppKit interaction overlay mounted OUTSIDE TimelineView:
 /// - Smooth global-screen-coordinate window dragging (ZERO SwiftUI `.local` feedback jitter & locks `PetPanel.isDraggingPet`)
 /// - Crisp single-click (inspect current activity) vs double-click (toggle minimal input capsule)
-/// - Zero-flicker native AppKit right-click `NSMenu` (locks `PetPanel.contextMenuOpen`)
+/// - Zero-flicker native AppKit right-click `NSMenu` with 10-category x 10-expression preview submenus
 /// - Native macOS Drag-to-Grant file drop (`CapabilityTicket`)
 struct RightClickMenuBridge: NSViewRepresentable {
     let actions: PetContextActions
+    let spriteBank: SpriteBank
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(actions: actions)
+        Coordinator(actions: actions, spriteBank: spriteBank)
     }
 
     func makeNSView(context: Context) -> RightClickCatcherView {
@@ -41,6 +43,7 @@ struct RightClickMenuBridge: NSViewRepresentable {
 
     func updateNSView(_ nsView: RightClickCatcherView, context: Context) {
         context.coordinator.actions = actions
+        context.coordinator.spriteBank = spriteBank
     }
 
     final class RightClickCatcherView: NSView {
@@ -90,7 +93,6 @@ struct RightClickMenuBridge: NSViewRepresentable {
                 x: dragStartWindowOrigin.x + dx,
                 y: dragStartWindowOrigin.y + dy
             )
-            // Keep DaFeiYu's sprite comfortably reachable inside the desktop bounding union across displays
             let screensUnion = NSScreen.screens.reduce(NSRect.null) { $0.union($1.visibleFrame) }
             if !screensUnion.isNull {
                 let petSize = (win as? PetPanel)?.petDisplaySize ?? 210
@@ -175,11 +177,14 @@ struct RightClickMenuBridge: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSMenuDelegate {
         var actions: PetContextActions
+        var spriteBank: SpriteBank
 
-        init(actions: PetContextActions) {
+        init(actions: PetContextActions, spriteBank: SpriteBank) {
             self.actions = actions
+            self.spriteBank = spriteBank
         }
 
+        @MainActor
         func buildMenu() -> NSMenu {
             let menu = NSMenu(title: "大肥鱼")
             menu.delegate = self
@@ -212,12 +217,21 @@ struct RightClickMenuBridge: NSViewRepresentable {
             feedRoot.submenu = feedMenu
             menu.addItem(feedRoot)
 
-            // Emotion preview submenu
-            let emoMenu = NSMenu(title: "预览情绪动画")
-            for emo in PetEmotion.allCases {
-                emoMenu.addItem(makeItem(emo.displayName, action: #selector(previewEmo(_:)), rep: emo.rawValue))
+            // 100-Expression Category Submenu
+            let emoMenu = NSMenu(title: "预览表情")
+            emoMenu.addItem(makeItem("🎲 随机换个表情看看", action: #selector(randomExpression)))
+            emoMenu.addItem(.separator())
+            for cat in spriteBank.categories {
+                let items = spriteBank.expressions(in: cat.id)
+                let catMenu = NSMenu(title: cat.name)
+                for expr in items {
+                    catMenu.addItem(makeItem(expr.display_name, action: #selector(previewExpression(_:)), rep: expr.id))
+                }
+                let catRoot = NSMenuItem(title: "\(cat.icon) \(cat.name) (\(items.count))", action: nil, keyEquivalent: "")
+                catRoot.submenu = catMenu
+                emoMenu.addItem(catRoot)
             }
-            let emoRoot = NSMenuItem(title: "🎭 预览大肥鱼情绪动画", action: nil, keyEquivalent: "")
+            let emoRoot = NSMenuItem(title: "🎭 预览大肥鱼表情 (\(spriteBank.catalog.count)组)", action: nil, keyEquivalent: "")
             emoRoot.submenu = emoMenu
             menu.addItem(emoRoot)
 
@@ -258,17 +272,17 @@ struct RightClickMenuBridge: NSViewRepresentable {
             if let p = sender.representedObject as? String { actions.onSwitchModel(p) }
         }
         @objc private func feedItem(_ sender: NSMenuItem) {
-            if let f = sender.representedObject as? String { actions.onFeed(f) }
+            if let item = sender.representedObject as? String { actions.onFeed(item) }
         }
-        @objc private func previewEmo(_ sender: NSMenuItem) {
-            if let raw = sender.representedObject as? String, let emo = PetEmotion(rawValue: raw) {
-                actions.onPreviewEmotion(emo)
+        @objc private func previewExpression(_ sender: NSMenuItem) {
+            if let exprId = sender.representedObject as? String {
+                actions.onPreviewExpression(exprId)
             }
         }
+        @objc private func randomExpression() { actions.onRandomExpression() }
         @objc private func surfNow() { actions.onSurfNow() }
         @objc private func triggerSleep() { actions.onSleep() }
         @objc private func triggerWake() { actions.onWake() }
-        @objc private func triggerOvertime() { actions.onOvertime() }
         @objc private func resetPos() { actions.onResetPosition() }
         @objc private func quitApp() { actions.onQuit() }
     }

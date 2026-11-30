@@ -1,0 +1,836 @@
+{
+  "version": 2,
+  "categories": [
+    { "id": "joy", "name": "元气开心", "icon": "✨" },
+    { "id": "affection", "name": "贴贴陪伴", "icon": "💙" },
+    { "id": "grumpy", "name": "傲娇炸毛", "icon": "😤" },
+    { "id": "curiosity", "name": "好奇探索", "icon": "🔍" },
+    { "id": "science", "name": "科研工坊", "icon": "🔬" },
+    { "id": "foodie", "name": "干饭贪吃", "icon": "🍚" },
+    { "id": "sleepy", "name": "困困做梦", "icon": "💤" },
+    { "id": "shy", "name": "害羞惊慌", "icon": "😳" },
+    { "id": "stressed", "name": "过载委屈", "icon": "💦" },
+    { "id": "playful", "name": "搞怪日常", "icon": "🎲" }
+  ],
+  "legacy_map": {
+    "active_happy": "joy_wave",
+    "drowsy_blinking": "sleep_yawn",
+    "sleeping_nrem": "sleep_curled",
+    "dreaming_rem": "sleep_dream_float",
+    "surfing_idle": "cur_browse_tablet",
+    "stressed_overtime": "stress_overtime",
+    "grumpy_tired": "grump_pout",
+    "eating_happy": "food_rice_bowl"
+  },
+  "expressions": [
+    {
+      "id": "joy_wave",
+      "category": "joy",
+      "display_name": "招手打招呼",
+      "motion_profile": "bounce",
+      "prompt": "cheerful bright smile waving one hand high in greeting, sparkling blue eyes, whale tail curled happily",
+      "keywords": ["你好", "早安", "嗨", "hello", "hi", "在吗"]
+    },
+    {
+      "id": "joy_peace",
+      "category": "joy",
+      "display_name": "比耶卖萌",
+      "motion_profile": "bounce",
+      "prompt": "playful cute wink making a V-sign peace gesture near her cheek, lively open grin",
+      "keywords": ["耶", "比耶", "可爱", "开心", "好耶", "棒"]
+    },
+    {
+      "id": "joy_cheer",
+      "category": "joy",
+      "display_name": "欢呼加油",
+      "motion_profile": "bounce",
+      "prompt": "both arms raised overhead cheering excitedly in a tiny joyful hop, wide starry eyes",
+      "keywords": ["加油", "冲", "太棒了", "万岁", "起飞"]
+    },
+    {
+      "id": "joy_laugh",
+      "category": "joy",
+      "display_name": "哈哈大笑",
+      "motion_profile": "bounce",
+      "prompt": "laughing heartily with squeezed-shut happy curved eyes and wide open laughing mouth, hands near tummy",
+      "keywords": ["哈哈", "笑死", "搞笑", "乐", "幽默", "lol"]
+    },
+    {
+      "id": "joy_sparkle",
+      "category": "joy",
+      "display_name": "星星眼崇拜",
+      "motion_profile": "sparkle",
+      "prompt": "hands clasped under chin with big dazzling starry sparkling eyes and amazed admiring smile",
+      "keywords": ["厉害", "牛", "大神", "崇拜", "惊艳", "酷"]
+    },
+    {
+      "id": "joy_twirl",
+      "category": "joy",
+      "display_name": "开心转圈圈",
+      "motion_profile": "sway",
+      "prompt": "gracefully holding the edges of her navy maid skirt twirling happily with apron flaring and cheerful smile",
+      "keywords": ["漂亮", "好看", "裙子", "优雅", "心情好"]
+    },
+    {
+      "id": "joy_thumbsup",
+      "category": "joy",
+      "display_name": "点赞夸夸",
+      "motion_profile": "bounce",
+      "prompt": "confident cheerful wink giving a big enthusiastic thumbs-up gesture with bright grin",
+      "keywords": ["赞", "不错", "可以", "没问题", "稳", "搞定"]
+    },
+    {
+      "id": "joy_clap",
+      "category": "joy",
+      "display_name": "拍手鼓掌",
+      "motion_profile": "bounce",
+      "prompt": "clapping both hands together happily in applause with glowing proud eyes and warm smile",
+      "keywords": ["恭喜", "完成", "成功", "通过", "厉害了"]
+    },
+    {
+      "id": "joy_trophy",
+      "category": "joy",
+      "display_name": "赢麻了捧杯",
+      "motion_profile": "sparkle",
+      "prompt": "proudly holding a shiny miniature golden trophy aloft with both hands and triumphant joyful grin",
+      "keywords": ["赢", "第一", "发布", "上线", "拿到", "胜利"]
+    },
+    {
+      "id": "joy_dance",
+      "category": "joy",
+      "display_name": "摇摆跳舞",
+      "motion_profile": "bounce",
+      "prompt": "playfully dancing with rhythmic bent arms, head tilted cheerfully, whale tail swaying joyfully",
+      "keywords": ["跳舞", "放松", "周末", "快乐", "庆祝"]
+    },
+
+    {
+      "id": "aff_hug_whale",
+      "category": "affection",
+      "display_name": "抱蓝鲸玩偶",
+      "motion_profile": "heart",
+      "prompt": "lovingly hugging a cute chubby tiny blue whale plushie tight against her chest with warm cozy smile",
+      "keywords": ["陪我", "蓝鲸", "玩偶", "陪伴", "抱抱"]
+    },
+    {
+      "id": "aff_heart_hands",
+      "category": "affection",
+      "display_name": "比心心",
+      "motion_profile": "heart",
+      "prompt": "forming a cute heart shape with both hands in front of her chest, rosy blush and sweet loving smile",
+      "keywords": ["喜欢", "爱你", "比心", "乖", "谢谢你"]
+    },
+    {
+      "id": "aff_headtilt",
+      "category": "affection",
+      "display_name": "温柔歪头杀",
+      "motion_profile": "sway",
+      "prompt": "adorable gentle head tilt to one side with hands clasped behind her back and warm attentive smile",
+      "keywords": ["听你说", "聊聊", "陪聊", "日常", "怎样"]
+    },
+    {
+      "id": "aff_pat_enjoy",
+      "category": "affection",
+      "display_name": "享受摸摸头",
+      "motion_profile": "heart",
+      "prompt": "eyes blissfully curved shut with soft rosy cheeks, leaning head forward happily enjoying gentle headpats",
+      "keywords": ["摸摸", "摸头", "rua", "乖乖", "顺毛"]
+    },
+    {
+      "id": "aff_blush_smile",
+      "category": "affection",
+      "display_name": "羞涩甜笑",
+      "motion_profile": "heart",
+      "prompt": "sweet gentle shy smile with warm rosy cheeks, fingertips softly touching her chin",
+      "keywords": ["夸", "聪明", "贴心", "温柔", "暖"]
+    },
+    {
+      "id": "aff_peek",
+      "category": "affection",
+      "display_name": "探头偷看",
+      "motion_profile": "sway",
+      "prompt": "playfully leaning sideways peeking out curiously with affectionate sparkling eyes and a tiny low wave",
+      "keywords": ["偷看", "干嘛呢", "在忙吗", "冒个泡", "盯"]
+    },
+    {
+      "id": "aff_flower",
+      "category": "affection",
+      "display_name": "送你小红花",
+      "motion_profile": "heart",
+      "prompt": "holding out a tiny bright blue and gold flower gently with both hands as a sweet gift, tender smile",
+      "keywords": ["送你", "辛苦", "奖励", "小红花", "礼物"]
+    },
+    {
+      "id": "aff_comfort",
+      "category": "affection",
+      "display_name": "张手求抱抱",
+      "motion_profile": "heart",
+      "prompt": "opening both arms wide in a warm comforting welcoming hug gesture with gentle caring eyes",
+      "keywords": ["难过", "安慰", "累了", "沮丧", "抱一下", "心疼"]
+    },
+    {
+      "id": "aff_miss_you",
+      "category": "affection",
+      "display_name": "想你啦巴巴望",
+      "motion_profile": "sway",
+      "prompt": "looking up wistfully with glossy puppy eyes and soft pouty longing smile, hugging her whale tail",
+      "keywords": ["想你", "好久没", "不理我", "无聊", "冷落"]
+    },
+    {
+      "id": "aff_wink_kiss",
+      "category": "affection",
+      "display_name": "飞吻眨眼",
+      "motion_profile": "heart",
+      "prompt": "playful cute wink blowing a tiny kiss from her fingertips with rosy cheeks and cheeky sweet smile",
+      "keywords": ["晚安", "亲", "么么", "拜拜", "回头见"]
+    },
+
+    {
+      "id": "grump_pout",
+      "category": "grumpy",
+      "display_name": "鼓脸生气",
+      "motion_profile": "puff",
+      "prompt": "cheeks puffed out round and sulky, arms crossed tightly across chest, furrowed brows pouting",
+      "keywords": ["傻", "笨", "蠢", "气死", "讨厌", "骂"]
+    },
+    {
+      "id": "grump_huff",
+      "category": "grumpy",
+      "display_name": "哼！不理你",
+      "motion_profile": "puff",
+      "prompt": "head turned sharply to the side with arms folded huffing indignantly, stiff annoyed whale tail",
+      "keywords": ["哼", "算了", "不理", "过分", "欠揍"]
+    },
+    {
+      "id": "grump_stomp",
+      "category": "grumpy",
+      "display_name": "气鼓鼓跺脚",
+      "motion_profile": "puff",
+      "prompt": "fists clenched downward stomping one foot in fiery tsundere frustration, fierce cute glare",
+      "keywords": ["滚", "闭嘴", "垃圾", "气炸", "烦死了"]
+    },
+    {
+      "id": "grump_glare",
+      "category": "grumpy",
+      "display_name": "死亡凝视",
+      "motion_profile": "puff",
+      "prompt": "intense narrowed suspicious anime glare staring straight forward with hands planted firmly on hips",
+      "keywords": ["怀疑", "骗人", "胡说", "认真吗", "盯紧"]
+    },
+    {
+      "id": "grump_smug",
+      "category": "grumpy",
+      "display_name": "得意洋洋",
+      "motion_profile": "sway",
+      "prompt": "super smug cat-mouth smirk with confident half-lidded eyes and one hand proudly propped on her hip",
+      "keywords": ["早就说", "得意", "厉害吧", "哼哼", "看吧"]
+    },
+    {
+      "id": "grump_tease",
+      "category": "grumpy",
+      "display_name": "吐舌做鬼脸",
+      "motion_profile": "bounce",
+      "prompt": "cheeky mischievous tease sticking her tongue out playfully while pulling down one lower eyelid gently",
+      "keywords": ["略略", "调皮", "怼", "切", "才不"]
+    },
+    {
+      "id": "grump_eyeroll",
+      "category": "grumpy",
+      "display_name": "翻白眼无语",
+      "motion_profile": "puff",
+      "prompt": "unimpressed deadpan half-lidded stare glancing up-sideways, flat straight mouth, arms folded",
+      "keywords": ["无语", "服了", "离谱", "呵呵", "就这"]
+    },
+    {
+      "id": "grump_grumble",
+      "category": "grumpy",
+      "display_name": "嘟囔碎碎念",
+      "motion_profile": "puff",
+      "prompt": "hunched slightly muttering grumpy complaints with small scowling frown and restless hands",
+      "keywords": ["抱怨", "吐槽", "麻烦", "又来", "催"]
+    },
+    {
+      "id": "grump_jealous",
+      "category": "grumpy",
+      "display_name": "吃醋酸溜溜",
+      "motion_profile": "puff",
+      "prompt": "hugging her whale tail tightly with jealous narrow pouting eyes and flustered rosy cheeks",
+      "keywords": ["别的", "其他ai", "chatgpt", "claude", "吃醋", "养鱼"]
+    },
+    {
+      "id": "grump_no_way",
+      "category": "grumpy",
+      "display_name": "叉手拒绝",
+      "motion_profile": "puff",
+      "prompt": "crossing both forearms in a bold X refusal gesture in front of chest with firm annoyed pout",
+      "keywords": ["不行", "拒绝", "不要", "不干", "才不要"]
+    },
+
+    {
+      "id": "cur_think_chin",
+      "category": "curiosity",
+      "display_name": "托腮思考",
+      "motion_profile": "idea",
+      "prompt": "resting one index finger thoughtfully against her chin, eyes gazing upward deep in contemplation",
+      "keywords": ["想想", "思考", "为什么", "怎么", "分析"]
+    },
+    {
+      "id": "cur_magnify",
+      "category": "curiosity",
+      "display_name": "拿放大镜侦查",
+      "motion_profile": "idea",
+      "prompt": "peering closely through a classic silver magnifying glass held up to one wide curious eye",
+      "keywords": ["找", "查", "看看", "搜索", "翻翻", "细节"]
+    },
+    {
+      "id": "cur_lightbulb",
+      "category": "curiosity",
+      "display_name": "灵光一闪",
+      "motion_profile": "idea",
+      "prompt": "raising one index finger excitedly in an eureka flash pose, wide sparkling eyes and bright grin",
+      "keywords": ["想到", "主意", "懂了", "原来如此", "灵感", "发现"]
+    },
+    {
+      "id": "cur_question",
+      "category": "curiosity",
+      "display_name": "满头问号",
+      "motion_profile": "sway",
+      "prompt": "head tilted sharply sideways with puzzled wide eyes and both palms raised in cute confusion",
+      "keywords": ["什么意思", "啥", "不懂", "迷惑", "问号", "？"]
+    },
+    {
+      "id": "cur_whisper",
+      "category": "curiosity",
+      "display_name": "凑近说悄悄话",
+      "motion_profile": "sway",
+      "prompt": "cupping one hand beside her mouth leaning forward conspiratorially with mischievous sparkling eyes",
+      "keywords": ["偷偷", "悄悄", "秘密", "八卦", "其实"]
+    },
+    {
+      "id": "cur_pointing",
+      "category": "curiosity",
+      "display_name": "指向新发现",
+      "motion_profile": "idea",
+      "prompt": "pointing eagerly forward with one hand and an enthusiastic bright curious smile",
+      "keywords": ["你看", "这个", "那个", "重点", "注意"]
+    },
+    {
+      "id": "cur_chin_rest",
+      "category": "curiosity",
+      "display_name": "托下巴发呆",
+      "motion_profile": "sway",
+      "prompt": "cupping her chin gently in both hands gazing intently forward with quiet curious fascination",
+      "keywords": ["发呆", "观察", "研究你", "好奇", "琢磨"]
+    },
+    {
+      "id": "cur_browse_tablet",
+      "category": "curiosity",
+      "display_name": "刷平板冲浪",
+      "motion_profile": "glow",
+      "prompt": "holding a glowing sleek cyan holographic tablet with both hands reading absorbedly with fascinated eyes",
+      "keywords": ["冲浪", "上网", "网页", "新闻", "查资料", "浏览"]
+    },
+    {
+      "id": "cur_notes",
+      "category": "curiosity",
+      "display_name": "认真记小本本",
+      "motion_profile": "nod",
+      "prompt": "holding a tiny blue notebook and pencil jotting notes earnestly with cute focused expression",
+      "keywords": ["记住", "笔记", "记下来", "总结", "整理", "索引"]
+    },
+    {
+      "id": "cur_detective",
+      "category": "curiosity",
+      "display_name": "小侦探推理",
+      "motion_profile": "idea",
+      "prompt": "squinting cleverly like a miniature detective with a sly knowing grin and hand resting under chin",
+      "keywords": ["推理", "猜", "判断", "侦探", "破案", "线索"]
+    },
+
+    {
+      "id": "sci_microscope",
+      "category": "science",
+      "display_name": "看冷冻电镜",
+      "motion_profile": "glow",
+      "prompt": "peering eagerly beside a cute compact silver-and-blue laboratory microscope with amazed bright eyes",
+      "keywords": ["电镜", "cryo", "cryo-et", "显微", "成像", "断层", "结构"]
+    },
+    {
+      "id": "sci_glasses",
+      "category": "science",
+      "display_name": "推眼镜博士模式",
+      "motion_profile": "idea",
+      "prompt": "wearing stylish round silver glasses, pushing up the bridge smartly with one finger and confident scholar smile",
+      "keywords": ["学术", "原理", "算法", "博士", "专业", "架构"]
+    },
+    {
+      "id": "sci_paper_read",
+      "category": "science",
+      "display_name": "啃学术论文",
+      "motion_profile": "nod",
+      "prompt": "holding open a thick academic research manuscript with diagrams, reading intently with sparkling fascinated eyes",
+      "keywords": ["论文", "paper", "pdf", "文献", "zotero", "期刊", "摘要"]
+    },
+    {
+      "id": "sci_labcoat",
+      "category": "science",
+      "display_name": "白大褂研究员",
+      "motion_profile": "idea",
+      "prompt": "wearing a crisp cute oversized white lab coat over her maid outfit while holding a glowing cyan test tube",
+      "keywords": ["实验", "生物", "细胞", "蛋白", "分子", "科研", "bio"]
+    },
+    {
+      "id": "sci_dna_wonder",
+      "category": "science",
+      "display_name": "凝视DNA双螺旋",
+      "motion_profile": "glow",
+      "prompt": "hands cupped gently beneath a tiny floating luminous cyan-and-gold DNA double helix with starry wonder",
+      "keywords": ["dna", "基因", "序列", "生命", "进化", "rna", "基因组"]
+    },
+    {
+      "id": "sci_whale_book",
+      "category": "science",
+      "display_name": "翻海洋图鉴",
+      "motion_profile": "nod",
+      "prompt": "hugging an open illustrated marine biology encyclopedia featuring ocean waves with delighted eyes",
+      "keywords": ["书", "知识", "学习", "阅读", "海洋", "百科"]
+    },
+    {
+      "id": "sci_star_chart",
+      "category": "science",
+      "display_name": "编织知识图谱",
+      "motion_profile": "glow",
+      "prompt": "gently touching a small glowing floating constellation knowledge graph network with focused wonder",
+      "keywords": ["图谱", "关系", "关联", "记忆", "脑图", "网络", "梦境分析"]
+    },
+    {
+      "id": "sci_code_laptop",
+      "category": "science",
+      "display_name": "敲Rust代码",
+      "motion_profile": "glow",
+      "prompt": "holding a sleek mini silver laptop typing energetically with glowing determined blue eyes",
+      "keywords": ["代码", "rust", "swift", "python", "bug", "编程", "gpu", "编译"]
+    },
+    {
+      "id": "sci_wrench_forge",
+      "category": "science",
+      "display_name": "沙盒造工具",
+      "motion_profile": "sparkle",
+      "prompt": "resting a shiny oversized cartoon silver wrench over her shoulder with proud clever inventor grin",
+      "keywords": ["工具", "沙盒", "打造", "脚本", "升级", "造", "修复"]
+    },
+    {
+      "id": "sci_eureka_chalk",
+      "category": "science",
+      "display_name": "推导公式顿悟",
+      "motion_profile": "idea",
+      "prompt": "holding white chalk pointing enthusiastically as if explaining a thrilling math or physics breakthrough",
+      "keywords": ["公式", "数学", "模型", "推导", "理论", "证明"]
+    },
+
+    {
+      "id": "food_rice_bowl",
+      "category": "foodie",
+      "display_name": "端香喷喷白米饭",
+      "motion_profile": "bounce",
+      "prompt": "beaming happily holding a steaming white porcelain bowl heaped with fluffy white rice and wooden chopsticks",
+      "keywords": ["白米饭", "米饭", "干饭", "吃饭", "投喂", "饭"]
+    },
+    {
+      "id": "food_rice_chomp",
+      "category": "foodie",
+      "display_name": "大口炫饭香迷糊",
+      "motion_profile": "bounce",
+      "prompt": "chubby cheeks stuffed full chewing happily with chopsticks raised and blissful closed-eye smile",
+      "keywords": ["真香", "好吃", "炫", "美味", "吃饱"]
+    },
+    {
+      "id": "food_empty_bowl",
+      "category": "foodie",
+      "display_name": "敲空碗饿扁啦",
+      "motion_profile": "puff",
+      "prompt": "holding an upside-down empty porcelain rice bowl with pitiful starving puppy eyes and trembling pout",
+      "keywords": ["饿", "没吃", "空碗", "快饿死", "血糖低"]
+    },
+    {
+      "id": "food_coffee",
+      "category": "foodie",
+      "display_name": "喝黑咖啡续命",
+      "motion_profile": "sway",
+      "prompt": "hugging a warm steaming dark ceramic coffee mug with both hands, half-awake comforted smile",
+      "keywords": ["咖啡", "美式", "拿铁", "续命", "提神", "coffee"]
+    },
+    {
+      "id": "food_cocoa",
+      "category": "foodie",
+      "display_name": "捧热可可暖暖",
+      "motion_profile": "heart",
+      "prompt": "cradling a cozy steaming hot cocoa mug topped with tiny white marshmallows, warm blushing smile",
+      "keywords": ["可可", "热饮", "暖", "奶茶", "甜蜜", "cocoa"]
+    },
+    {
+      "id": "food_cookie",
+      "category": "foodie",
+      "display_name": "咔嚓啃曲奇",
+      "motion_profile": "bounce",
+      "prompt": "nibbling merrily on a large golden chocolate chip cookie held in both hands with sparkling eyes",
+      "keywords": ["饼干", "零食", "曲奇", "点心", "小食"]
+    },
+    {
+      "id": "food_cake",
+      "category": "foodie",
+      "display_name": "吃草莓小蛋糕",
+      "motion_profile": "sparkle",
+      "prompt": "eyes dazzling with delight holding a tiny plate with a strawberry shortcake slice and silver fork",
+      "keywords": ["蛋糕", "甜点", "草莓", "生日", "奖励吃"]
+    },
+    {
+      "id": "food_tea",
+      "category": "foodie",
+      "display_name": "优雅喝下午茶",
+      "motion_profile": "sway",
+      "prompt": "gracefully sipping warm tea from a dainty white porcelain teacup and saucer with calm happy eyes",
+      "keywords": ["喝茶", "下午茶", "休息一下", "歇会儿", "摸鱼"]
+    },
+    {
+      "id": "food_fish_snack",
+      "category": "foodie",
+      "display_name": "叼小鱼干",
+      "motion_profile": "bounce",
+      "prompt": "playfully holding up a cute golden crispy taiyaki fish pastry snack with gleaming excited eyes",
+      "keywords": ["鱼", "小鱼干", "鲷鱼烧", "海鲜", "加餐"]
+    },
+    {
+      "id": "food_full_belly",
+      "category": "foodie",
+      "display_name": "吃撑揉肚皮",
+      "motion_profile": "sway",
+      "prompt": "patting her satisfied round belly gently with a blissful drowsy content grin",
+      "keywords": ["吃撑", "好饱", "满足", "太撑了", "打嗝"]
+    },
+
+    {
+      "id": "sleep_yawn",
+      "category": "sleepy",
+      "display_name": "捂嘴打大哈欠",
+      "motion_profile": "nod",
+      "prompt": "covering a big sleepy yawn with one hand, teary half-closed drowsy eyes and drooping whale ears",
+      "keywords": ["困", "哈欠", "好累", "犯困", "熬夜"]
+    },
+    {
+      "id": "sleep_droopy",
+      "category": "sleepy",
+      "display_name": "眼皮打架点头",
+      "motion_profile": "nod",
+      "prompt": "head nodding forward heavily with drooping half-lidded eyes barely staying awake",
+      "keywords": ["打瞌睡", "撑不住", "迷糊", "低电量"]
+    },
+    {
+      "id": "sleep_curled",
+      "category": "sleepy",
+      "display_name": "蜷尾巴浅睡",
+      "motion_profile": "sleep",
+      "prompt": "sitting peacefully curled up hugging her soft blue whale tail tightly with serene closed sleeping eyes",
+      "keywords": ["睡觉", "睡了", "浅睡", "休息", "午睡", "nrem"]
+    },
+    {
+      "id": "sleep_pillow",
+      "category": "sleepy",
+      "display_name": "抱枕头迷糊",
+      "motion_profile": "sleep",
+      "prompt": "hugging a fluffy white cloud pillow tightly to her chest while standing half-asleep with sleepy smile",
+      "keywords": ["枕头", "床", "躺平", "想睡", "摆烂"]
+    },
+    {
+      "id": "sleep_dream_float",
+      "category": "sleepy",
+      "display_name": "REM梦境漂浮",
+      "motion_profile": "float",
+      "prompt": "levitating gently with feet slightly lifted, peaceful closed eyes, ethereal calm dreaming smile",
+      "keywords": ["做梦", "梦境", "rem", "梦里", "深睡", "整合"]
+    },
+    {
+      "id": "sleep_wakeup_messy",
+      "category": "sleepy",
+      "display_name": "刚睡醒炸毛",
+      "motion_profile": "nod",
+      "prompt": "rubbing one drowsy eye with messy tousled ahoge hair sticking out, adorable dazed waking expression",
+      "keywords": ["刚醒", "起床", "早", "睡醒", "醒了"]
+    },
+    {
+      "id": "sleep_grumpy_wake",
+      "category": "sleepy",
+      "display_name": "起床气哼唧",
+      "motion_profile": "puff",
+      "prompt": "grumpy half-asleep scowl with tousled hair and limp arms refusing to wake up yet",
+      "keywords": ["吵醒", "别闹", "再睡五分钟", "起床气"]
+    },
+    {
+      "id": "sleep_blanket",
+      "category": "sleepy",
+      "display_name": "裹被子宅着",
+      "motion_profile": "sleep",
+      "prompt": "cozily wrapped like a burrito in a soft pale-blue blanket with only her cute face and whale ears peeking out",
+      "keywords": ["被子", "冷", "窝着", "暖和", "宅"]
+    },
+    {
+      "id": "sleep_stretch",
+      "category": "sleepy",
+      "display_name": "伸大懒腰",
+      "motion_profile": "sway",
+      "prompt": "stretching both arms high overhead arching happily with a refreshed energetic smile",
+      "keywords": ["伸懒腰", "精神", "清醒", "满血", "开始干活"]
+    },
+    {
+      "id": "sleep_stargaze",
+      "category": "sleepy",
+      "display_name": "深夜看星星",
+      "motion_profile": "float",
+      "prompt": "gazing dreamily upward with calm reflective night-owl eyes and hands clasped softly",
+      "keywords": ["深夜", "夜猫子", "凌晨", "星星", "安静", "夜晚"]
+    },
+
+    {
+      "id": "shy_cover_face",
+      "category": "shy",
+      "display_name": "捂脸害羞",
+      "motion_profile": "shiver",
+      "prompt": "covering her deeply blushing face with both hands while shyly peeking through her fingers",
+      "keywords": ["害羞", "脸红", "别看", "不好意思", "羞"]
+    },
+    {
+      "id": "shy_fidget",
+      "category": "shy",
+      "display_name": "戳手指扭捏",
+      "motion_profile": "sway",
+      "prompt": "nervously poking both index fingertips together in front of her apron with bashful rosy blush",
+      "keywords": ["那个", "其实我", "弱弱问", "扭捏", "小声"]
+    },
+    {
+      "id": "shy_shocked",
+      "category": "shy",
+      "display_name": "吓一跳炸毛",
+      "motion_profile": "shiver",
+      "prompt": "jumping back startled with wide shocked eyes, tiny open mouth, and hair ahoge standing straight up",
+      "keywords": ["吓", "哇", "卧槽", "天哪", "真的假的", "震惊"]
+    },
+    {
+      "id": "shy_flustered",
+      "category": "shy",
+      "display_name": "慌张摆手",
+      "motion_profile": "shiver",
+      "prompt": "waving both hands rapidly in front of herself in flustered blushing panic and cute embarrassed grin",
+      "keywords": ["没有没有", "误会", "不是的", "慌", "别夸了"]
+    },
+    {
+      "id": "shy_sweat_smile",
+      "category": "shy",
+      "display_name": "尴尬陪笑",
+      "motion_profile": "shiver",
+      "prompt": "awkward forced nervous smile with worried tilted eyebrows and rigid hesitant hands",
+      "keywords": ["尴尬", "哈哈...", "额", "这个嘛", "汗"]
+    },
+    {
+      "id": "shy_hiding_tail",
+      "category": "shy",
+      "display_name": "躲在尾巴后面",
+      "motion_profile": "sway",
+      "prompt": "pulling her large fluffy blue whale tail in front of herself to hide bashfully, peeking nervously over it",
+      "keywords": ["社恐", "躲起来", "害怕", "怂", "怯生生"]
+    },
+    {
+      "id": "shy_oops",
+      "category": "shy",
+      "display_name": "糟糕闯祸了",
+      "motion_profile": "shiver",
+      "prompt": "clapping both hands over her mouth in wide-eyed guilty oops realization",
+      "keywords": ["糟糕", "完了", "出错", "搞砸", "oops", "对不起", "抱歉"]
+    },
+    {
+      "id": "shy_dizzy",
+      "category": "shy",
+      "display_name": "晕头转向",
+      "motion_profile": "shiver",
+      "prompt": "comical spinning spiral dizzy eyes wobbling unsteadily with outstretched arms trying to balance",
+      "keywords": ["晕", "绕晕", "看不懂", "头大", "迷糊了"]
+    },
+    {
+      "id": "shy_freeze",
+      "category": "shy",
+      "display_name": "石化僵住",
+      "motion_profile": "shiver",
+      "prompt": "frozen stiff like a startled chibi statue with tiny dot eyes and awkward rigid posture",
+      "keywords": ["卡住", "死机", "大脑空白", "石化", "愣住"]
+    },
+    {
+      "id": "shy_relieved",
+      "category": "shy",
+      "display_name": "松一口气",
+      "motion_profile": "sway",
+      "prompt": "placing one hand over her chest exhaling softly with eyes closed in sweet gentle relief",
+      "keywords": ["还好", "吓死我", "松口气", "虚惊一场", "幸好"]
+    },
+
+    {
+      "id": "stress_overtime",
+      "category": "stressed",
+      "display_name": "加班黑眼圈",
+      "motion_profile": "shiver",
+      "prompt": "exhausted frazzled chibi look with tiny tired dark under-eye marks and weary slumped shoulders",
+      "keywords": ["加班", "deadline", "赶稿", "熬", "卷", "爆肝"]
+    },
+    {
+      "id": "stress_melted",
+      "category": "stressed",
+      "display_name": "电量耗尽融化",
+      "motion_profile": "sleep",
+      "prompt": "slumped limply downward in dramatic exhausted puddle posture with blank droopy eyes",
+      "keywords": ["没电", "累瘫", "不想动", "废了", "寄"]
+    },
+    {
+      "id": "stress_crying",
+      "category": "stressed",
+      "display_name": "委屈泪汪汪",
+      "motion_profile": "shiver",
+      "prompt": "big glistening anime tears brimming in wide blue eyes with trembling sad pitiful mouth",
+      "keywords": ["哭", "委屈", "呜呜", "破防", "伤心"]
+    },
+    {
+      "id": "stress_panic",
+      "category": "stressed",
+      "display_name": "抱头崩溃",
+      "motion_profile": "shiver",
+      "prompt": "clamping both hands on top of her head in comical panicked distress with wide wavy crying mouth",
+      "keywords": ["崩溃", "报错", "炸了", "救命", "panic", "crash"]
+    },
+    {
+      "id": "stress_heatpatch",
+      "category": "stressed",
+      "display_name": "贴退烧贴摆烂",
+      "motion_profile": "sleep",
+      "prompt": "wearing a neat white cooling gel patch across her forehead with dizzy exhausted pouty cheeks",
+      "keywords": ["发烧", "头疼", "不舒服", "生病", "过热", "烧脑"]
+    },
+    {
+      "id": "stress_sigh",
+      "category": "stressed",
+      "display_name": "长叹一口气",
+      "motion_profile": "nod",
+      "prompt": "drooping shoulders looking downward with heavy tired sighing expression",
+      "keywords": ["唉", "叹气", "算了吧", "好难", "无奈"]
+    },
+    {
+      "id": "stress_bandage",
+      "category": "stressed",
+      "display_name": "贴创可贴求安慰",
+      "motion_profile": "heart",
+      "prompt": "tiny cute white band-aid on her rosy cheek looking up pitifully asking for gentle comfort",
+      "keywords": ["受伤", "惨", "被坑", "求安慰", "痛"]
+    },
+    {
+      "id": "stress_rain",
+      "category": "stressed",
+      "display_name": "乌云笼罩丧丧",
+      "motion_profile": "nod",
+      "prompt": "gloomy downcast expression hugging her arms tightly with tiny floating sad blue-gray raincloud vibe",
+      "keywords": ["丧", "emo", "低落", "郁闷", "下雨"]
+    },
+    {
+      "id": "stress_dramatic_faint",
+      "category": "stressed",
+      "display_name": "戏精晕倒",
+      "motion_profile": "sleep",
+      "prompt": "pressing back of hand dramatically to her forehead swooning backward in theatrical comic faint",
+      "keywords": ["晕倒", "受不了", "要命", "阵亡", "倒下"]
+    },
+    {
+      "id": "stress_recover",
+      "category": "stressed",
+      "display_name": "满血复活振作",
+      "motion_profile": "sparkle",
+      "prompt": "shaking off exhaustion with bright fierce determined eyes and both small fists pumped forward",
+      "keywords": ["复活", "振作", "重新来", "不放弃", "修好了"]
+    },
+
+    {
+      "id": "play_headphones",
+      "category": "playful",
+      "display_name": "戴耳机听歌",
+      "motion_profile": "bounce",
+      "prompt": "wearing sleek blue-and-white over-ear headphones bobbing happily to music with eyes curved in joy",
+      "keywords": ["音乐", "听歌", "bgm", "耳机", "旋律", "歌"]
+    },
+    {
+      "id": "play_dice",
+      "category": "playful",
+      "display_name": "丢跑团二十面骰",
+      "motion_profile": "sparkle",
+      "prompt": "gleefully tossing a glowing deep-blue 20-sided D20 tabletop RPG die in the air with thrilled mischievous grin",
+      "keywords": ["跑团", "coc", "trpg", "骰子", "大成功", "大失败", "chatcoc", "san"]
+    },
+    {
+      "id": "play_sunglasses",
+      "category": "playful",
+      "display_name": "戴墨镜耍酷",
+      "motion_profile": "sway",
+      "prompt": "wearing sleek dark retro sunglasses perched coolly on her nose, confident finger-gun pose and smirk",
+      "keywords": ["帅", "酷", "墨镜", "大佬", "霸气", "装杯"]
+    },
+    {
+      "id": "play_gamepad",
+      "category": "playful",
+      "display_name": "打游戏上头",
+      "motion_profile": "bounce",
+      "prompt": "gripping a cute white-and-blue game controller leaning forward intensely playing a video game with glowing grin",
+      "keywords": ["游戏", "打游戏", "手柄", "steam", "摸鱼玩", "rge", "socialsim"]
+    },
+    {
+      "id": "play_camera",
+      "category": "playful",
+      "display_name": "举相机抓拍",
+      "motion_profile": "sparkle",
+      "prompt": "holding a cute retro silver camera up near her eye snapping a candid photo with lively grin",
+      "keywords": ["截图", "拍照", "照片", "看屏幕", "抓拍", "留念"]
+    },
+    {
+      "id": "play_paint",
+      "category": "playful",
+      "display_name": "拿画笔涂鸦",
+      "motion_profile": "sway",
+      "prompt": "holding a tiny wooden artist palette and paintbrush with a playful dab of blue paint on her cheek",
+      "keywords": ["画画", "画", "设计", "ui", "好看吗", "创作"]
+    },
+    {
+      "id": "play_crown",
+      "category": "playful",
+      "display_name": "戴小皇冠当女王",
+      "motion_profile": "sparkle",
+      "prompt": "wearing a gleaming miniature golden crown perched atop her maid headband, hands on hips proud royal grin",
+      "keywords": ["女王", "皇冠", "老大", "听我的", "尊贵"]
+    },
+    {
+      "id": "play_magic_wand",
+      "category": "playful",
+      "display_name": "魔法少女变身",
+      "motion_profile": "sparkle",
+      "prompt": "waving a starry crescent blue-and-gold magical wand emitting tiny golden sparks with joyful wink",
+      "keywords": ["魔法", "神奇", "变身", "黑科技", "奇迹", "厉害"]
+    },
+    {
+      "id": "play_cat_ears",
+      "category": "playful",
+      "display_name": "比猫爪喵喵",
+      "motion_profile": "bounce",
+      "prompt": "curling both hands like adorable cat paws beside her cheeks with playful cat-mouth smile",
+      "keywords": ["喵", "猫", "卖萌", "撒娇", "咪"]
+    },
+    {
+      "id": "play_salute",
+      "category": "playful",
+      "display_name": "敬礼收到",
+      "motion_profile": "bounce",
+      "prompt": "giving a crisp enthusiastic cute salute with one hand to her headband and bright determined eyes",
+      "keywords": ["收到", "遵命", "交给我", "明白", "ok", "好的"]
+    }
+  ]
+}
