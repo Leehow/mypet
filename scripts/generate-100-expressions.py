@@ -99,6 +99,206 @@ SKINS = {
             ("blue eyes", "warm amber-orange eyes"),
         ],
     },
+    "kimi": {
+        "ref_img": ROOT_DIR / "assets" / "reference_kimi.png",
+        "out_dir": SPRITES_ROOT / "skins" / "kimi",
+        "raw_dir": Path.home() / ".pet" / "workbench" / "runs" / "expr100_raw_kimi",
+        "char_desc": (
+            "this exact chibi moonlit silver-haired anime girl 'Kimi-chan' (silky silver-white wavy long hair fading "
+            "to pale icy-blue tips, white ruffled lace headband, silver crescent moon hairpin with dark navy bow and tiny white star charm, "
+            "sparkling lavender-violet eyes, dark navy-and-white star-chart gothic lolita dress with white puff sleeves, tiny black neck bow, "
+            "square navy waist pouch with white star emblem, ruffled white underskirt, white lace socks, black Mary Jane shoes)"
+        ),
+        "replacements": [
+            ("tiny blue whale plushie", "cute chubby glowing silver crescent-moon bunny plushie"),
+            ("large fluffy blue whale tail", "long flowing silver-white wavy hair"),
+            ("soft blue whale tail", "soft silver-white wavy hair"),
+            ("her whale tail", "her silky silver-white wavy hair"),
+            ("whale tail", "silver-white wavy hair"),
+            ("drooping whale ears", "drooping silver crescent moon hairpin"),
+            ("whale ears", "silver crescent moon and navy bow headband"),
+            ("navy maid skirt", "dark navy-and-white starlit gothic skirt"),
+            ("maid outfit", "dark navy-and-white gothic lolita dress"),
+            ("maid headband", "white lace headband with silver crescent moon"),
+            ("apron flaring", "white ruffled underskirt flaring"),
+            ("her apron", "her navy-and-white lolita dress"),
+            ("ahoge", "silver hair strand"),
+            ("pale-blue blanket", "cozy lavender-silver starry blanket"),
+            ("blue eyes", "sparkling lavender-violet eyes"),
+        ],
+    },
+    "doubao": {
+        "ref_img": ROOT_DIR / "assets" / "reference_doubao.png",
+        "out_dir": SPRITES_ROOT / "skins" / "doubao",
+        "raw_dir": Path.home() / ".pet" / "workbench" / "runs" / "expr100_raw_doubao",
+        "char_desc": (
+            "this exact chibi cyber-idol anime girl 'Doubao-chan' (bright violet-lavender high side-ponytail fading "
+            "to glowing sky-cyan tips tied with a thick glowing cyan circular ring hair-tie, sparkling violet-purple eyes, "
+            "futuristic white-violet-cyan idol outfit with wide flowing sleeves, tiny cyan ring logo on chest, ID badge lanyard, "
+            "white pleated mini-skirt with violet-cyan ribbon tails, white-and-violet sneakers; keep hands free for each pose's gesture/prop)"
+        ),
+        "replacements": [
+            ("tiny blue whale plushie", "cute tiny brown-haired chibi mascot plush doll"),
+            ("large fluffy blue whale tail", "long flowing violet-to-cyan side ponytail"),
+            ("soft blue whale tail", "flowing violet-cyan ponytail"),
+            ("her whale tail", "her violet-cyan side ponytail"),
+            ("whale tail", "violet-cyan side ponytail"),
+            ("drooping whale ears", "drooping cyan ring ponytail"),
+            ("whale ears", "glowing cyan ring hair-tie"),
+            ("navy maid skirt", "white-and-cyan pleated cyber-idol skirt"),
+            ("maid outfit", "white-violet-cyan cyber-idol outfit"),
+            ("maid headband", "glowing cyan ring hair-tie"),
+            ("headband", "cyan ring hair-tie"),
+            ("apron flaring", "pleated cyber-idol skirt flaring"),
+            ("her apron", "her white-violet idol top"),
+            ("ahoge", "violet hair curl"),
+            ("pale-blue blanket", "cozy glowing sky-cyan soft blanket"),
+            ("blue eyes", "sparkling violet-purple eyes"),
+        ],
+    },
+    "minimax": {
+        "ref_img": ROOT_DIR / "assets" / "reference_minimax.png",
+        "out_dir": SPRITES_ROOT / "skins" / "minimax",
+        "raw_dir": Path.home() / ".pet" / "workbench" / "runs" / "expr100_raw_minimax",
+        "char_desc": (
+            "this exact chibi cheerful director anime girl 'MiniMax-chan' (bouncy coral-peach short wavy bob hair, "
+            "crisp white-and-magenta captain/director beret with pink floral wave emblem and magenta bow, sparkling warm coral-amber eyes, "
+            "white cropped director jacket with magenta trim over white blouse, pink ID badge lanyard, beige plaid pleated skirt, "
+            "crossbody mini film clapperboard bag, tiny black handheld audio recorder at waist, white-and-magenta sneakers; "
+            "keep hands free for each pose's specific gesture/prop rather than always holding the conch)"
+        ),
+        "replacements": [
+            ("tiny blue whale plushie", "cute glowing coral-pink spiral sea conch plushie"),
+            ("large fluffy blue whale tail", "bouncy coral-peach hair and pink jacket ribbons"),
+            ("soft blue whale tail", "fluffy coral-peach bob hair and beret"),
+            ("her whale tail", "her pink clapperboard bag and ribbon"),
+            ("whale tail", "pink director jacket ribbon"),
+            ("drooping whale ears", "tilted white-and-magenta beret"),
+            ("whale ears", "white-and-magenta beret with pink bow"),
+            ("navy maid skirt", "beige plaid pleated skirt"),
+            ("maid outfit", "white-and-magenta director jacket and plaid skirt"),
+            ("maid headband", "white-and-magenta director beret"),
+            ("headband", "white-and-magenta beret"),
+            ("apron flaring", "plaid skirt and white jacket flaring"),
+            ("her apron", "her white director jacket"),
+            ("ahoge", "coral-peach hair curl"),
+            ("pale-blue blanket", "cozy warm strawberry-pink soft blanket"),
+            ("blue eyes", "warm coral-amber eyes"),
+        ],
+    },
+    "glm": {
+        "ref_img": ROOT_DIR / "assets" / "reference_glm.png",
+        "out_dir": SPRITES_ROOT / "skins" / "glm",
+        "raw_dir": Path.home() / ".pet" / "workbench" / "runs" / "expr100_raw_glm",
+        "char_desc": (
+            "this exact chibi dark-haired scholarly maid anime girl 'GLM-chan' (lush jet-black long wavy hair fading "
+            "subtly to dark indigo-blue at the tips, black-and-white ruffled maid headband with large layered black-and-white side bow "
+            "and square dark emblem, calm deep amethyst-purple eyes, monochrome black-and-white gothic scholarly maid dress with white puff sleeves, "
+            "black-and-white pleated apron skirt with geometric trim, white-and-black lace-up ankle boots; keep hands free for each pose's gesture/prop)"
+        ),
+        "replacements": [
+            ("tiny blue whale plushie", "cute tiny plush monochrome black-and-white kitty"),
+            ("large fluffy blue whale tail", "lush long flowing jet-black wavy hair"),
+            ("soft blue whale tail", "silky jet-black wavy hair"),
+            ("her whale tail", "her long jet-black wavy hair"),
+            ("whale tail", "flowing jet-black hair"),
+            ("drooping whale ears", "drooping black-and-white side bow"),
+            ("whale ears", "black-and-white ruffled maid headband"),
+            ("navy maid skirt", "monochrome black-and-white gothic maid skirt"),
+            ("maid outfit", "monochrome black-and-white scholarly maid dress"),
+            ("ahoge", "black hair strand"),
+            ("pale-blue blanket", "cozy soft slate-gray knit blanket"),
+            ("blue eyes", "calm deep amethyst-purple eyes"),
+        ],
+    },
+    "chatgpt": {
+        "ref_img": ROOT_DIR / "assets" / "reference_chatgpt.png",
+        "out_dir": SPRITES_ROOT / "skins" / "chatgpt",
+        "raw_dir": Path.home() / ".pet" / "workbench" / "runs" / "expr100_raw_chatgpt",
+        "char_desc": (
+            "this exact chibi white dragon-princess anime girl 'ChatGPT-chan' (ethereal pure snow-white wavy long hair "
+            "with tiny ahoge, curved pearlescent white dragon horns, pointed elf ears, delicate silver-white rose hair ornament, "
+            "translucent white dragon wings and large pearlescent white scaled dragon tail, soft lavender-violet eyes, "
+            "flowing angelic white lace dragon-princess gown with draped chiffon sleeves, silver rose waist brooches, white ribbon sandals)"
+        ),
+        "replacements": [
+            ("tiny blue whale plushie", "cute tiny glowing pale-blue cloud-spirit plushie"),
+            ("large fluffy blue whale tail", "large pearlescent white scaled dragon tail"),
+            ("soft blue whale tail", "pearlescent white dragon tail"),
+            ("her whale tail", "her pearlescent white dragon tail"),
+            ("whale tail", "pearlescent white dragon tail"),
+            ("drooping whale ears", "drooping pointed elf ears and white dragon wings"),
+            ("whale ears", "curved white dragon horns and silver rose"),
+            ("navy maid skirt", "flowing angelic white lace gown skirt"),
+            ("maid outfit", "angelic white lace dragon-princess gown"),
+            ("maid headband", "pearlescent white dragon horns and silver rose"),
+            ("headband", "white dragon horns"),
+            ("apron flaring", "white lace gown flaring"),
+            ("her apron", "her white lace gown"),
+            ("pale-blue blanket", "cozy cloud-white feathery blanket"),
+            ("blue eyes", "soft lavender-violet eyes"),
+        ],
+    },
+    "gemini": {
+        "ref_img": ROOT_DIR / "assets" / "reference_gemini.png",
+        "out_dir": SPRITES_ROOT / "skins" / "gemini",
+        "raw_dir": Path.home() / ".pet" / "workbench" / "runs" / "expr100_raw_gemini",
+        "char_desc": (
+            "this exact chibi cosmic fox-eared idol anime girl 'Gemini-chan' (vibrant starry indigo-blue wavy hair fading "
+            "to luminous magenta-pink tips, fluffy indigo-purple fox/cat ears with soft pink inner fluff, small side hair buns, "
+            "large holographic four-pointed star hairpin, sparkling heterochromia eyes with vivid magenta-purple right eye and warm golden-amber left eye, "
+            "dazzling cosmic deep-purple white and gold idol dress with ruffled puff cuffs, starry ribbon sash with dangling four-pointed star charms, "
+            "white lace socks, purple-gold Mary Jane shoes)"
+        ),
+        "replacements": [
+            ("tiny blue whale plushie", "cute glowing holographic four-pointed star pillow plushie"),
+            ("large fluffy blue whale tail", "lush starry indigo-to-pink wavy hair"),
+            ("soft blue whale tail", "starry indigo-purple wavy hair"),
+            ("her whale tail", "her starry indigo-pink wavy hair"),
+            ("whale tail", "starry cosmic ribbon sash"),
+            ("drooping whale ears", "drooping fluffy purple fox ears"),
+            ("whale ears", "fluffy purple fox ears and holographic star hairpin"),
+            ("navy maid skirt", "cosmic deep-purple and white starry idol skirt"),
+            ("maid outfit", "cosmic purple-white-gold idol dress"),
+            ("maid headband", "holographic four-pointed star hairpin"),
+            ("headband", "star hairpin"),
+            ("apron flaring", "starry purple-white skirt flaring"),
+            ("her apron", "her cosmic purple idol dress"),
+            ("ahoge", "indigo-purple hair curl"),
+            ("pale-blue blanket", "cozy starry violet-galaxy blanket"),
+            ("blue eyes", "heterochromia magenta-purple and golden-amber eyes"),
+        ],
+    },
+    "qwen": {
+        "ref_img": ROOT_DIR / "assets" / "reference_qwen.png",
+        "out_dir": SPRITES_ROOT / "skins" / "qwen",
+        "raw_dir": Path.home() / ".pet" / "workbench" / "runs" / "expr100_raw_qwen",
+        "char_desc": (
+            "this exact chibi Chinese blue-and-white porcelain anime girl 'Qwen-chan' (graceful periwinkle-blue wavy long hair "
+            "with a delicate side braid, royal navy-blue and white porcelain beret with floral medallion, white lace ruffle and blue crystal tassels, "
+            "sparkling sapphire-violet eyes, tiny gold earrings, exquisite Chinese blue-and-white porcelain (Qinghua ci) hanfu-lolita dress "
+            "with wide royal-blue embroidered sleeves, white mandarin-collar bodice with gold frog buttons, blue porcelain waist sash with tassels, "
+            "layered white ruffled lace hem, navy Mary Jane shoes; keep hands free for each pose's gesture/prop rather than always holding fan and bag)"
+        ),
+        "replacements": [
+            ("tiny blue whale plushie", "cute tiny blue-and-white porcelain plush kitty"),
+            ("large fluffy blue whale tail", "graceful periwinkle-blue wavy hair and silk tassels"),
+            ("soft blue whale tail", "graceful periwinkle-blue wavy hair"),
+            ("her whale tail", "her flowing periwinkle-blue hair and silk sash"),
+            ("whale tail", "blue-and-white porcelain silk sash"),
+            ("drooping whale ears", "tilted blue porcelain beret and tassels"),
+            ("whale ears", "royal blue porcelain beret with floral medallion"),
+            ("navy maid skirt", "blue-and-white porcelain hanfu-lolita skirt"),
+            ("maid outfit", "blue-and-white porcelain hanfu-lolita dress"),
+            ("maid headband", "blue-and-white porcelain beret"),
+            ("headband", "blue porcelain beret"),
+            ("apron flaring", "embroidered porcelain hanfu skirt flaring"),
+            ("her apron", "her white mandarin-collar porcelain bodice"),
+            ("ahoge", "periwinkle hair curl"),
+            ("pale-blue blanket", "cozy embroidered sky-blue silk blanket"),
+            ("blue eyes", "sparkling sapphire-violet eyes"),
+        ],
+    },
 }
 
 

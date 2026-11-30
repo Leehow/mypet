@@ -272,14 +272,17 @@ struct SettingsOnboardingView: View {
 
     private var spritesWorkshopTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // 3-Character Visual Skin Selector (DeepSeek娘 / Grok娘 / Claude娘)
+            // 10-Character Visual Skin Selector (5x2 AI娘 Showcase Grid — 1,000 total expressions!)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("切换桌宠外观形象（点击秒切，各自拥有完整 100 组表情）", systemImage: "sparkles.rectangle.stack")
-                        .font(.system(size: 13, weight: .bold))
+                    Label("切换桌宠外观形象（全部 10 位 AI娘 · 每位 100 组表情，点击秒切）", systemImage: "sparkles.rectangle.stack")
+                        .font(.system(size: 12.5, weight: .bold))
                     Spacer()
                 }
-                HStack(spacing: 10) {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 5),
+                    spacing: 7
+                ) {
                     ForEach(PetSkin.allCases) { skin in
                         let isSelected = spriteBank.activeSkin == skin
                         Button {
@@ -288,37 +291,37 @@ struct SettingsOnboardingView: View {
                             spriteBank.setSkin(skin)
                             local.savedToast = "已切换为 \(skin.icon) \(skin.shortName)"
                         } label: {
-                            VStack(spacing: 5) {
+                            VStack(spacing: 3) {
                                 if let img = spriteBank.previewPortrait(for: skin) {
                                     Image(nsImage: img)
                                         .resizable()
                                         .interpolation(.high)
                                         .aspectRatio(contentMode: .fit)
-                                        .frame(width: 74, height: 74)
+                                        .frame(width: 56, height: 56)
                                 } else {
-                                    RoundedRectangle(cornerRadius: 10)
+                                    RoundedRectangle(cornerRadius: 8)
                                         .fill(Color.secondary.opacity(0.15))
-                                        .frame(width: 74, height: 74)
-                                        .overlay(Text(skin.icon).font(.system(size: 28)))
+                                        .frame(width: 56, height: 56)
+                                        .overlay(Text(skin.icon).font(.system(size: 22)))
                                 }
-                                Text("\(skin.icon) \(skin.shortName)")
-                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                Text("\(skin.icon)\(skin.compactLabel)")
+                                    .font(.system(size: 10, weight: .bold, design: .rounded))
                                     .lineLimit(1)
                                 Text(skin.subtitle)
-                                    .font(.system(size: 9.5))
+                                    .font(.system(size: 8.5))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
-                            .padding(.vertical, 8)
-                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 4)
                             .frame(maxWidth: .infinity)
                             .background(
-                                isSelected ? Color.blue.opacity(0.14) : Color.primary.opacity(0.04),
-                                in: RoundedRectangle(cornerRadius: 12)
+                                isSelected ? Color.blue.opacity(0.16) : Color.primary.opacity(0.04),
+                                in: RoundedRectangle(cornerRadius: 10)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(isSelected ? Color.blue.opacity(0.75) : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.6 : 0.8)
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(isSelected ? Color.blue.opacity(0.80) : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.6 : 0.8)
                             )
                         }
                         .buttonStyle(.plain)

@@ -41,7 +41,7 @@ fi
 if [[ -d "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/expressions" ]]; then
   cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/expressions/"*.png "$APP_DIR/Contents/Resources/Sprites/expressions/" 2>/dev/null || true
 fi
-for skin in grok claude; do
+for skin in grok kimi doubao minimax glm claude chatgpt gemini qwen; do
   if [[ -d "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/skins/$skin" ]]; then
     mkdir -p "$APP_DIR/Contents/Resources/Sprites/skins/$skin"
     cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/skins/$skin/"*.png "$APP_DIR/Contents/Resources/Sprites/skins/$skin/" 2>/dev/null || true

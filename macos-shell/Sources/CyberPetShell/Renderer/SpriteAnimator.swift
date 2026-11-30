@@ -2,11 +2,19 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Switchable visual character skins (each with its own full 100-expression sprite pack!)
+/// Switchable visual character skins — complete 10-sister AI娘 family (each with its own 100 expressions = 1,000 total!)
+/// Ordered cleanly in the iconic 5x2 showcase layout.
 enum PetSkin: String, CaseIterable, Identifiable, Codable {
     case deepseek
     case grok
+    case kimi
+    case doubao
+    case minimax
+    case glm
     case claude
+    case chatgpt
+    case gemini
+    case qwen
 
     var id: String { rawValue }
 
@@ -14,7 +22,29 @@ enum PetSkin: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .deepseek: return "🐳"
         case .grok: return "🖤"
+        case .kimi: return "🌙"
+        case .doubao: return "💜"
+        case .minimax: return "🐚"
+        case .glm: return "📓"
         case .claude: return "🧡"
+        case .chatgpt: return "🐉"
+        case .gemini: return "✦"
+        case .qwen: return "🪭"
+        }
+    }
+
+    var compactLabel: String {
+        switch self {
+        case .deepseek: return "DeepSeek娘"
+        case .grok: return "Grok娘"
+        case .kimi: return "Kimi娘"
+        case .doubao: return "豆包娘"
+        case .minimax: return "MiniMax娘"
+        case .glm: return "GLM娘"
+        case .claude: return "Claude娘"
+        case .chatgpt: return "ChatGPT娘"
+        case .gemini: return "Gemini娘"
+        case .qwen: return "千问娘"
         }
     }
 
@@ -22,15 +52,29 @@ enum PetSkin: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .deepseek: return "DeepSeek娘 (蓝鲸大肥鱼)"
         case .grok: return "Grok娘 (黑金哥特双马尾)"
+        case .kimi: return "Kimi娘 (银发月光萝莉)"
+        case .doubao: return "豆包娘 (紫青赛博偶像)"
+        case .minimax: return "MiniMax娘 (橘粉导演海螺)"
+        case .glm: return "GLM娘 (黑发黑白女仆)"
         case .claude: return "Claude娘 (暖橘星芒大小姐)"
+        case .chatgpt: return "ChatGPT娘 (纯白龙翼天使)"
+        case .gemini: return "Gemini娘 (星穹异瞳狐耳)"
+        case .qwen: return "千问娘 (青花瓷国风少女)"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .deepseek: return "蓝发鲸耳 · 女仆装"
-        case .grok: return "金发双马尾 · 蝠翼皇冠"
-        case .claude: return "暖橘长发 · 星芒礼服"
+        case .deepseek: return "蓝鲸女仆"
+        case .grok: return "黑金战斧"
+        case .kimi: return "银发弦月"
+        case .doubao: return "紫青光环"
+        case .minimax: return "导演海螺"
+        case .glm: return "黑白书卷"
+        case .claude: return "暖橘星芒"
+        case .chatgpt: return "白龙公主"
+        case .gemini: return "星穹狐耳"
+        case .qwen: return "青花国风"
         }
     }
 
@@ -38,8 +82,7 @@ enum PetSkin: String, CaseIterable, Identifiable, Codable {
     var resourceSubpath: String {
         switch self {
         case .deepseek: return "expressions"
-        case .grok: return "skins/grok"
-        case .claude: return "skins/claude"
+        default: return "skins/\(rawValue)"
         }
     }
 }

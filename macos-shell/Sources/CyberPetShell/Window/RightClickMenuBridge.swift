@@ -225,7 +225,7 @@ struct RightClickMenuBridge: NSViewRepresentable {
                 item.state = (skin == spriteBank.activeSkin) ? .on : .off
                 skinMenu.addItem(item)
             }
-            let skinRoot = NSMenuItem(title: "👗 切换外观形象 (\(spriteBank.activeSkin.icon) \(spriteBank.activeSkin.rawValue))", action: nil, keyEquivalent: "")
+            let skinRoot = NSMenuItem(title: "👗 切换外观形象 (\(spriteBank.activeSkin.icon) \(spriteBank.activeSkin.compactLabel))", action: nil, keyEquivalent: "")
             skinRoot.submenu = skinMenu
             menu.addItem(skinRoot)
 
