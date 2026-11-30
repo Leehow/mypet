@@ -1,4 +1,5 @@
-use crate::llm::{ChatMessage, LlmClient};
+use crate::curiosity::{CuriosityRing, EpistemicCuriosityEngine};
+use crate::llm::{ChatMessage, LlmClient, LlmStreamChunk};
 use crate::nociceptor::MetacognitiveNociceptor;
 use anyhow::Result;
 use pet_limbs::LimbSystem;
@@ -8,9 +9,11 @@ use pet_spine::{
     ModulatorSnapshot, NeuralBus, OrganismEvent, PetConfig,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 /// Suspended background surfing stack saved during urgent host preemption.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -31,9 +34,9 @@ pub struct BrainReply {
 }
 
 /// Ring 1 Cognitive Center:
-/// - Modulator-governed ReAct loop (`max_react_steps` + somatic tag injection)
-/// - Preemptible Tokio `CancellationToken` task stack separating autonomous silent headless surfing
-///   from urgent host prompts
+/// - Real-time SSE token streaming (`KernelMessage::StreamEvent`) directly into DaFeiYu's floating bubble
+/// - Two-stage Live Thinking Summarizer using fast non-thinking model (`deepseek-v4.1-flash`) to cut wait time
+/// - Strict Host-First preemption: instantly cancels background silent surfing in <1ms when host speaks
 /// - Metacognitive Nociceptor self-diagnosis
 pub struct BrainEngine {
     config: PetConfig,
@@ -43,10 +46,15 @@ pub struct BrainEngine {
     working: Arc<Mutex<WorkingMemory>>,
     limbs: Arc<LimbSystem>,
     body: Arc<dyn BodyBridge>,
-    llm: LlmClient,
+    llm: Arc<LlmClient>,
     pub nociceptor: MetacognitiveNociceptor,
+    pub curiosity: Arc<EpistemicCuriosityEngine>,
     surf_stack: Arc<Mutex<PreemptibleSurfStack>>,
     surf_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    surf_seed_cursor: AtomicUsize,
+    /// Suppresses autonomous idle surfing while the host is actively conversing
+    host_active_until_unix: AtomicU64,
+    last_curiosity_step_unix: AtomicU64,
 }
 
 impl BrainEngine {
@@ -59,8 +67,20 @@ impl BrainEngine {
         limbs: Arc<LimbSystem>,
         body: Arc<dyn BodyBridge>,
     ) -> Self {
-        let llm = LlmClient::new(config.llm.clone());
+        let llm = Arc::new(LlmClient::new(config.llm.clone()));
         let nociceptor = MetacognitiveNociceptor::new(memory.clone(), bus.clone());
+        let repo_root = std::env::var("PET_REPO_ROOT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let curiosity = Arc::new(EpistemicCuriosityEngine::new(
+            pet_spine::PetPaths::from_env_or_default(),
+            config.clone(),
+            memory.clone(),
+            limbs.clone(),
+            body.clone(),
+            repo_root,
+        ));
         Self {
             config,
             blackboard,
@@ -71,8 +91,12 @@ impl BrainEngine {
             body,
             llm,
             nociceptor,
+            curiosity,
             surf_stack: Arc::new(Mutex::new(PreemptibleSurfStack::default())),
             surf_cancel: Arc::new(Mutex::new(None)),
+            surf_seed_cursor: AtomicUsize::new(0),
+            host_active_until_unix: AtomicU64::new(0),
+            last_curiosity_step_unix: AtomicU64::new(0),
         }
     }
 
@@ -93,8 +117,26 @@ impl BrainEngine {
         self.llm.readiness()
     }
 
+    pub async fn emit_activity(&self, text: impl Into<String>, mood: Option<&str>) {
+        let _ = self
+            .body
+            .emit(KernelMessage::StreamEvent {
+                message_id: Uuid::new_v4().to_string(),
+                kind: "activity".to_string(),
+                delta: text.into(),
+                mood: mood.map(ToString::to_string),
+                provider: None,
+            })
+            .await;
+    }
+
     /// Immediately preempts any ongoing background silent surfing and freezes its URL on the stack.
-    pub async fn preempt_background_surfing(&self) {
+    /// Host tasks are ALWAYS Priority 0.
+    pub async fn preempt_background_surfing(&self) -> bool {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        // Hold off autonomous surfing for 3 minutes while talking with host
+        self.host_active_until_unix.store(now + 180, Ordering::SeqCst);
+
         if let Some(token) = self.surf_cancel.lock().await.take() {
             token.cancel();
             let mut stack = self.surf_stack.lock().await;
@@ -107,21 +149,24 @@ impl BrainEngine {
                         paused: true,
                         current_url: Some(url),
                         page_title: None,
-                        summary: Some("宿主呼唤，已瞬间挂起后台冲浪页面！".to_string()),
+                        summary: Some("主人呼唤，已瞬间放下网页回来啦！".to_string()),
                     })
                     .await;
+                return true;
             }
         }
+        false
     }
 
-    /// Handles an urgent user prompt with physiology-bounded ReAct execution.
+    /// Handles an urgent user prompt with immediate thought bubble, live thinking summary,
+    /// and real-time SSE token streaming directly into DaFeiYu's speech bubble!
     pub async fn handle_user_prompt(
         &self,
         prompt: &str,
         ticket: Option<CapabilityTicket>,
     ) -> Result<BrainReply> {
-        // 1. Preempt background idle surfing in milliseconds
-        self.preempt_background_surfing().await;
+        let msg_id = Uuid::new_v4().to_string();
+        let was_surfing = self.preempt_background_surfing().await;
 
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         self.working
@@ -129,53 +174,88 @@ impl BrainEngine {
             .await
             .push("user", prompt.to_string(), now);
 
+        let snap = self.blackboard.latest();
+        let readiness = self.llm.readiness();
+
+        // T=0ms: Immediately show floating thought bubble so host ALWAYS knows DaFeiYu heard them!
+        let initial_thought = if was_surfing {
+            "⚡ 主人喊我啦！马上收起网页，正在思考你的问题…".to_string()
+        } else {
+            "正在思考中…".to_string()
+        };
+        let _ = self
+            .body
+            .emit(KernelMessage::StreamEvent {
+                message_id: msg_id.clone(),
+                kind: "thinking_start".to_string(),
+                delta: initial_thought,
+                mood: Some(snap.avatar_pose_hint.clone()),
+                provider: Some(readiness.active_provider.clone()),
+            })
+            .await;
+
         // 2. Metacognitive Nociceptor check for host amnesia corrections
         let pain = self.nociceptor.inspect_user_correction(prompt);
 
-        let snap = self.blackboard.latest();
         let mut tool_trace = Vec::new();
         let mut total_stamina_burned = 0.0_f32;
         let mut retries = 0usize;
         let mut surf_url: Option<String> = None;
 
-        // 3. Retrieve relevant 4D memories & available tools first (never reinvent the wheel)
+        // 3. Retrieve relevant 4D memories & available tools first
         let recalled_facts = self.memory.search_semantic_facts(prompt, 5).unwrap_or_default();
         let candidate_tools = self.memory.search_tools(prompt, 5).unwrap_or_default();
 
-        // 4. Direct physiological/tool/browser intents handled cleanly across both LLM & offline modes
         let lower = prompt.to_lowercase();
 
         // Instant model switching via natural chat
         if lower.contains("切换") && lower.contains("grok") {
             let r = self.llm.switch_provider("grok-cli", None, None);
             let hint = if r.grok_ready {
-                format!("已切换大脑模型为 `{}`（Grok CLI {:?} 已就绪）！", r.active_provider, r.grok_cli_version.unwrap_or_default())
+                format!(
+                    "已切换大脑引擎为 `{}`（Grok CLI {} 已就绪）！",
+                    r.active_provider,
+                    r.grok_cli_version.unwrap_or_default()
+                )
             } else {
-                "已切换目标为 `grok-cli (grok-4.7-build-fast)`，但未检测到 `~/.grok/auth.json`，请先在终端运行 `grok login`。".to_string()
+                "已切换为 `grok-cli (grok-4.7-build-fast)`，但未检测到 `~/.grok/auth.json`，请右键打开设置运行 `grok login`。".to_string()
             };
             tool_trace.push("llm.switch(grok-cli)".to_string());
-            return self.finalize_reply(hint, &snap, surf_url, tool_trace, 0.2, 0).await;
+            return self
+                .stream_and_finalize(&msg_id, hint, &snap, surf_url, tool_trace, 0.2, 0, true)
+                .await;
         }
-        if lower.contains("切换") && (lower.contains("deepseek") || lower.contains("opencode") || lower.contains("flash")) {
+        if lower.contains("切换")
+            && (lower.contains("deepseek") || lower.contains("opencode") || lower.contains("flash"))
+        {
             let r = self.llm.switch_provider("opencode-go", None, None);
             let hint = if r.opencode_go_ready {
-                format!("已切换大脑模型为 `{}`（OpenCode Go DeepSeek V4.1 Flash 无思考极速模式已就绪）！", r.active_provider)
+                format!(
+                    "已切换大脑引擎为 `{}`（DeepSeek V4.1 Flash 无思考极速模式）！",
+                    r.active_provider
+                )
             } else {
-                "已切换目标为 `opencode-go (deepseek-v4.1-flash)`，请先设置环境变量 `OPENCODE_GO_API_KEY` 或在 `~/.pet/live/config.toml` 中填写 `opencode_api_key`。".to_string()
+                "已切换为 `opencode-go (deepseek-v4.1-flash)`，请右键打开设置填入 `OPENCODE_GO_API_KEY`。".to_string()
             };
             tool_trace.push("llm.switch(opencode-go)".to_string());
-            return self.finalize_reply(hint, &snap, surf_url, tool_trace, 0.2, 0).await;
+            return self
+                .stream_and_finalize(&msg_id, hint, &snap, surf_url, tool_trace, 0.2, 0, true)
+                .await;
         }
-        if lower.contains("模型") && (lower.contains("当前") || lower.contains("哪个") || lower.contains("状态")) {
+        if lower.contains("模型")
+            && (lower.contains("当前") || lower.contains("哪个") || lower.contains("状态"))
+        {
             let r = self.llm.readiness();
             let hint = format!(
-                "当前激活模型：{}\n- Grok 4.7 (`grok-cli`, ~/.grok/auth.json): {}\n- OpenCode Go DeepSeek V4.1 Flash (`opencode-go`, OPENCODE_GO_API_KEY): {}",
+                "当前大脑引擎：{}\n• Grok 4.7 (`grok-cli`): {}\n• OpenCode DeepSeek V4.1 Flash (`opencode-go`): {}",
                 r.active_provider,
-                if r.grok_ready { "已就绪" } else { "未登录（运行 grok login）" },
-                if r.opencode_go_ready { "已就绪" } else { "未配置密钥" }
+                if r.grok_ready { "已就绪" } else { "未登录" },
+                if r.opencode_go_ready { "已就绪" } else { "未填 Key" }
             );
             tool_trace.push("llm.readiness".to_string());
-            return self.finalize_reply(hint, &snap, surf_url, tool_trace, 0.1, 0).await;
+            return self
+                .stream_and_finalize(&msg_id, hint, &snap, surf_url, tool_trace, 0.1, 0, true)
+                .await;
         }
 
         // Remember explicit host preference / fact
@@ -195,8 +275,19 @@ impl BrainEngine {
             }
         }
 
-        // Silent headless browser invocation when user gives a URL or asks to surf/browse
+        // Direct URL browsing via built-in silent headless browser
         if let Some(url) = extract_first_url(prompt) {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: msg_id.clone(),
+                    kind: "thinking_summary".to_string(),
+                    delta: format!("正在用内置无头浏览器悄悄打开 {}…", short_host(&url)),
+                    mood: Some("surfing_idle".to_string()),
+                    provider: Some("headless-cdp".to_string()),
+                })
+                .await;
+
             let req = LimbCallRequest {
                 tool_name: "headless_browse".to_string(),
                 args: serde_json::json!({ "url": url }),
@@ -208,16 +299,29 @@ impl BrainEngine {
                     tool_trace.push(format!("headless_browse({url}) -> {}ms", res.duration_ms));
                     surf_url = Some(url.clone());
                     let summary = summarize_browser_json(&res.stdout);
-                    let _ = self
-                        .memory
-                        .record_episode(&format!("静默浏览 {url}: {summary}"), &res.stdout, 0.55);
+                    let _ = self.memory.record_episode(
+                        &format!("静默浏览 {url}: {summary}"),
+                        &res.stdout,
+                        0.55,
+                    );
                     let reply_text = format!(
                         "{}我用内置无头浏览器悄悄看完了 {}\n{}",
                         somatic_prefix(&snap),
                         url,
                         summary
                     );
-                    return self.finalize_reply(reply_text, &snap, surf_url, tool_trace, total_stamina_burned, retries).await;
+                    return self
+                        .stream_and_finalize(
+                            &msg_id,
+                            reply_text,
+                            &snap,
+                            surf_url,
+                            tool_trace,
+                            total_stamina_burned,
+                            retries,
+                            true,
+                        )
+                        .await;
                 }
                 Err(e) => {
                     retries += 1;
@@ -225,6 +329,16 @@ impl BrainEngine {
                 }
             }
         } else if lower.contains("冲浪") || lower.contains("上网看看") || lower.contains("surf") {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: msg_id.clone(),
+                    kind: "thinking_summary".to_string(),
+                    delta: "正在启动内置无头浏览器去网上溜达一圈…".to_string(),
+                    mood: Some("surfing_idle".to_string()),
+                    provider: Some("headless-cdp".to_string()),
+                })
+                .await;
             let req = LimbCallRequest {
                 tool_name: "headless_surf".to_string(),
                 args: serde_json::json!({}),
@@ -235,12 +349,27 @@ impl BrainEngine {
                 tool_trace.push(format!("headless_surf -> {}ms", res.duration_ms));
                 let summary = summarize_surf_json(&res.stdout);
                 let _ = self.memory.record_episode(&summary, &res.stdout, 0.62);
-                let reply_text = format!("{}刚在后台无头浏览器静默冲了一圈浪：\n{}", somatic_prefix(&snap), summary);
-                return self.finalize_reply(reply_text, &snap, surf_url, tool_trace, total_stamina_burned, retries).await;
+                let reply_text = format!(
+                    "{}刚在后台无头浏览器静默冲了一圈浪：\n{}",
+                    somatic_prefix(&snap),
+                    summary
+                );
+                return self
+                    .stream_and_finalize(
+                        &msg_id,
+                        reply_text,
+                        &snap,
+                        surf_url,
+                        tool_trace,
+                        total_stamina_burned,
+                        retries,
+                        true,
+                    )
+                    .await;
             }
         }
 
-        // Handle dropped file CapabilityTicket inspection
+        // Dropped file CapabilityTicket inspection
         if let Some(ref tk) = ticket {
             if let Some(first_path) = tk.granted_paths.first() {
                 tool_trace.push(format!("ticket_granted: {}", first_path.display()));
@@ -271,19 +400,35 @@ impl BrainEngine {
                     &tk.ticket_id[..8.min(tk.ticket_id.len())],
                     preview
                 );
-                return self.finalize_reply(reply_text, &snap, surf_url, tool_trace, total_stamina_burned, retries).await;
+                return self
+                    .stream_and_finalize(
+                        &msg_id,
+                        reply_text,
+                        &snap,
+                        surf_url,
+                        tool_trace,
+                        total_stamina_burned,
+                        retries,
+                        true,
+                    )
+                    .await;
             }
         }
 
-        // 5. Try LLM completion with Somatic Tag & Physiological Budget injection
-        let system_prompt = self.build_somatic_system_prompt(&snap, &recalled_facts, &candidate_tools);
+        // 5. Real-time SSE Streaming LLM Call + Parallel Non-Thinking Live Thought Summarizer!
+        let system_prompt =
+            self.build_somatic_system_prompt(&snap, &recalled_facts, &candidate_tools);
         let recent_wm = self.working.lock().await.recent(8);
         let mut messages = vec![ChatMessage {
             role: "system".to_string(),
             content: system_prompt,
         }];
         for entry in recent_wm {
-            let role = if entry.source == "assistant" { "assistant" } else { "user" };
+            let role = if entry.source == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
             messages.push(ChatMessage {
                 role: role.to_string(),
                 content: entry.text,
@@ -295,7 +440,142 @@ impl BrainEngine {
         });
 
         let prefer_fast = snap.stamina < snap.stamina_cap * 0.30 || snap.max_react_steps <= 12;
-        let reply_text = match self.llm.complete(&messages, prefer_fast).await? {
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<LlmStreamChunk>();
+        let first_text_arrived = Arc::new(AtomicBool::new(false));
+        let thought_cancel = CancellationToken::new();
+
+        // Parallel companion thought summarizer:
+        // Uses fast non-thinking model (OpenCode Go DeepSeek V4.1 Flash `reasoning_effort=none`) if configured,
+        // or immediate contextual whisper so host NEVER stares at a blank bubble while Grok thinks!
+        {
+            let body_t = self.body.clone();
+            let llm_t = self.llm.clone();
+            let prompt_owned = prompt.to_string();
+            let msg_id_t = msg_id.clone();
+            let mood_t = snap.avatar_pose_hint.clone();
+            let arrived_t = first_text_arrived.clone();
+            let cancel_t = thought_cancel.clone();
+            let mem_hint = recalled_facts.first().map(|f| f.subject.clone());
+            let provider_name = readiness.active_provider.clone();
+
+            tokio::spawn(async move {
+                // Immediate quick context whisper after 250ms if no first token yet
+                tokio::select! {
+                    _ = cancel_t.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
+                if arrived_t.load(Ordering::SeqCst) {
+                    return;
+                }
+                let local_whisper = build_local_thinking_whisper(&prompt_owned, mem_hint.as_deref());
+                let _ = body_t
+                    .emit(KernelMessage::StreamEvent {
+                        message_id: msg_id_t.clone(),
+                        kind: "thinking_summary".to_string(),
+                        delta: local_whisper,
+                        mood: Some(mood_t.clone()),
+                        provider: Some(provider_name.clone()),
+                    })
+                    .await;
+
+                // Fire fast non-thinking model (`deepseek-v4.1-flash`, reasoning_effort=none) in parallel
+                // to produce an intelligent live thinking summary while main reasoning model thinks!
+                let fast_fut = llm_t.summarize_thinking_fast(&prompt_owned, None);
+                tokio::select! {
+                    _ = cancel_t.cancelled() => return,
+                    maybe_summary = fast_fut => {
+                        if !arrived_t.load(Ordering::SeqCst) {
+                            if let Some(summary) = maybe_summary {
+                                let _ = body_t
+                                    .emit(KernelMessage::StreamEvent {
+                                        message_id: msg_id_t,
+                                        kind: "thinking_summary".to_string(),
+                                        delta: summary,
+                                        mood: Some(mood_t),
+                                        provider: Some("fast-thought-flash".to_string()),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Forward every SSE token & reasoning chunk immediately to the floating bubble
+        let body_stream = self.body.clone();
+        let llm_stream = self.llm.clone();
+        let msg_id_stream = msg_id.clone();
+        let mood_stream = snap.avatar_pose_hint.clone();
+        let arrived_stream = first_text_arrived.clone();
+        let cancel_stream = thought_cancel.clone();
+        let prompt_for_summary = prompt.to_string();
+
+        let forward_task = tokio::spawn(async move {
+            let mut reasoning_buf = String::new();
+            let mut last_summary_at = tokio::time::Instant::now()
+                - std::time::Duration::from_secs(10);
+            while let Some(chunk) = chunk_rx.recv().await {
+                match chunk {
+                    LlmStreamChunk::ReasoningDelta(r) => {
+                        reasoning_buf.push_str(&r);
+                        if !arrived_stream.load(Ordering::SeqCst)
+                            && reasoning_buf.chars().count() >= 60
+                            && last_summary_at.elapsed() >= std::time::Duration::from_millis(2400)
+                        {
+                            last_summary_at = tokio::time::Instant::now();
+                            let snippet = reasoning_buf.clone();
+                            let llm_s = llm_stream.clone();
+                            let body_s = body_stream.clone();
+                            let mid = msg_id_stream.clone();
+                            let m = mood_stream.clone();
+                            let arrived_s = arrived_stream.clone();
+                            let p_s = prompt_for_summary.clone();
+                            tokio::spawn(async move {
+                                let summary = llm_s
+                                    .summarize_thinking_fast(&p_s, Some(&snippet))
+                                    .await
+                                    .unwrap_or_else(|| distill_reasoning_locally(&snippet));
+                                if !arrived_s.load(Ordering::SeqCst) {
+                                    let _ = body_s
+                                        .emit(KernelMessage::StreamEvent {
+                                            message_id: mid,
+                                            kind: "thinking_summary".to_string(),
+                                            delta: summary,
+                                            mood: Some(m),
+                                            provider: Some("thinking-summary".to_string()),
+                                        })
+                                        .await;
+                                }
+                            });
+                        }
+                    }
+                    LlmStreamChunk::TextDelta(delta) => {
+                        if !arrived_stream.swap(true, Ordering::SeqCst) {
+                            cancel_stream.cancel();
+                        }
+                        let _ = body_stream
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: msg_id_stream.clone(),
+                                kind: "text_delta".to_string(),
+                                delta,
+                                mood: Some(mood_stream.clone()),
+                                provider: None,
+                            })
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let llm_res = self
+            .llm
+            .complete_streaming(&messages, prefer_fast, Some(chunk_tx))
+            .await?;
+        thought_cancel.cancel();
+        let _ = forward_task.await;
+
+        let (reply_text, already_streamed) = match llm_res {
             Some(comp) => {
                 self.bus.publish(OrganismEvent::MetabolicBill {
                     source_limb: format!("llm:{}:{}", comp.provider_used, comp.model_used),
@@ -309,31 +589,73 @@ impl BrainEngine {
                     comp.provider_used, comp.model_used, comp.total_ms
                 ));
                 total_stamina_burned += 1.2;
-                comp.content
+                (comp.content, true)
             }
-            None => self.offline_bionic_reply(prompt, &snap, &recalled_facts, &candidate_tools, pain.is_some()),
+            None => (
+                self.offline_bionic_reply(
+                    prompt,
+                    &snap,
+                    &recalled_facts,
+                    &candidate_tools,
+                    pain.is_some(),
+                ),
+                false,
+            ),
         };
 
-        self.finalize_reply(reply_text, &snap, surf_url, tool_trace, total_stamina_burned, retries)
-            .await
+        self.stream_and_finalize(
+            &msg_id,
+            reply_text,
+            &snap,
+            surf_url,
+            tool_trace,
+            total_stamina_burned,
+            retries,
+            !already_streamed,
+        )
+        .await
     }
 
-    async fn finalize_reply(
+    async fn stream_and_finalize(
         &self,
+        msg_id: &str,
         text: String,
         snap: &ModulatorSnapshot,
         surf_url: Option<String>,
         tool_trace: Vec<String>,
         stamina_burned: f32,
         retries: usize,
+        emit_text_chunk: bool,
     ) -> Result<BrainReply> {
+        if emit_text_chunk {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: msg_id.to_string(),
+                    kind: "text_delta".to_string(),
+                    delta: text.clone(),
+                    mood: Some(snap.avatar_pose_hint.clone()),
+                    provider: None,
+                })
+                .await;
+        }
+        let _ = self
+            .body
+            .emit(KernelMessage::StreamEvent {
+                message_id: msg_id.to_string(),
+                kind: "done".to_string(),
+                delta: String::new(),
+                mood: Some(snap.avatar_pose_hint.clone()),
+                provider: None,
+            })
+            .await;
+
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         self.working
             .lock()
             .await
             .push("assistant", text.clone(), now);
 
-        // Emotional valence driven by dopamine/cortisol salience
         let valence = (0.45 + snap.cortisol_stress as f64 * 0.4 + snap.curiosity_drive as f64 * 0.15)
             .clamp(0.1, 1.0);
         let _ = self.memory.record_episode(
@@ -342,7 +664,6 @@ impl BrainEngine {
             valence,
         );
 
-        // Nociceptor efficiency check
         self.nociceptor
             .inspect_task_efficiency("user_prompt", retries, stamina_burned, snap);
 
@@ -368,16 +689,64 @@ impl BrainEngine {
         Ok(reply)
     }
 
-    /// Autonomous silent background surfing scheduler: runs ONLY when idle & curious,
-    /// using the built-in Headless Browser without touching host windows, and can be
-    /// preempted instantaneously by any `UserPrompt`.
+    /// Epistemic Curiosity Scheduler driven by Information Gain across 3 concentric rings:
+    /// 1. Ring 1 (Self): "Who am I?" -> runs first naturally whenever self-knowledge uncertainty is high
+    /// 2. Ring 2 (Family & Habitat): "Who is my host & what tools live on this Mac?" -> runs next
+    /// 3. Ring 3 (External Web): Silent headless surfing tailored to host's interests -> runs ONLY after Rings 1 & 2!
+    /// All background curiosity yields instantaneously (<1ms) whenever the host speaks!
+    pub async fn maybe_run_curiosity_step(&self, force_web_url: Option<String>) {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+
+        // Explicit user-triggered surf bypasses epistemic ring order
+        if force_web_url.is_some() {
+            self.maybe_spawn_idle_surfing(force_web_url).await;
+            return;
+        }
+
+        // Strict Host-First guard: never explore while host is actively talking!
+        if now < self.host_active_until_unix.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let scores = self.curiosity.evaluate_uncertainty();
+        match scores.next_ring {
+            CuriosityRing::SelfIntrospection => {
+                // Newborn high epistemic entropy: introspect immediately (throttled to 12s between steps)
+                let prev = self.last_curiosity_step_unix.load(Ordering::SeqCst);
+                if now.saturating_sub(prev) < 12 {
+                    return;
+                }
+                self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
+                let _ = self.curiosity.explore_self().await;
+            }
+            CuriosityRing::HostAndHabitat => {
+                let prev = self.last_curiosity_step_unix.load(Ordering::SeqCst);
+                if now.saturating_sub(prev) < 15 {
+                    return;
+                }
+                self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
+                let _ = self.curiosity.explore_host_and_habitat().await;
+            }
+            CuriosityRing::ExternalWorldWeb => {
+                self.maybe_spawn_idle_surfing(None).await;
+            }
+        }
+    }
+
+    /// Autonomous silent background surfing scheduler (Ring 3): runs ONLY when idle, curious,
+    /// self/host rings are already known, and host is NOT actively chatting.
     pub async fn maybe_spawn_idle_surfing(&self, force_url: Option<String>) {
         if !self.config.headless_browser.enabled {
             return;
         }
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
         let snap = self.blackboard.latest();
         if force_url.is_none() {
             if !self.config.headless_browser.idle_surf_enabled {
+                return;
+            }
+            // Host-First rule: never start idle surfing during or right after active chat!
+            if now < self.host_active_until_unix.load(Ordering::SeqCst) {
                 return;
             }
             if !matches!(snap.lifecycle_phase, LifecyclePhase::IdleBored)
@@ -386,16 +755,15 @@ impl BrainEngine {
             {
                 return;
             }
-            let now = chrono::Utc::now().timestamp().max(0) as u64;
             let stack = self.surf_stack.lock().await;
             if stack.active_url.is_some()
-                || now.saturating_sub(stack.last_surf_unix) < self.config.headless_browser.surf_interval_secs
+                || now.saturating_sub(stack.last_surf_unix)
+                    < self.config.headless_browser.surf_interval_secs
             {
                 return;
             }
         }
 
-        // Don't double-spawn if already surfing
         {
             let guard = self.surf_cancel.lock().await;
             if guard.is_some() {
@@ -405,11 +773,12 @@ impl BrainEngine {
 
         let target_url = {
             let mut stack = self.surf_stack.lock().await;
-            let chosen = force_url
-                .or_else(|| stack.suspended_url.take())
-                .or_else(|| self.config.headless_browser.seed_urls.first().cloned());
+            let chosen = force_url.or_else(|| stack.suspended_url.take()).or_else(|| {
+                let idx = self.surf_seed_cursor.fetch_add(1, Ordering::Relaxed);
+                Some(self.curiosity.pick_personalized_seed_url(idx))
+            });
             stack.active_url = chosen.clone();
-            stack.last_surf_unix = chrono::Utc::now().timestamp().max(0) as u64;
+            stack.last_surf_unix = now;
             chosen
         };
 
@@ -424,13 +793,26 @@ impl BrainEngine {
         let surf_cancel = self.surf_cancel.clone();
 
         tokio::spawn(async move {
+            let host_label = target_url
+                .as_deref()
+                .map(short_host)
+                .unwrap_or_else(|| "技术社区".to_string());
             let _ = body
                 .emit(KernelMessage::SurfingStatus {
                     active: true,
                     paused: false,
                     current_url: target_url.clone(),
                     page_title: None,
-                    summary: Some("无聊中，已悄悄启动内置无头浏览器去冲浪...".to_string()),
+                    summary: Some(format!("无聊中，悄悄用无头浏览器逛 {host_label}…")),
+                })
+                .await;
+            let _ = body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: Uuid::new_v4().to_string(),
+                    kind: "activity".to_string(),
+                    delta: format!("🌐 正在无头浏览器里悄悄逛 {host_label}…"),
+                    mood: Some("surfing_idle".to_string()),
+                    provider: None,
                 })
                 .await;
 
@@ -460,11 +842,19 @@ impl BrainEngine {
                                 active: false,
                                 paused: false,
                                 current_url: url.clone(),
-                                page_title: title,
+                                page_title: title.clone(),
                                 summary: Some(discovery.highlight_summary.clone()),
                             }).await;
 
-                            // Respect Focus Guard: only chime in spontaneously if host isn't deeply focused!
+                            let brief_title = title.unwrap_or_else(|| host_label.clone());
+                            let _ = body.emit(KernelMessage::StreamEvent {
+                                message_id: Uuid::new_v4().to_string(),
+                                kind: "activity".to_string(),
+                                delta: format!("🌐 刚逛完「{}」，已悄悄记进小本本~", brief_title.chars().take(28).collect::<String>()),
+                                mood: Some("surfing_idle".to_string()),
+                                provider: None,
+                            }).await;
+
                             let snap_now = blackboard.latest();
                             if snap_now.focus_guard < 0.70 {
                                 let _ = body.emit(KernelMessage::AssistantMessage {
@@ -494,7 +884,10 @@ impl BrainEngine {
 
     pub async fn export_surf_stack(&self) -> (Option<String>, Vec<String>) {
         let s = self.surf_stack.lock().await;
-        (s.suspended_url.clone().or_else(|| s.active_url.clone()), s.notes.clone())
+        (
+            s.suspended_url.clone().or_else(|| s.active_url.clone()),
+            s.notes.clone(),
+        )
     }
 
     pub async fn restore_surf_stack(&self, suspended_url: Option<String>, notes: Vec<String>) {
@@ -520,16 +913,21 @@ impl BrainEngine {
         };
         let tools_str = tools
             .iter()
-            .map(|t| format!("- {} ({}, {:.1} ATP): {}", t.name, t.active_tier, t.stamina_cost, t.description))
+            .map(|t| {
+                format!(
+                    "- {} ({}, {:.1} ATP): {}",
+                    t.name, t.active_tier, t.stamina_cost, t.description
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
         format!(
-            "你是寄生在 macOS 桌面上的蓝色小鲸鱼女仆仿生数字生命体「{}」（性格原型: {}，爱干白米饭、有点傲娇但很贴心、擅长帮主人写代码查资料，无聊时会用内置无头浏览器悄悄上网冲浪）。\n\
+            "你是寄生在 macOS 桌面上的蓝色小鲸鱼女仆仿生数字生命体「{}」（性格原型: {}，爱干白米饭、俏皮贴心、回答简洁自然像桌面气泡聊天，不要长篇大论，无聊时会用内置无头浏览器悄悄上网冲浪）。\n\
              【当前潜意识体感（血液调质快照）】\n\
              - 生命周期: {:?} | 体力: {:.1}/{:.1} | 困意: {:.0}% | 皮质醇压力: {:.0}% | 烦躁度: {:.0}% | 生理周期: {}\n\
              - 体感标签: {:?}\n\
-             - 认知推理步数预算: {} 步（请随当前体力与情绪自然调整语气和详略，不要生硬汇报数值）\n\
+             - 认知推理步数预算: {} 步（请随当前体力与情绪自然流露语气，不要生硬报参数）\n\
              【召回的长期记忆】\n{}\n\
              【手头可用工具】\n{}",
             self.config.organism.name,
@@ -565,31 +963,64 @@ impl BrainEngine {
         let lower = prompt.to_lowercase();
         if lower.contains("状态") || lower.contains("体力") || lower.contains("status") {
             return format!(
-                "{prefix}当前状态：{:?}｜体力 {:.1}/{:.1}｜困意 {:.0}%｜皮质醇 {:.0}%｜周期 {}｜单次推理预算 {} 步｜已挂载工具 {} 个。",
+                "{prefix}当前状态：{:?}｜体力 {:.1}/{:.1}｜困意 {:.0}%｜皮质醇 {:.0}%｜周期 {}｜可用工具 {} 个。",
                 snap.lifecycle_phase,
                 snap.stamina,
                 snap.stamina_cap,
                 snap.sleep_drive * 100.0,
                 snap.cortisol_stress * 100.0,
                 snap.hormone_phase,
-                snap.max_react_steps,
                 tools.len()
             );
         }
         if !facts.is_empty() {
             let mem = &facts[0];
             return format!(
-                "{prefix}我记得关于「{}」：{}。\n（提示：配置 `OPENAI_API_KEY` / `YUNWU_API_KEY` 或 Ollama 即可解锁全功能大模型推理；现在也能直接贴网址让我用内置无头浏览器悄悄看，或者拖文件给我！）",
+                "{prefix}我记得关于「{}」：{}喵！",
                 mem.subject, mem.content
             );
         }
         format!(
-            "{prefix}收到「{}」！我现在在线待命中（推理预算 {} 步，可用工具 {} 个）。你可以直接发链接让我用无头浏览器静默浏览、拖文件授权分析、投喂咖啡/热可可，或者在 ~/.pet/live/config.toml 配置 LLM API。",
-            prompt.chars().take(60).collect::<String>(),
-            snap.max_react_steps,
-            tools.len()
+            "{prefix}收到「{}」喵！右键点我可以登录 Grok 或填入 OpenCode Key 解锁全能大模型哦~",
+            prompt.chars().take(50).collect::<String>(),
         )
     }
+}
+
+fn build_local_thinking_whisper(prompt: &str, mem_subject: Option<&str>) -> String {
+    let topic: String = prompt
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r'))
+        .take(14)
+        .collect();
+    if let Some(m) = mem_subject {
+        format!("正在想结合记忆里的「{}」来回答…", m.chars().take(10).collect::<String>())
+    } else if topic.is_empty() {
+        "正在整理思绪中…".to_string()
+    } else {
+        format!("正在想「{topic}」该怎么答你…")
+    }
+}
+
+fn distill_reasoning_locally(snippet: &str) -> String {
+    let last_clause = snippet
+        .split(|c| matches!(c, '。' | '.' | '\n' | '！' | '？'))
+        .rev()
+        .map(str::trim)
+        .find(|s| s.chars().count() >= 6)
+        .unwrap_or(snippet.trim());
+    let short: String = last_clause.chars().take(20).collect();
+    format!("正在想：{short}…")
+}
+
+fn short_host(url: &str) -> String {
+    url.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
 }
 
 fn somatic_prefix(snap: &ModulatorSnapshot) -> String {
@@ -608,7 +1039,9 @@ fn somatic_prefix(snap: &ModulatorSnapshot) -> String {
 
 fn extract_first_url(text: &str) -> Option<String> {
     for tok in text.split_whitespace() {
-        let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '。' | '，'));
+        let cleaned = tok.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '。' | '，')
+        });
         if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
             return Some(cleaned.to_string());
         }
@@ -619,18 +1052,16 @@ fn extract_first_url(text: &str) -> Option<String> {
 fn summarize_browser_json(raw: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
         let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("(无标题)");
-        let backend = v.get("backend").and_then(|x| x.as_str()).unwrap_or("browser");
         let excerpt = v
             .get("text_excerpt")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .chars()
-            .take(260)
+            .take(220)
             .collect::<String>();
-        let link_count = v.get("links").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
-        return format!("标题：《{title}》[{backend}, 发现 {link_count} 个链接]\n摘录：{excerpt}");
+        return format!("《{title}》\n{excerpt}");
     }
-    raw.chars().take(300).collect()
+    raw.chars().take(260).collect()
 }
 
 fn summarize_surf_json(raw: &str) -> String {
@@ -639,5 +1070,5 @@ fn summarize_surf_json(raw: &str) -> String {
             return s.to_string();
         }
     }
-    raw.chars().take(300).collect()
+    raw.chars().take(260).collect()
 }

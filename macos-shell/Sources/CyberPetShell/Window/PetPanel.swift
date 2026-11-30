@@ -2,18 +2,24 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Borderless, non-activating floating NSPanel with TRUE pixel-exact Alpha click-through (Section 3.1).
-/// Queries `SpriteBank` for the exact pixel alpha of DaFeiYu's currently displayed animation frame:
-/// - alpha <= 0.05 (transparent margin) -> `ignoresMouseEvents = true` (clicks pass straight through!)
-/// - alpha > 0.05 (DaFeiYu's body/hair/ears/tail) -> captures left-click, drag, double-click, right-click & file drops!
+/// Borderless, non-activating floating NSPanel with pixel-exact Alpha click-through (Section 3.1),
+/// context-menu lock (prevents flickering), and floating speech-bubble hit-testing.
 final class PetPanel: NSPanel {
-    var bubbleExpanded: Bool = false {
+    var inputBarVisible: Bool = false {
+        didSet { updateClickThroughForCurrentMouse() }
+    }
+    var contextMenuOpen: Bool = false {
         didSet {
-            if bubbleExpanded {
+            if contextMenuOpen {
                 self.ignoresMouseEvents = false
+            } else {
+                updateClickThroughForCurrentMouse()
             }
         }
     }
+    var hasFloatingBubble: Bool = false
+    var hasSignOffCard: Bool = false
+    var petDisplaySize: CGFloat = 210
 
     var alphaLookup: ((NSPoint, CGSize) -> CGFloat)?
 
@@ -41,7 +47,7 @@ final class PetPanel: NSPanel {
     }
 
     override var canBecomeKey: Bool {
-        bubbleExpanded
+        inputBarVisible || hasSignOffCard
     }
 
     override var canBecomeMain: Bool { false }
@@ -61,7 +67,7 @@ final class PetPanel: NSPanel {
     }
 
     func updateClickThroughForCurrentMouse() {
-        if bubbleExpanded {
+        if contextMenuOpen || hasSignOffCard {
             if self.ignoresMouseEvents {
                 self.ignoresMouseEvents = false
             }
@@ -78,7 +84,28 @@ final class PetPanel: NSPanel {
         }
 
         let localPt = NSPoint(x: screenPt.x - frame.minX, y: screenPt.y - frame.minY)
-        let alpha = alphaLookup?(localPt, frame.size) ?? 0.0
+
+        // Interactive input bar sits at the bottom when open
+        if inputBarVisible && localPt.y <= 340 {
+            if self.ignoresMouseEvents {
+                self.ignoresMouseEvents = false
+            }
+            return
+        }
+
+        // Interactive floating speech/thought bubble sits above DaFeiYu's head
+        let bubbleBaseY: CGFloat = (inputBarVisible ? 66 : 0) + petDisplaySize
+        if hasFloatingBubble && localPt.y >= bubbleBaseY - 12 && localPt.x >= frame.width - 350 {
+            if self.ignoresMouseEvents {
+                self.ignoresMouseEvents = false
+            }
+            return
+        }
+
+        // Otherwise sample exact pixel alpha of DaFeiYu's current animation frame!
+        let petOriginY: CGFloat = inputBarVisible ? 58 : 0
+        let shiftedPt = NSPoint(x: localPt.x, y: localPt.y - petOriginY)
+        let alpha = alphaLookup?(shiftedPt, frame.size) ?? 0.0
         let shouldPassThrough = alpha <= 0.05
         if self.ignoresMouseEvents != shouldPassThrough {
             self.ignoresMouseEvents = shouldPassThrough

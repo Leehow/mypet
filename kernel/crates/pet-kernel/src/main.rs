@@ -129,11 +129,23 @@ async fn main() -> Result<()> {
         cua_yield_flag.clone(),
     )?);
 
-    // Harvest native macOS CLI weapons asynchronously at boot
+    // Harvest native macOS CLI weapons asynchronously at boot & notify shell bubble
     let boot_harvester = limbs.harvester.clone();
+    let boot_body = body.clone();
     tokio::spawn(async move {
-        if let Err(e) = boot_harvester.harvest_host_tools().await {
-            tracing::warn!(error = %e, "boot LocalHarvester scan failed");
+        match boot_harvester.harvest_host_tools().await {
+            Ok(tools) => {
+                let _ = boot_body
+                    .emit(KernelMessage::StreamEvent {
+                        message_id: Uuid::new_v4().to_string(),
+                        kind: "activity".to_string(),
+                        delta: format!("🔧 已清点本机 {} 个命令行工具，大肥鱼上线待命喵~", tools.len()),
+                        mood: Some("active_happy".to_string()),
+                        provider: None,
+                    })
+                    .await;
+            }
+            Err(e) => tracing::warn!(error = %e, "boot LocalHarvester scan failed"),
         }
     });
 
@@ -193,11 +205,20 @@ async fn main() -> Result<()> {
                 })
                 .await;
 
-            // Phase entry hooks
+            // Phase entry hooks + Live Activity Bubbles so host always knows what DaFeiYu is doing!
             if snap.lifecycle_phase != prev_phase {
                 match snap.lifecycle_phase {
                     LifecyclePhase::NremConsolidating => {
                         tracing::info!("Entered NREM sleep: running episodic consolidation & chronic audit");
+                        let _ = tick_body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: Uuid::new_v4().to_string(),
+                                kind: "activity".to_string(),
+                                delta: "💤 困啦，抱住小鲸鱼进入浅睡，把今天的记忆整理进脑海…".to_string(),
+                                mood: Some("sleeping_nrem".to_string()),
+                                provider: None,
+                            })
+                            .await;
                         if let Ok(rep) = tick_memory.consolidate_nrem() {
                             tracing::info!(?rep, "NREM memory consolidation finished");
                         }
@@ -205,11 +226,44 @@ async fn main() -> Result<()> {
                     }
                     LifecyclePhase::RemDreaming => {
                         tracing::info!("Entered REM dream: scanning DreamForge candidates");
+                        let _ = tick_body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: Uuid::new_v4().to_string(),
+                                kind: "activity".to_string(),
+                                delta: "✨ 进入 REM 梦境：检查有没有常用脚本可以淬火打铁成 Wasm…".to_string(),
+                                mood: Some("dreaming_rem".to_string()),
+                                provider: None,
+                            })
+                            .await;
                         if let Ok(cands) = tick_memory.dreamforge_candidates(5) {
                             tracing::info!(count = cands.len(), "DreamForge REM candidates queued");
                         }
                     }
+                    LifecyclePhase::IdleBored => {
+                        let _ = tick_body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: Uuid::new_v4().to_string(),
+                                kind: "activity".to_string(),
+                                delta: "🫧 摸鱼发呆中，等会儿打算偷偷上网逛逛~".to_string(),
+                                mood: Some("active_happy".to_string()),
+                                provider: None,
+                            })
+                            .await;
+                    }
                     LifecyclePhase::ActiveWork if matches!(prev_phase, LifecyclePhase::RemDreaming | LifecyclePhase::NremConsolidating) => {
+                        let _ = tick_body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: Uuid::new_v4().to_string(),
+                                kind: "activity".to_string(),
+                                delta: if snap.sleep_inertia_secs > 0 {
+                                    "💢 呜…刚睡着就被叫醒了，有点起床气哦！".to_string()
+                                } else {
+                                    "☀️ 睡饱醒来啦，精力满格喵！".to_string()
+                                },
+                                mood: Some(snap.avatar_pose_hint.clone()),
+                                provider: None,
+                            })
+                            .await;
                         // Refresh LocalHarvester upon waking
                         let h = tick_limbs.harvester.clone();
                         tokio::spawn(async move {
@@ -221,9 +275,12 @@ async fn main() -> Result<()> {
                 prev_phase = snap.lifecycle_phase;
             }
 
-            // Trigger autonomous silent headless surfing when idle & curious
-            if snap.lifecycle_phase == LifecyclePhase::IdleBored {
-                tick_brain.maybe_spawn_idle_surfing(None).await;
+            // Newborn Epistemic Curiosity (Self -> Family/Host -> External Web):
+            // High uncertainty drives gentle self/host discovery early even in ActiveWork;
+            // external web surfing only happens in IdleBored after Rings 1 & 2 are known!
+            let ep = tick_brain.curiosity.evaluate_uncertainty();
+            if ep.self_uncertainty > 0.30 || ep.host_uncertainty > 0.30 || snap.lifecycle_phase == LifecyclePhase::IdleBored {
+                tick_brain.maybe_run_curiosity_step(None).await;
             }
         }
     });
@@ -280,12 +337,32 @@ async fn main() -> Result<()> {
                         other => &format!("收到了投喂：{other}"),
                     };
                     let _ = handler_body
+                        .emit(KernelMessage::StreamEvent {
+                            message_id: Uuid::new_v4().to_string(),
+                            kind: "activity".to_string(),
+                            delta: msg.to_string(),
+                            mood: Some("eating_happy".to_string()),
+                            provider: None,
+                        })
+                        .await;
+                    let _ = handler_body
                         .emit(KernelMessage::AssistantMessage {
                             text: msg.to_string(),
                             mood: "eating_happy".to_string(),
                             somatic_tags: vec!["干饭开心".to_string()],
                             surf_url: None,
                             tool_trace: vec![format!("consumable:{item_id}")],
+                        })
+                        .await;
+                }
+                OrganismEvent::UserPetted { .. } => {
+                    let _ = handler_body
+                        .emit(KernelMessage::StreamEvent {
+                            message_id: Uuid::new_v4().to_string(),
+                            kind: "activity".to_string(),
+                            delta: "♥ 唔嘿嘿~ 被主人摸头好舒服喵！".to_string(),
+                            mood: Some("eating_happy".to_string()),
+                            provider: None,
                         })
                         .await;
                 }
@@ -323,14 +400,24 @@ async fn main() -> Result<()> {
                         .lock()
                         .await
                         .set_evolution_mode(fresh_cfg.organism.evolution_mode);
+                    let reload_msg = format!(
+                        "⚙ 配置已生效：{}（Grok: {} · DeepSeek Flash: {}）",
+                        r.active_provider,
+                        if r.grok_ready { "就绪" } else { "未登录" },
+                        if r.opencode_go_ready { "就绪" } else { "未填Key" }
+                    );
+                    let _ = handler_body
+                        .emit(KernelMessage::StreamEvent {
+                            message_id: Uuid::new_v4().to_string(),
+                            kind: "activity".to_string(),
+                            delta: reload_msg.clone(),
+                            mood: Some("active_happy".to_string()),
+                            provider: None,
+                        })
+                        .await;
                     let _ = handler_body
                         .emit(KernelMessage::AssistantMessage {
-                            text: format!(
-                                "配置已热重载！当前模型：{}（Grok: {} · OpenCode DeepSeek V4.1 Flash: {}）",
-                                r.active_provider,
-                                if r.grok_ready { "已就绪" } else { "未登录" },
-                                if r.opencode_go_ready { "已就绪" } else { "未配置" }
-                            ),
+                            text: reload_msg,
                             mood: "active_happy".to_string(),
                             somatic_tags: vec!["配置已更新".to_string()],
                             surf_url: None,
@@ -345,11 +432,20 @@ async fn main() -> Result<()> {
                 }) => {
                     let r = handler_brain.switch_llm_provider(&provider, model, reasoning_effort);
                     let status_text = format!(
-                        "模型已切换为：{}（Grok CLI: {} · OpenCode DeepSeek V4.1 Flash: {}）",
+                        "🧠 已切换大脑为：{}（Grok: {} · DeepSeek Flash: {}）",
                         r.active_provider,
-                        if r.grok_ready { "就绪" } else { "需 grok login" },
-                        if r.opencode_go_ready { "就绪" } else { "需 OPENCODE_GO_API_KEY" }
+                        if r.grok_ready { "就绪" } else { "需登录" },
+                        if r.opencode_go_ready { "就绪" } else { "需Key" }
                     );
+                    let _ = handler_body
+                        .emit(KernelMessage::StreamEvent {
+                            message_id: Uuid::new_v4().to_string(),
+                            kind: "activity".to_string(),
+                            delta: status_text.clone(),
+                            mood: Some("active_happy".to_string()),
+                            provider: None,
+                        })
+                        .await;
                     let _ = handler_body
                         .emit(KernelMessage::AssistantMessage {
                             text: status_text,

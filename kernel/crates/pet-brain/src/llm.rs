@@ -18,6 +18,14 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum LlmStreamChunk {
+    /// Visible answer text delta streamed directly to user bubble
+    TextDelta(String),
+    /// Reasoning/thinking text delta (from models emitting reasoning_content / reasoning / thinking)
+    ReasoningDelta(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LlmCompletion {
     pub content: String,
@@ -353,9 +361,118 @@ impl LlmClient {
         messages: &[ChatMessage],
         prefer_fast: bool,
     ) -> Result<Option<LlmCompletion>> {
+        self.complete_streaming(messages, prefer_fast, None).await
+    }
+
+    /// Resolves a fast non-thinking model (OpenCode Go DeepSeek V4.1 Flash with `reasoning_effort: "none"`,
+    /// or fast OpenAI-compat / Ollama) for summarizing live thinking into quick status whispers.
+    pub fn resolve_fast_non_thinking_provider(&self) -> Option<ResolvedProvider> {
+        let cfg = self.config.read().unwrap().clone();
+        if let Some(key) = resolve_opencode_api_key(&cfg) {
+            return Some(ResolvedProvider::OpenCodeGo {
+                model: if cfg.opencode_model.is_empty() {
+                    DEFAULT_OPENCODE_MODEL.to_string()
+                } else {
+                    cfg.opencode_model.clone()
+                },
+                reasoning_effort: Some("none".to_string()),
+                api_key: key,
+            });
+        }
+        if let Ok(key) = std::env::var("PET_LLM_API_KEY")
+            .or_else(|_| std::env::var("OPENAI_API_KEY"))
+            .or_else(|_| std::env::var("YUNWU_API_KEY"))
+        {
+            if !key.trim().is_empty() {
+                let base = if !cfg.base_url.is_empty() {
+                    cfg.base_url.clone()
+                } else if std::env::var("OPENAI_API_KEY").is_err()
+                    && std::env::var("PET_LLM_API_KEY").is_err()
+                    && std::env::var("YUNWU_API_KEY").is_ok()
+                {
+                    "https://yunwu.ai/v1".to_string()
+                } else {
+                    "https://api.openai.com/v1".to_string()
+                };
+                return Some(ResolvedProvider::OpenAiCompat {
+                    base_url: base,
+                    api_key: key,
+                    model: "gpt-4o-mini".to_string(),
+                    reasoning_effort: None,
+                });
+            }
+        }
+        None
+    }
+
+    /// Calls the fast non-thinking model (`deepseek-v4.1-flash`, `reasoning_effort: "none"`)
+    /// to summarize what the main model is currently thinking in <=20 Chinese characters,
+    /// dramatically reducing perceived wait latency!
+    pub async fn summarize_thinking_fast(
+        &self,
+        user_prompt: &str,
+        thinking_snippet: Option<&str>,
+    ) -> Option<String> {
+        let fast = self.resolve_fast_non_thinking_provider()?;
+        let prompt = match thinking_snippet.filter(|s| !s.trim().is_empty()) {
+            Some(thought) => format!(
+                "你是可爱桌面宠物「大肥鱼」。请把下面这段正在进行的思考浓缩成一句不超过18个字的中文进度提示，必须以「正在想」开头，口语自然可爱，不要加引号或解释：\n思考片段：{}",
+                thought.chars().take(400).collect::<String>()
+            ),
+            None => format!(
+                "你是可爱桌面宠物「大肥鱼」。主人刚问了：「{}」。主大脑正在深入思考，请用一句不超过18个字的中文俏皮提示告诉主人你此刻正在琢磨什么方向，必须以「正在想」开头，不要加引号或解释。",
+                user_prompt.chars().take(160).collect::<String>()
+            ),
+        };
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt,
+        }];
+        let res = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.complete_with_resolved(fast, &msgs, None, 64),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let cleaned = res
+            .content
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '「' | '」' | '“' | '”'))
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(28)
+            .collect::<String>();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+
+    /// Real-time SSE streaming completion forwarding every `TextDelta` & `ReasoningDelta` immediately.
+    pub async fn complete_streaming(
+        &self,
+        messages: &[ChatMessage],
+        prefer_fast: bool,
+        chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<LlmStreamChunk>>,
+    ) -> Result<Option<LlmCompletion>> {
         let cfg = self.config.read().unwrap().clone();
         let resolved = self.resolve_provider(&cfg, prefer_fast);
+        self.complete_with_resolved(resolved, messages, chunk_tx, 1024)
+            .await
+    }
 
+    async fn complete_with_resolved(
+        &self,
+        resolved: ResolvedProvider,
+        messages: &[ChatMessage],
+        chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<LlmStreamChunk>>,
+        max_tokens: u32,
+    ) -> Result<Option<LlmCompletion>> {
         let (provider_tag, url, bearer, headers, model, reasoning_effort) = match resolved {
             ResolvedProvider::Offline => return Ok(None),
             ResolvedProvider::GrokCli {
@@ -430,7 +547,7 @@ impl LlmClient {
             "model": model,
             "messages": messages,
             "stream": true,
-            "max_tokens": 1024
+            "max_tokens": max_tokens
         });
         if let Some(effort) = reasoning_effort.as_deref().filter(|s| !s.is_empty()) {
             body["reasoning_effort"] = json!(effort);
@@ -477,7 +594,6 @@ impl LlmClient {
             .unwrap_or("")
             .to_lowercase();
 
-        // Support both SSE streaming (`text/event-stream`) and plain JSON responses
         let mut text = String::new();
         let mut first_token_ms: Option<u64> = None;
         let mut tokens_used: u64 = 0;
@@ -486,6 +602,9 @@ impl LlmClient {
             let v: J = resp.json().await?;
             if let Some(c) = v.pointer("/choices/0/message/content").and_then(|x| x.as_str()) {
                 text.push_str(c);
+                if let Some(ref tx) = chunk_tx {
+                    let _ = tx.send(LlmStreamChunk::TextDelta(c.to_string()));
+                }
             }
             tokens_used = v
                 .pointer("/usage/total_tokens")
@@ -519,15 +638,26 @@ impl LlmClient {
                     if let Some(u) = v.pointer("/usage/total_tokens").and_then(|x| x.as_u64()) {
                         tokens_used = u;
                     }
-                    if let Some(piece) = v
-                        .pointer("/choices/0/delta/content")
-                        .and_then(|x| x.as_str())
+                    let delta = &v["choices"][0]["delta"];
+                    // Capture reasoning/thinking deltas from any reasoning-capable endpoint
+                    if let Some(thought) = delta["reasoning_content"]
+                        .as_str()
+                        .or_else(|| delta["reasoning"].as_str())
+                        .or_else(|| delta["thinking"].as_str())
                         .filter(|s| !s.is_empty())
                     {
+                        if let Some(ref tx) = chunk_tx {
+                            let _ = tx.send(LlmStreamChunk::ReasoningDelta(thought.to_string()));
+                        }
+                    }
+                    if let Some(piece) = delta["content"].as_str().filter(|s| !s.is_empty()) {
                         if first_token_ms.is_none() {
                             first_token_ms = Some(started.elapsed().as_millis() as u64);
                         }
                         text.push_str(piece);
+                        if let Some(ref tx) = chunk_tx {
+                            let _ = tx.send(LlmStreamChunk::TextDelta(piece.to_string()));
+                        }
                     }
                 }
             }

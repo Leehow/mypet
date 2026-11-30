@@ -3,21 +3,21 @@ import Combine
 import Darwin
 
 /// Async full-duplex Unix Domain Socket client connected to Ring 0 `pet-stem` (`~/.pet/run/stem.sock`).
-/// Uses 4-byte big-endian length-prefixed JSON framing and auto-reconnects seamlessly across kernel hot-swaps.
+/// Uses SEPARATE `readQueue` and `writeQueue` so outbound commands (`UserPrompt`, `Feed`, `SwitchModel`)
+/// NEVER block behind the inbound read loop!
 @MainActor
 final class StemUdsClient: ObservableObject {
     @Published var connected: Bool = false
     @Published var snapshot: ModulatorSnapshot = .initial
-    @Published var messages: [ChatLogEntry] = [
-        ChatLogEntry(
-            isUser: false,
-            text: "嗨！我是蓝色大肥鱼喵~ 左键点我可以聊天或看体力，右键点我可以随时配置 Grok / OpenCode Key 与预览情绪动画，拖文件到我身上就能只读授权分析，我无聊时还会用内置无头浏览器偷偷上网冲浪哦！",
-            mood: "active_happy",
-            surfUrl: nil,
-            toolTrace: [],
-            timestamp: Date()
-        )
-    ]
+    @Published var messages: [ChatLogEntry] = []
+    @Published var activeBubble: FloatingBubbleState? = FloatingBubbleState(
+        messageId: "welcome",
+        mode: .activity,
+        thoughtText: nil,
+        contentText: "嗨！我是蓝色大肥鱼喵~ 点我聊天，右键打开设置 ✨",
+        providerLabel: nil,
+        updatedAt: Date()
+    )
     @Published var surfing: SurfingStatus = SurfingStatus()
     @Published var pendingSignOff: PendingSignOff?
     @Published var ghostCursor: GhostCursorState = GhostCursorState()
@@ -27,9 +27,11 @@ final class StemUdsClient: ObservableObject {
 
     private let socketPath: String
     private nonisolated(unsafe) var fd: Int32 = -1
-    private let ioQueue = DispatchQueue(label: "cyberpet.uds.io", qos: .userInitiated)
+    private let readQueue = DispatchQueue(label: "cyberpet.uds.read", qos: .userInitiated)
+    private let writeQueue = DispatchQueue(label: "cyberpet.uds.write", qos: .userInitiated)
     private let writeLock = NSLock()
     private nonisolated(unsafe) var running = false
+    private var activityAutoHideWork: DispatchWorkItem?
 
     init(socketPath: String? = nil) {
         if let custom = socketPath {
@@ -41,12 +43,13 @@ final class StemUdsClient: ObservableObject {
                 ?? (NSHomeDirectory() + "/.pet")
             self.socketPath = home + "/run/stem.sock"
         }
+        scheduleActivityFade(after: 7.0, expectedMessageId: "welcome")
     }
 
     func start() {
         guard !running else { return }
         running = true
-        ioQueue.async { [weak self] in
+        readQueue.async { [weak self] in
             self?.connectionLoop()
         }
     }
@@ -54,6 +57,11 @@ final class StemUdsClient: ObservableObject {
     func stop() {
         running = false
         closeSocket()
+    }
+
+    func dismissBubble() {
+        activityAutoHideWork?.cancel()
+        activeBubble = nil
     }
 
     // MARK: - Outbound Shell -> Stem -> Kernel Actions
@@ -67,6 +75,17 @@ final class StemUdsClient: ObservableObject {
             toolTrace: ticket != nil ? ["drag-to-grant"] : [],
             timestamp: Date()
         ))
+
+        // Optimistic immediate thought bubble at T=0ms so host gets instant feedback
+        activityAutoHideWork?.cancel()
+        activeBubble = FloatingBubbleState(
+            messageId: "pending-\(UUID().uuidString)",
+            mode: .thinking,
+            thoughtText: "正在思考中…",
+            contentText: "",
+            providerLabel: nil,
+            updatedAt: Date()
+        )
 
         var eventDict: [String: Any] = [
             "event_type": "user_prompt",
@@ -177,7 +196,7 @@ final class StemUdsClient: ObservableObject {
         ])
     }
 
-    // MARK: - Low-level Framed UDS Loop
+    // MARK: - Low-level Full-Duplex Framed UDS Loop
 
     private func sendEnvelope(message: [String: Any]) {
         let env: [String: Any] = [
@@ -186,7 +205,7 @@ final class StemUdsClient: ObservableObject {
             "message": message
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: env) else { return }
-        ioQueue.async { [weak self] in
+        writeQueue.async { [weak self] in
             self?.writeFrame(data)
         }
     }
@@ -196,7 +215,7 @@ final class StemUdsClient: ObservableObject {
             let sock = connectUnixSocket(path: socketPath)
             if sock < 0 {
                 Task { @MainActor in self.connected = false }
-                Thread.sleep(forTimeInterval: 1.5)
+                Thread.sleep(forTimeInterval: 1.0)
                 continue
             }
 
@@ -209,11 +228,10 @@ final class StemUdsClient: ObservableObject {
                 self.sendEnvelope(message: [
                     "type": "hello",
                     "client_name": "macos-shell",
-                    "version": "0.1.0"
+                    "version": "0.2.0"
                 ])
             }
 
-            // Read frames until EOF/error
             while running {
                 guard let frameData = readFrame(fd: sock) else {
                     break
@@ -223,7 +241,7 @@ final class StemUdsClient: ObservableObject {
 
             closeSocket()
             Task { @MainActor in self.connected = false }
-            Thread.sleep(forTimeInterval: 0.8)
+            Thread.sleep(forTimeInterval: 0.6)
         }
     }
 
@@ -242,6 +260,14 @@ final class StemUdsClient: ObservableObject {
                    let parsed = try? JSONDecoder().decode(ModulatorSnapshot.self, from: snapData) {
                     self.snapshot = parsed
                 }
+
+            case "stream_event":
+                let mid = msg["message_id"] as? String ?? UUID().uuidString
+                let kind = msg["kind"] as? String ?? ""
+                let delta = msg["delta"] as? String ?? ""
+                let provider = msg["provider"] as? String
+                self.handleStreamEvent(messageId: mid, kind: kind, delta: delta, provider: provider)
+
             case "assistant_message":
                 let text = msg["text"] as? String ?? ""
                 let mood = msg["mood"] as? String ?? "active_happy"
@@ -256,10 +282,23 @@ final class StemUdsClient: ObservableObject {
                         toolTrace: trace,
                         timestamp: Date()
                     ))
-                    if self.messages.count > 80 {
-                        self.messages.removeFirst(self.messages.count - 80)
+                    if self.messages.count > 60 {
+                        self.messages.removeFirst(self.messages.count - 60)
+                    }
+                    // Ensure bubble shows final text if not already streamed
+                    if self.activeBubble == nil || self.activeBubble?.mode == .thinking {
+                        self.activityAutoHideWork?.cancel()
+                        self.activeBubble = FloatingBubbleState(
+                            messageId: "msg-\(UUID().uuidString)",
+                            mode: .reply,
+                            thoughtText: self.activeBubble?.thoughtText,
+                            contentText: text,
+                            providerLabel: trace.first,
+                            updatedAt: Date()
+                        )
                     }
                 }
+
             case "surfing_status":
                 self.surfing = SurfingStatus(
                     active: msg["active"] as? Bool ?? false,
@@ -268,6 +307,7 @@ final class StemUdsClient: ObservableObject {
                     pageTitle: msg["page_title"] as? String,
                     summary: msg["summary"] as? String
                 )
+
             case "sign_off_request":
                 self.pendingSignOff = PendingSignOff(
                     requestId: msg["request_id"] as? String ?? UUID().uuidString,
@@ -277,6 +317,7 @@ final class StemUdsClient: ObservableObject {
                     diffPreview: msg["diff_preview"] as? String,
                     riskLevel: msg["risk_level"] as? String ?? "medium"
                 )
+
             case "ghost_cursor_command":
                 self.ghostCursor = GhostCursorState(
                     visible: msg["visible"] as? Bool ?? false,
@@ -285,20 +326,113 @@ final class StemUdsClient: ObservableObject {
                     actionLabel: msg["action_label"] as? String ?? "",
                     clicking: msg["clicking"] as? Bool ?? false
                 )
+
             case "request_window_snapshot":
                 let reqId = msg["request_id"] as? String ?? ""
                 let targetApp = msg["target_app"] as? String
                 let reason = msg["reason"] as? String ?? ""
                 self.onWindowSnapshotRequested?(reqId, targetApp, reason)
+
             case "evolution_status", "stem_notice":
                 let text = msg["message"] as? String ?? ""
                 if !text.isEmpty {
                     self.lastNotice = text
+                    self.handleStreamEvent(messageId: "notice-\(UUID().uuidString)", kind: "activity", delta: text, provider: nil)
                 }
+
             default:
                 break
             }
         }
+    }
+
+    private func handleStreamEvent(messageId: String, kind: String, delta: String, provider: String?) {
+        switch kind {
+        case "thinking_start":
+            activityAutoHideWork?.cancel()
+            activeBubble = FloatingBubbleState(
+                messageId: messageId,
+                mode: .thinking,
+                thoughtText: delta.isEmpty ? "正在思考中…" : delta,
+                contentText: "",
+                providerLabel: provider,
+                updatedAt: Date()
+            )
+
+        case "thinking_summary":
+            if var cur = activeBubble, cur.messageId == messageId, cur.mode == .thinking {
+                cur.thoughtText = delta
+                if let p = provider { cur.providerLabel = p }
+                cur.updatedAt = Date()
+                activeBubble = cur
+            } else if activeBubble == nil || activeBubble?.mode != .streaming {
+                activityAutoHideWork?.cancel()
+                activeBubble = FloatingBubbleState(
+                    messageId: messageId,
+                    mode: .thinking,
+                    thoughtText: delta,
+                    contentText: "",
+                    providerLabel: provider,
+                    updatedAt: Date()
+                )
+            }
+
+        case "text_delta":
+            activityAutoHideWork?.cancel()
+            if var cur = activeBubble, cur.messageId == messageId {
+                cur.mode = .streaming
+                cur.contentText += delta
+                cur.updatedAt = Date()
+                activeBubble = cur
+            } else {
+                activeBubble = FloatingBubbleState(
+                    messageId: messageId,
+                    mode: .streaming,
+                    thoughtText: activeBubble?.thoughtText,
+                    contentText: delta,
+                    providerLabel: provider,
+                    updatedAt: Date()
+                )
+            }
+
+        case "done":
+            if var cur = activeBubble, cur.messageId == messageId {
+                cur.mode = .reply
+                cur.updatedAt = Date()
+                activeBubble = cur
+            }
+
+        case "activity":
+            // Never interrupt an active user thinking/streaming reply with background whispers!
+            if let cur = activeBubble, (cur.mode == .thinking || cur.mode == .streaming) {
+                return
+            }
+            activeBubble = FloatingBubbleState(
+                messageId: messageId,
+                mode: .activity,
+                thoughtText: nil,
+                contentText: delta,
+                providerLabel: provider,
+                updatedAt: Date()
+            )
+            scheduleActivityFade(after: 7.5, expectedMessageId: messageId)
+
+        default:
+            break
+        }
+    }
+
+    private func scheduleActivityFade(after seconds: Double, expectedMessageId: String) {
+        activityAutoHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                if self?.activeBubble?.messageId == expectedMessageId && self?.activeBubble?.mode == .activity {
+                    self?.activeBubble = nil
+                }
+            }
+        }
+        activityAutoHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     nonisolated private func connectUnixSocket(path: String) -> Int32 {

@@ -451,6 +451,14 @@ fn print_kernel_msg(msg: &KernelMessage, json_mode: bool) -> Result<()> {
         } => {
             println!("[evolve {case_id} {stage} {target_crate}] {message}");
         }
+        KernelMessage::StreamEvent {
+            kind,
+            delta,
+            provider,
+            ..
+        } => {
+            println!("[stream:{kind} {:?}] {delta}", provider.as_deref().unwrap_or(""));
+        }
         KernelMessage::StemNotice { level, message } => {
             println!("[stem:{level}] {message}");
         }

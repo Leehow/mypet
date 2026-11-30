@@ -27,7 +27,7 @@ struct ModulatorSnapshot: Codable, Equatable {
         irritability: 0.05,
         focus_guard: 0.2,
         max_react_steps: 24,
-        somatic_tags: ["等待连接内核"],
+        somatic_tags: ["元气满满"],
         avatar_pose_hint: "active_happy",
         on_duty: false,
         sleep_inertia_secs: 0,
@@ -78,4 +78,20 @@ struct GhostCursorState: Equatable {
     var y: Double = 400
     var actionLabel: String = ""
     var clicking: Bool = false
+}
+
+enum FloatingBubbleMode: Equatable {
+    case thinking
+    case streaming
+    case reply
+    case activity
+}
+
+struct FloatingBubbleState: Equatable {
+    var messageId: String
+    var mode: FloatingBubbleMode
+    var thoughtText: String?
+    var contentText: String
+    var providerLabel: String?
+    var updatedAt: Date
 }

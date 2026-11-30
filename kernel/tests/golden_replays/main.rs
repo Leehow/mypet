@@ -565,3 +565,64 @@ async fn golden_llm_grok_and_opencode_deepseek_v41_flash_providers() {
     assert_eq!(comp.tokens_used, 42);
     sse_server.await.unwrap();
 }
+
+#[tokio::test]
+async fn golden_three_ring_epistemic_curiosity_and_sse_streaming() {
+    use pet_brain::{BrainEngine, CuriosityRing};
+    use pet_spine::KernelMessage;
+
+    let paths = temp_pet_paths("curiosity");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let bus = NeuralBus::new(64);
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let working = Arc::new(Mutex::new(WorkingMemory::default()));
+    let brain = BrainEngine::new(
+        cfg,
+        blackboard,
+        bus,
+        memory.clone(),
+        working,
+        limbs,
+        body.clone(),
+    );
+
+    // 1. Newborn organism MUST explore Ring 1 (Self) first!
+    let s0 = brain.curiosity.evaluate_uncertainty();
+    assert_eq!(s0.next_ring, CuriosityRing::SelfIntrospection);
+    brain.curiosity.explore_self().await.unwrap();
+
+    // 2. Once Self is known, highest information gain MUST shift to Ring 2 (Host & Habitat)!
+    let s1 = brain.curiosity.evaluate_uncertainty();
+    assert_eq!(s1.next_ring, CuriosityRing::HostAndHabitat);
+    brain.curiosity.explore_host_and_habitat().await.unwrap();
+
+    // 3. Only AFTER knowing Self & Family/Host does curiosity unlock Ring 3 (External Web)!
+    let s2 = brain.curiosity.evaluate_uncertainty();
+    assert_eq!(s2.next_ring, CuriosityRing::ExternalWorldWeb);
+
+    // 4. User prompt emits real-time StreamEvent (thinking_start -> text_delta -> done)
+    let _ = brain.handle_user_prompt("你好大肥鱼", None).await.unwrap();
+    let msgs = body.messages();
+    let saw_thinking = msgs.iter().any(|m| matches!(m, KernelMessage::StreamEvent { kind, .. } if kind == "thinking_start"));
+    let saw_delta = msgs.iter().any(|m| matches!(m, KernelMessage::StreamEvent { kind, .. } if kind == "text_delta"));
+    let saw_done = msgs.iter().any(|m| matches!(m, KernelMessage::StreamEvent { kind, .. } if kind == "done"));
+    assert!(saw_thinking && saw_delta && saw_done, "Expected full StreamEvent lifecycle");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

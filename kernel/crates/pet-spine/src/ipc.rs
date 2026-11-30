@@ -69,6 +69,15 @@ pub enum KernelMessage {
         surf_url: Option<String>,
         tool_trace: Vec<String>,
     },
+    /// Real-time SSE streaming & live thought/activity bubble events pushed from kernel to shell.
+    StreamEvent {
+        message_id: String,
+        /// "thinking_start" | "thinking_summary" | "text_delta" | "activity" | "done"
+        kind: String,
+        delta: String,
+        mood: Option<String>,
+        provider: Option<String>,
+    },
     SurfingStatus {
         active: bool,
         paused: bool,

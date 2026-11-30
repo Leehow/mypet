@@ -32,12 +32,15 @@ cp "$ROOT_DIR/kernel/target/release/pet-stem" "$APP_DIR/Contents/MacOS/pet-stem"
 cp "$ROOT_DIR/kernel/target/release/pet-kernel" "$APP_DIR/Contents/MacOS/pet-kernel"
 cp "$ROOT_DIR/kernel/target/release/petctl" "$APP_DIR/Contents/MacOS/petctl"
 
-# Copy all 32 DaFeiYu emotion PNG frames & generator tools
+# Copy all DaFeiYu smooth 16fps APNG animations, fallback PNG frames & generator tools
+cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/"*.apng "$APP_DIR/Contents/Resources/Sprites/" 2>/dev/null || true
 cp "$ROOT_DIR/macos-shell/Sources/CyberPetShell/Resources/Sprites/"*.png "$APP_DIR/Contents/Resources/Sprites/"
 cp "$ROOT_DIR/scripts/generate-dafeiyu-sprites.sh" "$APP_DIR/Contents/Resources/generate-dafeiyu-sprites.sh"
+cp "$ROOT_DIR/scripts/generate-dafeiyu-video.sh" "$APP_DIR/Contents/Resources/generate-dafeiyu-video.sh"
 cp "$ROOT_DIR/scripts/process_sprites.py" "$APP_DIR/Contents/Resources/process_sprites.py"
+cp "$ROOT_DIR/scripts/video_to_anim.py" "$APP_DIR/Contents/Resources/video_to_anim.py"
 cp "$ROOT_DIR/assets/reference_dafeiyu.jpg" "$APP_DIR/Contents/Resources/reference_dafeiyu.jpg"
-chmod +x "$APP_DIR/Contents/Resources/generate-dafeiyu-sprites.sh" "$APP_DIR/Contents/Resources/process_sprites.py"
+chmod +x "$APP_DIR/Contents/Resources/generate-dafeiyu-sprites.sh" "$APP_DIR/Contents/Resources/generate-dafeiyu-video.sh" "$APP_DIR/Contents/Resources/process_sprites.py" "$APP_DIR/Contents/Resources/video_to_anim.py"
 
 iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns" >/dev/null 2>&1 || true
 rm -rf "$(dirname "$ICONSET_DIR")"

@@ -8,7 +8,7 @@ struct CyberPetShellApp: App {
 
     var body: some Scene {
         MenuBarExtra("大肥鱼", systemImage: "fish.circle.fill") {
-            Button("显示/收起大肥鱼对话面板") {
+            Button("显示/收起输入框") {
                 appDelegate.toggleBubble()
             }
             Button("⚙ 设置与账号登录 (Grok / OpenCode)…") {
@@ -64,12 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        // 1. Auto-boot Ring 0 pet-stem + pet-kernel when launched directly as 大肥鱼.app!
         daemon.ensureDaemonRunning()
         client.start()
-        bubbleLocalState.activeModel = config.llmProvider
 
-        // 2. Start L0-L2 Desktop Perception Funnel & Ghost Cursor Overlay
         let perceptionMgr = DesktopPerceptionManager(client: client)
         perceptionMgr.start()
         self.perception = perceptionMgr
@@ -77,15 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ghost = GhostCursorOverlayController(client: client)
         self.ghostOverlay = ghost
 
-        // 3. Create Floating Pixel-Alpha Click-Through Pet Panel
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let panelWidth: CGFloat = 430
-        let panelHeight: CGFloat = 650
+        let panelWidth: CGFloat = 390
+        let panelHeight: CGFloat = 640
         let origin = NSPoint(
             x: screenFrame.maxX - panelWidth - 28,
             y: screenFrame.minY + 24
         )
         let petPanel = PetPanel(contentRect: NSRect(origin: origin, size: NSSize(width: panelWidth, height: panelHeight)))
+        petPanel.petDisplaySize = CGFloat(config.petSize)
         petPanel.alphaLookup = { [weak self] localPt, panelSize in
             guard let self = self else { return 0.0 }
             return self.spriteBank.alphaAt(
@@ -95,6 +92,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
+        let contextActions = PetContextActions(
+            onToggleInput: { [weak self] in self?.toggleBubble() },
+            onOpenSettings: { [weak self] in self?.openSettingsWindow(isOnboarding: false) },
+            onSwitchModel: { [weak self] provider in
+                self?.client.sendCommand(["action": "switch_llm_provider", "provider": provider])
+            },
+            onFeed: { [weak self] item in self?.feed(item) },
+            onPreviewEmotion: { [weak self] emo in
+                self?.spriteBank.triggerTemporaryEmotion(emo, durationSecs: 6.0)
+            },
+            onSurfNow: { [weak self] in
+                self?.spriteBank.triggerTemporaryEmotion(.surfing_idle, durationSecs: 10.0)
+                self?.client.sendCommand(["action": "trigger_silent_surf"])
+            },
+            onSleep: { [weak self] in self?.client.sendCommand(["action": "trigger_sleep"]) },
+            onWake: { [weak self] in self?.client.sendCommand(["action": "trigger_wake"]) },
+            onOvertime: { [weak self] in self?.client.sendOvertime(hours: 1) },
+            onQuit: { NSApp.terminate(nil) },
+            onMenuStateChanged: { [weak petPanel] isOpen in
+                petPanel?.contextMenuOpen = isOpen
+            }
+        )
+
         let rootView = PetFloatingStageView(
             client: client,
             config: config,
@@ -102,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             expansion: expansionStore,
             bubbleLocalState: bubbleLocalState,
             avatarLocalState: avatarLocalState,
+            contextActions: contextActions,
             onMoveWindow: { [weak petPanel] delta in
                 guard let p = petPanel else { return }
                 var next = p.frame.origin
@@ -111,23 +132,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onOpenSettings: { [weak self] in
                 self?.openSettingsWindow(isOnboarding: false)
-            },
-            onQuitApp: {
-                NSApp.terminate(nil)
             }
         )
         petPanel.contentView = NSHostingView(rootView: rootView)
         petPanel.orderFrontRegardless()
         self.panel = petPanel
 
-        // Sync bubble expansion state & sign-off visibility to panel click-through
-        Publishers.CombineLatest(expansionStore.$isExpanded, client.$pendingSignOff)
+        // Sync UI overlay flags to PetPanel pixel hit-testing
+        Publishers.CombineLatest3(expansionStore.$isExpanded, client.$activeBubble, client.$pendingSignOff)
             .receive(on: RunLoop.main)
-            .sink { [weak petPanel] expanded, signOff in
-                petPanel?.bubbleExpanded = expanded || (signOff != nil)
+            .sink { [weak petPanel] expanded, bubble, signOff in
+                petPanel?.inputBarVisible = expanded
+                petPanel?.hasFloatingBubble = (bubble != nil)
+                petPanel?.hasSignOffCard = (signOff != nil)
                 if expanded {
                     petPanel?.makeKey()
                 }
+            }
+            .store(in: &cancellables)
+
+        config.$petSize
+            .receive(on: RunLoop.main)
+            .sink { [weak petPanel] sz in
+                petPanel?.petDisplaySize = CGFloat(sz)
             }
             .store(in: &cancellables)
 
@@ -138,8 +165,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // 4. Automatically open First-Launch Onboarding when opening for the first time
-        //    or when neither Grok nor OpenCode Go Key has been set up yet!
         if config.needsFirstLaunchOnboarding {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.openSettingsWindow(isOnboarding: true)
@@ -155,7 +180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func toggleBubble() {
-        expansionStore.isExpanded.toggle()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            expansionStore.isExpanded.toggle()
+        }
     }
 
     func feed(_ item: String) {
@@ -224,14 +251,15 @@ private struct PetFloatingStageView: View {
     @ObservedObject var expansion: BubbleExpansionStore
     @ObservedObject var bubbleLocalState: EmotionBubbleLocalState
     @ObservedObject var avatarLocalState: PetAvatarLocalState
+    let contextActions: PetContextActions
     var onMoveWindow: (CGSize) -> Void
     var onOpenSettings: () -> Void
-    var onQuitApp: () -> Void
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 10) {
-            Spacer(minLength: 0)
+        VStack(alignment: .trailing, spacing: 6) {
+            Spacer(minLength: 16)
 
+            // Anthropomorphic Sign-Off Card when destructive op / conservative evolution awaits approval
             if let signOff = client.pendingSignOff {
                 SignOffSlipView(request: signOff) { approved in
                     client.sendSignOffDecision(requestId: signOff.requestId, approved: approved)
@@ -239,6 +267,29 @@ private struct PetFloatingStageView: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
+            // Live Thought / SSE Speech / Activity Bubble floating directly above DaFeiYu's head!
+            if let bubble = client.activeBubble {
+                FloatingBubbleView(bubble: bubble) {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        client.dismissBubble()
+                    }
+                }
+                .padding(.trailing, 8)
+                .transition(.scale(scale: 0.90, anchor: .bottomTrailing).combined(with: .opacity))
+            }
+
+            // Animated DaFeiYu Sprite
+            PetAvatarView(
+                client: client,
+                config: config,
+                spriteBank: spriteBank,
+                isExpanded: $expansion.isExpanded,
+                localState: avatarLocalState,
+                onDragWindowDelta: onMoveWindow,
+                contextActions: contextActions
+            )
+
+            // Ultra-Clean Minimal Glass Input Capsule right beneath DaFeiYu when clicked!
             if expansion.isExpanded {
                 EmotionBubbleView(
                     client: client,
@@ -248,20 +299,11 @@ private struct PetFloatingStageView: View {
                     localState: bubbleLocalState,
                     onOpenSettings: onOpenSettings
                 )
-                .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
+                .padding(.trailing, 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-
-            PetAvatarView(
-                client: client,
-                config: config,
-                spriteBank: spriteBank,
-                isExpanded: $expansion.isExpanded,
-                localState: avatarLocalState,
-                onDragWindowDelta: onMoveWindow,
-                onOpenSettings: onOpenSettings,
-                onQuitApp: onQuitApp
-            )
         }
+        .padding(.bottom, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .background(Color.clear)
     }

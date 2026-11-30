@@ -253,6 +253,23 @@ impl MemoryStore {
         Ok(id)
     }
 
+    pub fn count_semantic_facts_in_categories(&self, categories: &[&str]) -> Result<usize> {
+        if categories.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = vec!["?"; categories.len()].join(", ");
+        let sql = format!(
+            "SELECT COUNT(*) FROM semantic_facts WHERE category IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let count: i64 = stmt.query_row(
+            rusqlite::params_from_iter(categories.iter()),
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Hybrid FTS5 (BM25) + Dense Cosine Vector search fused via Reciprocal Rank Fusion (RRF).
     pub fn search_semantic_facts(&self, query: &str, top_k: usize) -> Result<Vec<SemanticFact>> {
         let conn = self.conn.lock().unwrap();
