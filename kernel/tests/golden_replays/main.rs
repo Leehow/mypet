@@ -1189,3 +1189,92 @@ async fn golden_100_expressions_and_activity_ledger_consistency() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[tokio::test]
+async fn golden_desktop_awareness_and_cua_to_sandbox_script_pivot() {
+    use pet_brain::{BrainEngine, ExecutionRoute};
+
+    let paths = temp_pet_paths("cua_pivot");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let bus = NeuralBus::new(64);
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let working = Arc::new(Mutex::new(WorkingMemory::default()));
+    let brain = BrainEngine::new(
+        cfg,
+        blackboard.clone(),
+        bus,
+        memory.clone(),
+        working.clone(),
+        limbs,
+        body,
+    );
+
+    // 1. Seed a real temp directory of mock papers & ask DaFeiYu to compute batch file stats
+    //    -> Cost-Ladder MUST proactively skip clumsy CUA and run a Seatbelt Sandbox Script directly!
+    let mock_dir = paths.root.join("mock_papers");
+    std::fs::create_dir_all(&mock_dir).unwrap();
+    std::fs::write(mock_dir.join("alpha_cryo.pdf"), vec![b'A'; 4096]).unwrap();
+    std::fs::write(mock_dir.join("beta_bio.pdf"), vec![b'B'; 8192]).unwrap();
+
+    let snap = blackboard.latest();
+    let dir_prompt = format!("帮我统计一下 {} 里所有 pdf 的数量和大小 Top 5", mock_dir.display());
+    let out_direct = brain
+        .computer_task
+        .execute_task(&dir_prompt, "m-direct", &snap, None)
+        .await
+        .expect("direct sandbox script execution");
+    assert_eq!(out_direct.route, ExecutionRoute::DirectSandboxScript);
+    assert!(out_direct.verified_success);
+    let stdout_dir = out_direct.script_stdout.as_deref().unwrap_or("");
+    assert!(
+        stdout_dir.contains("\"pdf_count\": 2") && stdout_dir.contains("beta_bio.pdf"),
+        "Expected real Seatbelt sandbox script output with exact file stats, got: {stdout_dir}"
+    );
+
+    // 2. Pressure-test explicit GUI CUA (Calculator big-number multiplication):
+    //    -> Attempts real Desktop CUA -> self-discovers friction (AX denied OR awkward multi-click repetition)
+    //    -> records a `cua_lesson` in SQLite memory -> automatically pivots to Seatbelt Sandbox Script
+    //    -> computes exact real math answer (121932631112635269)!
+    let cua_prompt = "用 CUA 帮我在计算器里点按钮算出 987654321 × 123456789";
+    let out_pivot = brain
+        .computer_task
+        .execute_task(cua_prompt, "m-pivot", &snap, None)
+        .await
+        .expect("cua -> sandbox script pivot");
+    assert_eq!(out_pivot.route, ExecutionRoute::CuaPivotedToSandboxScript);
+    assert!(out_pivot.friction_discovered.is_some(), "Should record self-discovered CUA friction");
+    assert!(out_pivot.verified_success);
+    assert!(
+        out_pivot
+            .script_stdout
+            .as_deref()
+            .unwrap_or("")
+            .contains("121932631112635269"),
+        "Expected exact verified calculation from sandbox script, got: {:?}",
+        out_pivot.script_stdout
+    );
+
+    let lessons = memory.search_semantic_facts("CUA 沙盒脚本", 5).unwrap();
+    assert!(
+        lessons.iter().any(|f| f.category == "cua_lesson"),
+        "Expected DaFeiYu to persist a `cua_lesson` in semantic memory after self-discovering friction!"
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

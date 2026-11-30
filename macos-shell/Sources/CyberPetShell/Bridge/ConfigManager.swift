@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import Foundation
 
 struct ShellPrefs: Codable {
@@ -65,6 +67,8 @@ final class ConfigManager: ObservableObject {
     @Published var grokCliFound: Bool = false
     @Published var opencodeEnvPresent: Bool = false
     @Published var jevEnvPresent: Bool = false
+    @Published var accessibilityGranted: Bool = false
+    @Published var screenRecordingGranted: Bool = false
     @Published var onboardingCompleted: Bool = false
 
     let petHome: String
@@ -136,6 +140,20 @@ final class ConfigManager: ObservableObject {
             self.jevEnvPresent = true
         } else {
             self.jevEnvPresent = false
+        }
+        self.accessibilityGranted = AXIsProcessTrusted()
+        self.screenRecordingGranted = CGPreflightScreenCaptureAccess()
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
         }
     }
 

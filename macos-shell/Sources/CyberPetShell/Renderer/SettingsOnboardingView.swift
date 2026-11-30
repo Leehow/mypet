@@ -495,6 +495,43 @@ struct SettingsOnboardingView: View {
             .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.18), lineWidth: 1))
 
+            // macOS Desktop Perception & CUA Permissions Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("桌面感知与 CUA 操控权限", systemImage: "eye.circle.fill")
+                        .font(.headline)
+                    Spacer()
+                    Button("刷新状态") {
+                        config.refreshCredentialStatus()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                HStack {
+                    Text("辅助功能 (AXUIElement 窗口文本与按钮点击)")
+                        .font(.caption)
+                    Spacer()
+                    statusBadge(ok: config.accessibilityGranted, okText: "已授权", badText: "未授权 (仅应用级感知)")
+                    Button("去开启") { config.openAccessibilitySettings() }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                }
+                HStack {
+                    Text("屏幕录制 (本地 Vision OCR 与按需窗口截图)")
+                        .font(.caption)
+                    Spacer()
+                    statusBadge(ok: config.screenRecordingGranted, okText: "已授权", badText: "未授权")
+                    Button("去开启") { config.openScreenRecordingSettings() }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                }
+                Text("未授权时她也能感知当前前台及打开的软件名，并在 CUA 遇阻或操作繁琐时自动改去 Seatbelt 沙盒写脚本跑完看结果；授权后可解锁实时窗口内容阅读与精准 UI 点击（密码/网银自动隐私遮蔽）。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .background(Color.green.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.green.opacity(0.18), lineWidth: 1))
+
             VStack(alignment: .leading, spacing: 10) {
                 Label("独立世界与自进化", systemImage: "safari.fill")
                     .font(.headline)

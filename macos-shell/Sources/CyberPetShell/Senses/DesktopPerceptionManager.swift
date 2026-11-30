@@ -64,8 +64,11 @@ final class DesktopPerceptionManager {
         let anyInput = CGEventType(rawValue: ~0) ?? .mouseMoved
         let idleSecs = UInt64(max(0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)))
 
+        let axTrusted = AXIsProcessTrusted()
+        let screenGranted = CGPreflightScreenCaptureAccess()
         let axInfo = readAccessibilityTree(pid: pid)
-        let title = axInfo.title
+        let cgTitle = axInfo.title.isEmpty ? readFrontWindowTitleViaCG(pid: pid) : axInfo.title
+        let title = cgTitle
 
         // Source Privacy Firewall: redact immediately on Swift side
         if PrivacyFirewall.shouldRedact(bundleId: bundleId, windowTitle: title) {
@@ -84,27 +87,44 @@ final class DesktopPerceptionManager {
             return
         }
 
-        let semanticText = axInfo.textSnippet
+        let visibleApps = collectVisibleNonSensitiveApps()
+        let senseTier = (axTrusted && screenGranted)
+            ? "L1(辅助功能+OCR)"
+            : (axTrusted ? "L1(辅助功能)" : (screenGranted ? "L1(屏幕录制OCR)" : "L0(应用级)"))
+        let appsMeta = visibleApps.isEmpty ? "" : "打开中: \(visibleApps.prefix(10).joined(separator: ", "))"
+        let baseSnippet = axInfo.textSnippet.isEmpty
+            ? "感知层级=\(senseTier) | \(appsMeta)"
+            : "感知层级=\(senseTier) | \(axInfo.textSnippet) | \(appsMeta)"
 
         // L1 fallback: if AX tree is empty (canvas/video/custom renderer), run throttled local ANE Vision OCR
         let shouldRunL1Ocr = forceL1
-            && semanticText.count < 16
+            && axInfo.textSnippet.count < 16
             && Date().timeIntervalSince(lastL1ProbeTime) > 8.0
-            && CGPreflightScreenCaptureAccess()
+            && screenGranted
 
         if shouldRunL1Ocr {
             lastL1ProbeTime = Date()
             Task {
-                if let ocrText = await runLocalVisionOcrOnFrontWindow(pid: pid) {
+                if let ocrText = await runLocalVisionOcrOnFrontWindow(pid: pid), !ocrText.isEmpty {
                     await MainActor.run {
                         self.emitIfSubstantive(
                             appName: appName,
                             bundleId: bundleId,
                             title: title,
-                            text: ocrText,
+                            text: "感知层级=\(senseTier) | OCR: \(ocrText) | \(appsMeta)",
                             idleSecs: idleSecs
                         )
                     }
+                    return
+                }
+                await MainActor.run {
+                    self.emitIfSubstantive(
+                        appName: appName,
+                        bundleId: bundleId,
+                        title: title,
+                        text: baseSnippet,
+                        idleSecs: idleSecs
+                    )
                 }
             }
             return
@@ -114,7 +134,7 @@ final class DesktopPerceptionManager {
             appName: appName,
             bundleId: bundleId,
             title: title,
-            text: semanticText,
+            text: baseSnippet,
             idleSecs: idleSecs
         )
     }
@@ -123,7 +143,7 @@ final class DesktopPerceptionManager {
         let sig = "\(bundleId)|\(title)|\(text.prefix(160))"
         // Push immediately when window/text changes, or every ~10s for idle telemetry
         if sig != lastDigestSignature || idleSecs % 10 == 0 {
-            let diff = (sig != lastDigestSignature) ? String(text.prefix(320)) : ""
+            let diff = String(text.prefix(340))
             lastDigestSignature = sig
             client?.sendDesktopDigest(
                 app: appName,
@@ -134,6 +154,41 @@ final class DesktopPerceptionManager {
                 privacyRedacted: false
             )
         }
+    }
+
+    /// Collects visible non-sensitive GUI apps running on the user's macOS desktop (works at L0 without AX permission!).
+    private func collectVisibleNonSensitiveApps() -> [String] {
+        var names: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular else { continue }
+            guard let name = app.localizedName, !name.isEmpty else { continue }
+            let bid = app.bundleIdentifier ?? ""
+            if bid == Bundle.main.bundleIdentifier || name == "大肥鱼" || name == "CyberPetShell" {
+                continue
+            }
+            if PrivacyFirewall.shouldRedact(bundleId: bid, windowTitle: name) {
+                continue
+            }
+            if !names.contains(name) {
+                names.append(name)
+            }
+        }
+        return names
+    }
+
+    /// Fallback window title probe via CoreGraphics window list when Accessibility is off but Screen Recording is on.
+    private func readFrontWindowTitleViaCG(pid: pid_t) -> String {
+        guard pid > 0,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return ""
+        }
+        for info in list {
+            guard let ownerPid = info[kCGWindowOwnerPID as String] as? pid_t, ownerPid == pid else { continue }
+            if let name = info[kCGWindowName as String] as? String, !name.trimmingCharacters(in: .whitespaces).isEmpty {
+                return name
+            }
+        }
+        return ""
     }
 
     // MARK: - L1: Accessibility Tree Reader

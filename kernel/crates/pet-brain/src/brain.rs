@@ -1,3 +1,4 @@
+use crate::computer_task::ComputerTaskEngine;
 use crate::curiosity::{CuriosityRing, EpistemicCuriosityEngine};
 use crate::dream_study::{DreamStudyEngine, RemDreamOutcome};
 use crate::expressions::ExpressionPicker;
@@ -66,6 +67,7 @@ pub struct BrainEngine {
     pub nociceptor: MetacognitiveNociceptor,
     pub curiosity: Arc<EpistemicCuriosityEngine>,
     pub dream_study: Arc<DreamStudyEngine>,
+    pub computer_task: Arc<ComputerTaskEngine>,
     surf_stack: Arc<Mutex<PreemptibleSurfStack>>,
     surf_cancel: Arc<Mutex<Option<CancellationToken>>>,
     surf_seed_cursor: AtomicUsize,
@@ -136,6 +138,13 @@ impl BrainEngine {
             llm.clone(),
             repo_root,
         ));
+        let computer_task = Arc::new(ComputerTaskEngine::new(
+            memory.clone(),
+            limbs.clone(),
+            body.clone(),
+            bus.clone(),
+            llm.clone(),
+        ));
         let now_boot = chrono::Utc::now().timestamp().max(0) as u64;
         let proactive_enabled = config.organism.proactive_chat_enabled;
         Self {
@@ -151,6 +160,7 @@ impl BrainEngine {
             nociceptor,
             curiosity,
             dream_study,
+            computer_task,
             surf_stack: Arc::new(Mutex::new(PreemptibleSurfStack::default())),
             surf_cancel: Arc::new(Mutex::new(None)),
             surf_seed_cursor: AtomicUsize::new(0),
@@ -453,14 +463,29 @@ impl BrainEngine {
         // that when the host asks "你在做什么？", her answer matches 100% what she actually just did!
 
         let now = chrono::Utc::now().timestamp().max(0) as u64;
-        // Read PRIOR dialog history ONLY (user/assistant turns — NEVER inject `desktop` OCR events as fake user messages!)
-        let prior_dialog: Vec<(String, String)> = {
+        // Separate STRICTLY:
+        // 1. `prior_dialog`: ONLY real user/assistant conversation turns (never mix desktop OCR as fake user messages!)
+        // 2. `recent_desktop_glances`: latest privacy-filtered desktop observations injected into system context!
+        let (prior_dialog, recent_desktop_glances): (Vec<(String, String)>, Vec<String>) = {
             let wm = self.working.lock().await;
-            wm.recent(16)
-                .into_iter()
+            let entries = wm.recent(24);
+            let dialog = entries
+                .iter()
                 .filter(|e| e.source == "user" || e.source == "assistant")
-                .map(|e| (e.source, e.text))
-                .collect()
+                .map(|e| (e.source.clone(), e.text.clone()))
+                .collect();
+            let mut desktop: Vec<String> = Vec::new();
+            for e in entries.iter().rev() {
+                if e.source == "desktop" {
+                    if desktop.last().map(String::as_str) != Some(e.text.as_str()) {
+                        desktop.push(e.text.clone());
+                    }
+                    if desktop.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            (dialog, desktop)
         };
         self.working
             .lock()
@@ -754,6 +779,59 @@ impl BrainEngine {
             }
         }
 
+        // Adaptive Computer-Use (Desktop CUA + Self-Discovery Friction Pivot -> Seatbelt Sandbox Script!)
+        if ComputerTaskEngine::should_handle_as_computer_task(prompt) {
+            match self
+                .computer_task
+                .execute_task(prompt, &msg_id, &snap, ticket.clone())
+                .await
+            {
+                Ok(outcome) => {
+                    total_stamina_burned += outcome.total_stamina_spent;
+                    tool_trace.extend(outcome.tool_trace.clone());
+                    let act_kind = match outcome.route {
+                        crate::computer_task::ExecutionRoute::DesktopCuaSucceeded => "desktop_cua",
+                        crate::computer_task::ExecutionRoute::CuaPivotedToSandboxScript => "cua_pivot_script",
+                        crate::computer_task::ExecutionRoute::DirectSandboxScript => "sandbox_script",
+                    };
+                    self.record_real_activity(
+                        act_kind,
+                        format!(
+                            "刚帮主人执行电脑任务「{}」({:?})",
+                            prompt.chars().take(20).collect::<String>(),
+                            outcome.route
+                        ),
+                        outcome
+                            .script_stdout
+                            .clone()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(200)
+                            .collect::<String>(),
+                        None,
+                    );
+                    let mut snap_task = snap.clone();
+                    snap_task.avatar_pose_hint = outcome.expression_id;
+                    return self
+                        .stream_and_finalize(
+                            &msg_id,
+                            outcome.user_reply,
+                            &snap_task,
+                            surf_url,
+                            tool_trace,
+                            total_stamina_burned,
+                            retries,
+                            true,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "ComputerTaskEngine error; falling back to normal dialog");
+                    tool_trace.push(format!("computer_task_err:{e}"));
+                }
+            }
+        }
+
         // 5. Real-time SSE Streaming LLM Call + Parallel Non-Thinking Live Thought Summarizer!
         let ext_entropy = self.memory.external_entropy_ratio().unwrap_or(0.0);
         let include_tools = should_include_tools_in_prompt(prompt, &triage.intent);
@@ -763,6 +841,7 @@ impl BrainEngine {
             &recalled_facts,
             &kg_edges,
             &matched_artifacts,
+            &recent_desktop_glances,
             if include_tools { &candidate_tools } else { &[] },
             triage.sycophancy_risk,
             ext_entropy,
@@ -1738,6 +1817,7 @@ impl BrainEngine {
         recalled_facts: &[SemanticFact],
         kg_edges: &[KgEdge],
         matched_artifacts: &[HostArtifactRecord],
+        desktop_glances: &[String],
         tools: &[pet_memory::EvolvableToolRecord],
         sycophancy_risk: f64,
         external_entropy_ratio: f32,
@@ -1873,6 +1953,23 @@ impl BrainEngine {
             activity_lines.join("\n")
         };
 
+        let desktop_block = if desktop_glances.is_empty() {
+            "（尚未收到 macOS 壳层的桌面焦点心跳）".to_string()
+        } else {
+            desktop_glances
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    if i == 0 {
+                        format!("- 此刻最新前台与打开应用：{line}")
+                    } else {
+                        format!("- 稍早桌面轨迹：{line}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
         format!(
             "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「{}」（原型: {}）。\n\
              【核心定位：陪伴第一，工具只是顺手的附加小本事】\n\
@@ -1880,6 +1977,8 @@ impl BrainEngine {
              - {pace_guidance}\n\
              - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
              - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、查查网页啥的”，而不是列功能表。\n\
+             【你此刻实时瞥见的主人桌面状态（经隐私防火墙过滤 — 主人问“我在做什么/我开着什么软件”时请严格依据这里如实回答；若只显示 L0 应用级请诚实说明当前只看到了软件名，绝不编造屏幕文字！）】\n\
+             {desktop_block}\n\
              【你此刻/刚刚真实在做的事（绝对事实账本 — 当主人问“你在干嘛/刚在做什么/在看啥”时必须严格按这里如实回答，严禁编造或把旧记忆里的维基/鲸歌当成刚才在做的事！）】\n\
              {ground_truth_activity_block}\n\
              {differentiation_nudge}{schedule_block}\n\

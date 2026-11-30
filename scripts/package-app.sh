@@ -82,6 +82,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
     <string>大肥鱼使用按需 ScreenCaptureKit 与端侧 Vision OCR 感知桌面状态（密码管理器与网银页面自动隐私遮蔽）。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>大肥鱼在你明确请求桌面协助时，通过 macOS 自动化 (CUA) 安全操作窗口与应用（高危操作会先弹出签字单，且鼠标一动即避让）。</string>
 </dict>
 </plist>
 EOF
