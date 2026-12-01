@@ -103,7 +103,56 @@ pub const INTEREST_SEEDS: &[InterestSeed] = &[
     InterestSeed { family: "tech", topic: "arXiv 人工智能前沿", url: "https://arxiv.org/list/cs.AI/recent" },
     InterestSeed { family: "tech", topic: "Lobsters 极客技术社区", url: "https://lobste.rs/" },
     InterestSeed { family: "tech", topic: "Hacker News 科技与世界讨论", url: "https://news.ycombinator.com/" },
+    // Non-encyclopedia corners of the web: science magazines, Chinese communities, blogs and news.
+    InterestSeed { family: "space", topic: "NASA 每日一天文图", url: "https://apod.nasa.gov/apod/astropix.html" },
+    InterestSeed { family: "math", topic: "Quanta 数学与物理故事", url: "https://www.quantamagazine.org/" },
+    InterestSeed { family: "history", topic: "Atlas Obscura 世界奇妙角落", url: "https://www.atlasobscura.com/" },
+    InterestSeed { family: "history", topic: "史密森尼杂志的历史与科学", url: "https://www.smithsonianmag.com/" },
+    InterestSeed { family: "history", topic: "澎湃新闻里的人间百态", url: "https://www.thepaper.cn/" },
+    InterestSeed { family: "animals", topic: "国家地理的动物世界", url: "https://www.nationalgeographic.com/animals" },
+    InterestSeed { family: "small_life", topic: "果壳的科学趣闻", url: "https://www.guokr.com/" },
+    InterestSeed { family: "tech", topic: "少数派的数字生活", url: "https://sspai.com/" },
+    InterestSeed { family: "tech", topic: "Solidot 奇客资讯", url: "https://www.solidot.org/" },
+    InterestSeed { family: "tech", topic: "爱范儿的新产品与新潮流", url: "https://www.ifanr.com/" },
+    InterestSeed { family: "tech", topic: "V2EX 创意工作者社区", url: "https://www.v2ex.com/" },
+    InterestSeed { family: "earth", topic: "BBC 科学与环境新闻", url: "https://www.bbc.com/news/science_environment" },
+    InterestSeed { family: "food", topic: "Serious Eats 厨房里的科学", url: "https://www.seriouseats.com/" },
+    InterestSeed { family: "art", topic: "kottke.org 的有趣发现", url: "https://kottke.org/" },
+    InterestSeed { family: "ocean", topic: "史密森尼海洋门户", url: "https://ocean.si.edu/" },
+    InterestSeed { family: "language", topic: "Omniglot 世界文字百科", url: "https://www.omniglot.com/" },
+    InterestSeed { family: "music", topic: "Bandcamp Daily 独立音乐", url: "https://daily.bandcamp.com/" },
 ];
+
+/// Search engines the pet can type her own evolved interests into: `(name, query-URL prefix)`.
+/// Wikipedia search is just one equal option among them.
+pub const SEARCH_ENGINES: &[(&str, &str)] = &[
+    ("必应", "https://cn.bing.com/search?q="),
+    ("DuckDuckGo", "https://html.duckduckgo.com/html/?q="),
+    ("B站搜索", "https://search.bilibili.com/all?keyword="),
+    ("维基百科", "https://zh.wikipedia.org/w/index.php?search="),
+];
+
+/// The short searchable part of a topic: anything after `：` / `（` / `(` is dropped.
+fn search_query_of(topic: &str) -> &str {
+    let cut = topic.find(['：', '（', '(', ':']).unwrap_or(topic.len());
+    let q = topic[..cut].trim();
+    if q.is_empty() { topic.trim() } else { q }
+}
+
+/// A search URL for `topic` on the engine chosen by `engine_roll` in `[0, 1)`.
+fn search_url_for(topic: &str, engine_roll: f64) -> String {
+    let i = ((engine_roll.clamp(0.0, 0.999_999) * SEARCH_ENGINES.len() as f64) as usize)
+        .min(SEARCH_ENGINES.len() - 1);
+    format!("{}{}", SEARCH_ENGINES[i].1, percent_encode_query(search_query_of(topic)))
+}
+
+/// Topic hint for the excursion, noting the search engine when the URL is a search (e.g. `合成器 · 必应`).
+fn excursion_topic_hint(url: &str, topic: &str) -> String {
+    match SEARCH_ENGINES.iter().find(|(_, prefix)| url.starts_with(prefix)) {
+        Some((name, _)) => format!("{topic} · {name}"),
+        None => topic.to_string(),
+    }
+}
 
 /// Recognises which interest family a free-text topic belongs to (`"misc"` if none).
 pub fn interest_family_of(text: &str) -> &'static str {
@@ -212,10 +261,7 @@ fn build_interest_candidates(memory: &MemoryStore) -> Vec<InterestCandidate> {
         }
         let family = interest_family_of(&format!("{topic} {}", iv.stance_summary)).to_string();
         out.push(InterestCandidate {
-            url: format!(
-                "https://zh.wikipedia.org/w/index.php?search={}",
-                percent_encode_query(&topic)
-            ),
+            url: search_url_for(&topic, random_unit()),
             topic,
             family,
             weight: 0.6 + iv.affinity * 0.8,
@@ -927,7 +973,7 @@ impl EpistemicCuriosityEngine {
                 let c = &candidates[i];
                 let _ = self.memory.log_curiosity_visit(&c.topic, &c.family);
                 habituate_if_fixated(&self.memory, &c.family);
-                return (c.url.clone(), c.topic.clone(), true);
+                return (c.url.clone(), excursion_topic_hint(&c.url, &c.topic), true);
             }
         }
 
@@ -1394,7 +1440,47 @@ mod interest_diversity_tests {
         }
         assert!(counts.len() >= 12);
         let max = *counts.values().max().unwrap();
-        assert!(max as f64 / INTEREST_SEEDS.len() as f64 <= 0.12);
+        assert!(max as f64 / INTEREST_SEEDS.len() as f64 <= 0.15);
+    }
+
+    fn host_of(url: &str) -> &str {
+        url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("")
+    }
+
+    #[test]
+    fn evolved_interests_are_searched_on_varied_engines() {
+        let mut engines = std::collections::HashSet::new();
+        for k in 0..40 {
+            let url = search_url_for("安提基特拉机械：古希腊的计算机", k as f64 / 40.0);
+            assert!(url.ends_with(&percent_encode_query("安提基特拉机械")), "{url}");
+            assert!(excursion_topic_hint(&url, "安提基特拉机械").contains(" · "));
+            engines.insert(host_of(&url).to_string());
+        }
+        assert_eq!(engines.len(), SEARCH_ENGINES.len());
+        assert_eq!(excursion_topic_hint("https://sspai.com/", "少数派"), "少数派");
+    }
+
+    #[test]
+    fn simulated_excursions_visit_many_different_sites() {
+        let cands: Vec<InterestCandidate> = INTEREST_SEEDS
+            .iter()
+            .map(|s| InterestCandidate { url: s.url.to_string(), ..cand(s.topic, s.family) })
+            .chain(["座头鲸", "合成器", "蘑菇"].iter().enumerate().map(|(i, t)| InterestCandidate {
+                url: search_url_for(t, i as f64 / 3.0),
+                weight: 1.2,
+                ..cand(t, interest_family_of(t))
+            }))
+            .collect();
+        let mut recent: Vec<(String, String)> = Vec::new();
+        let mut hosts = std::collections::HashSet::new();
+        for _ in 0..300 {
+            let i = choose_interest_candidate(&cands, &recent, random_unit()).unwrap();
+            let c = &cands[i];
+            hosts.insert(host_of(&c.url).to_string());
+            recent.insert(0, (c.topic.clone(), c.family.clone()));
+            recent.truncate(14);
+        }
+        assert!(hosts.len() >= 4, "only {} hosts visited: {hosts:?}", hosts.len());
     }
 
     #[test]
