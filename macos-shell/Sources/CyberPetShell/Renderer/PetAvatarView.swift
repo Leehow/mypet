@@ -63,6 +63,7 @@ struct PetAvatarView: View {
     @ObservedObject var client: StemUdsClient
     @ObservedObject var config: ConfigManager
     @ObservedObject var spriteBank: SpriteBank
+    @ObservedObject var audioListener: SystemAudioListener
     @Binding var isExpanded: Bool
     @ObservedObject var localState: PetAvatarLocalState
     var onDragWindowDelta: (CGSize) -> Void
@@ -161,6 +162,29 @@ struct PetAvatarView: View {
         "aff_comfort"
     ]
 
+    /// Upbeat rhythm-synced dancing poses when system music is playing!
+    private static let musicDanceVariety: [String] = [
+        "joy_dance",
+        "play_headphones",
+        "joy_twirl",
+        "joy_sparkle"
+    ]
+
+    /// Mellow / sleepy headphone listening poses
+    private static let musicChillVariety: [String] = [
+        "play_headphones",
+        "aff_blush_smile",
+        "play_headphones"
+    ]
+
+    /// Cozy watching-video-together poses (peeking, chin rest, munching snack)
+    private static let watchVideoVariety: [String] = [
+        "aff_peek",
+        "cur_chin_rest",
+        "food_cookie",
+        "aff_headtilt"
+    ]
+
     var body: some View {
         let petSize = CGFloat(config.petSize)
         let snap = client.snapshot
@@ -169,18 +193,38 @@ struct PetAvatarView: View {
             // Pure 60Hz GPU Transform + Vector Particle Rig isolated inside TimelineView (menus stay OUTSIDE!)
             TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
-                let expressionId = resolveActiveExpressionId(time: t)
+                let beat = audioListener.sampleLiveBeat(now: t)
+                let expressionId = resolveActiveExpressionId(time: t, beat: beat)
                 let isRemDreaming = (snap.lifecycle_phase == "RemDreaming"
                     || snap.sleep_stage == "REM"
                     || expressionId == "sleep_dream_float")
+                let isAsleep = (isRemDreaming
+                    || snap.lifecycle_phase == "NremConsolidating"
+                    || snap.sleep_stage == "N1"
+                    || snap.sleep_stage == "N2"
+                    || snap.sleep_stage == "N3")
                 let isActivelyEating = snap.avatar_pose_hint.hasPrefix("eating:")
+                // STRICT AGENCY GATE: ONLY groove/dance when DaFeiYu actually joined Music co-presence!
+                let isGroovingToMusic = client.mediaCompanion.mode == "music"
+                    && beat.isPlaying
+                    && !isAsleep
+                    && !isActivelyEating
+                    && spriteBank.temporaryOverrideId == nil
+                let isWatchingVideo = client.mediaCompanion.mode == "video"
+                    && !isAsleep
+                    && !isActivelyEating
+                    && spriteBank.temporaryOverrideId == nil
                 let profile = isRemDreaming
                     ? "rem_dream"
-                    : (isActivelyEating ? "eating" : spriteBank.motionProfile(for: expressionId))
+                    : (isActivelyEating
+                        ? "eating"
+                        : (isGroovingToMusic
+                            ? "music_groove"
+                            : (isWatchingVideo ? "watching_video" : spriteBank.motionProfile(for: expressionId))))
                 let sprite = spriteBank.sprite(forId: expressionId)
                 let _ = syncDisplayedExpression(expressionId: expressionId)
 
-                let motion = computeRigMotion(profile: profile, time: t, snap: snap)
+                let motion = computeRigMotion(profile: profile, time: t, snap: snap, beat: beat)
 
                 ZStack {
                     // Dedicated REM Dreaming backdrop: soft moonlit dream nebula + floating cloud cushion!
@@ -266,8 +310,8 @@ struct PetAvatarView: View {
                             .overlay(Text("大肥鱼").foregroundStyle(.white).bold())
                     }
 
-                    // Crisp 60Hz Vector Particle Layer tailored to all 11 motion profiles + live cardiac/sleep signals!
-                    AmbientParticleCanvas(profile: profile, time: t, size: petSize, snap: snap)
+                    // Crisp 60Hz Vector Particle Layer tailored to all 11 motion profiles + live cardiac/sleep/music signals!
+                    AmbientParticleCanvas(profile: profile, time: t, size: petSize, snap: snap, beat: beat)
                         .frame(width: petSize, height: petSize)
                         .allowsHitTesting(false)
                 }
@@ -294,7 +338,7 @@ struct PetAvatarView: View {
         .contentShape(Rectangle())
     }
 
-    private func resolveActiveExpressionId(time t: TimeInterval) -> String {
+    private func resolveActiveExpressionId(time t: TimeInterval, beat: LiveAudioBeatSample) -> String {
         // 1. Explicit user preview override (from Settings gallery or Right-Click menu)
         if let forced = spriteBank.temporaryOverrideId, !forced.isEmpty {
             return spriteBank.resolveExpressionId(from: forced, isSurfing: false)
@@ -338,6 +382,25 @@ struct PetAvatarView: View {
             if !(genericMask && (isDrowsy || isFatigued || isDiscomfort)) {
                 return spriteBank.resolveExpressionId(from: liveMood, isSurfing: false)
             }
+        }
+        // 3.5. AUTHORITATIVE MUSIC / VIDEO CO-PRESENCE POSES (ONLY when DaFeiYu decided to join or host invited!)
+        if client.mediaCompanion.mode == "music" && beat.isPlaying && client.liveReactionMood == nil {
+            let musicSlot = max(0, beat.beatIndex / 16)
+            if isDrowsy && snap.sleep_drive >= 0.78 {
+                return spriteBank.resolveExpressionId(from: "play_headphones", isSurfing: false)
+            }
+            if beat.bpm >= 104.0 || beat.bass >= 0.30 {
+                let pick = Self.musicDanceVariety[musicSlot % Self.musicDanceVariety.count]
+                return spriteBank.resolveExpressionId(from: pick, isSurfing: false)
+            } else {
+                let pick = Self.musicChillVariety[musicSlot % Self.musicChillVariety.count]
+                return spriteBank.resolveExpressionId(from: pick, isSurfing: false)
+            }
+        }
+        if client.mediaCompanion.mode == "video" && client.liveReactionMood == nil {
+            let watchSlot = localState.currentIdlePoseSlot(now: t, cadenceSecs: 36.0)
+            let pick = Self.watchVideoVariety[watchSlot % Self.watchVideoVariety.count]
+            return spriteBank.resolveExpressionId(from: pick, isSurfing: false)
         }
         // 4. Active background headless browser surfing (only while actively browsing right now!)
         if client.surfing.active {
@@ -539,7 +602,7 @@ struct PetAvatarView: View {
         return (tempo, amp, breathHz)
     }
 
-    private func computeRigMotion(profile: String, time t: TimeInterval, snap: ModulatorSnapshot) -> RigMotion {
+    private func computeRigMotion(profile: String, time t: TimeInterval, snap: ModulatorSnapshot, beat: LiveAudioBeatSample) -> RigMotion {
         // Damped spring hop from recent click or expression switch
         let dtImpulse = max(0.0, t - localState.impulseStartTime)
         var impulseHop: Double = 0.0
@@ -569,6 +632,33 @@ struct PetAvatarView: View {
         var glowR: CGFloat = 6
 
         switch profile {
+        case "music_groove":
+            // Real 60Hz beat-locked dance physics driven by live macOS system audio FFT & bass drum onsets!
+            let sleepyScale = (snap.sleep_drive >= 0.78) ? 0.55 : 1.0
+            let pulse = beat.beatPulse * sleepyScale
+            let grooveDir: Double = (beat.beatIndex % 2 == 0) ? 1.0 : -1.0
+            let tempoHz = max(0.8, min(3.0, (beat.bpm > 55 ? beat.bpm : 108.0) / 60.0))
+            let grooveSway = sin(t * tempoHz * .pi)
+            breathY = respSin * 0.016 + pulse * 0.056 + beat.bass * 0.018 * sleepyScale
+            tilt = grooveSway * (3.8 * sleepyScale) + grooveDir * pulse * 5.2
+            ox = grooveSway * (2.6 * sleepyScale)
+            oy = -(pulse * 10.5 + abs(grooveSway) * 2.4 * sleepyScale)
+            let discoBlend = min(1.0, beat.bass * 1.4 + pulse * 0.6)
+            glow = (beat.bpm >= 106.0
+                ? Color(red: 0.42 + 0.50 * discoBlend, green: 0.66 - 0.18 * discoBlend, blue: 1.0)
+                : Color.cyan)
+                .opacity(0.24 + 0.22 * pulse)
+            glowR = CGFloat(9.0 + pulse * 9.0)
+
+        case "watching_video":
+            // Cozy video-watching posture: soft lean-in sway + gentle amused hop on dialogue/audio climax!
+            let reactPop = min(1.0, beat.energy * 1.1)
+            breathY = respSin * 0.020 + reactPop * 0.014
+            tilt = sin(u * 0.95) * 2.1 + 1.2
+            oy = -(abs(sin(u * 1.1)) * 2.0 + beat.beatPulse * 2.2)
+            glow = Color(red: 0.42, green: 0.76, blue: 1.0).opacity(0.22 + 0.12 * reactPop)
+            glowR = CGFloat(9.0 + reactPop * 4.0)
+
         case "eating":
             // Adorable rhythmic munching & sipping animation: joyful chewing squash-stretch + happy head sway + warm golden glow!
             let chomp = sin(u * 4.8)
@@ -706,6 +796,7 @@ private struct AmbientParticleCanvas: View {
     let time: TimeInterval
     let size: CGFloat
     let snap: ModulatorSnapshot
+    let beat: LiveAudioBeatSample
 
     var body: some View {
         Canvas { ctx, canvasSize in
@@ -713,6 +804,50 @@ private struct AmbientParticleCanvas: View {
             let h = canvasSize.height
 
             switch profile {
+            case "music_groove":
+                // Real-time beat-pulsing floating musical notes (`♪`, `♫`, `♬`, `🎵`)!
+                let noteGlyphs = ["♪", "♫", "♬", "♪", "♫"]
+                let noteColors: [Color] = [
+                    Color(red: 0.35, green: 0.84, blue: 1.0),
+                    Color(red: 1.0, green: 0.46, blue: 0.76),
+                    Color(red: 0.72, green: 0.56, blue: 1.0),
+                    Color(red: 1.0, green: 0.82, blue: 0.30),
+                    Color(red: 0.40, green: 0.94, blue: 0.78)
+                ]
+                let driftRate = max(0.55, min(1.25, (beat.bpm > 55 ? beat.bpm : 108.0) / 140.0))
+                for i in 0..<5 {
+                    let phase = (time * driftRate + Double(i) * 0.20).truncatingRemainder(dividingBy: 1.0)
+                    let alpha = sin(phase * .pi) * (0.72 + 0.28 * beat.beatPulse)
+                    let side: CGFloat = (i % 2 == 0) ? 0.18 : 0.82
+                    let x = w * side + CGFloat(sin(phase * 5.2 + Double(i) * 1.4) * (8.0 + beat.beatPulse * 4.0))
+                    let y = h * 0.42 - CGFloat(phase * 52.0)
+                    let fontSize = 10.5 + phase * 4.5 + beat.beatPulse * 4.2
+                    let note = Text(noteGlyphs[i])
+                        .font(.system(size: fontSize, weight: .bold, design: .rounded))
+                        .foregroundColor(noteColors[i].opacity(alpha))
+                    ctx.draw(note, at: CGPoint(x: x, y: y))
+                }
+
+            case "watching_video":
+                // Subtle cozy watch-together aura (`🍿`, `✦`, `🎬`) drifting slowly
+                let glyphs = ["🍿", "✦", "🎬"]
+                let cols: [Color] = [
+                    Color(red: 1.0, green: 0.80, blue: 0.34),
+                    Color(red: 0.45, green: 0.85, blue: 1.0),
+                    Color(red: 0.86, green: 0.66, blue: 1.0)
+                ]
+                for i in 0..<3 {
+                    let phase = (time * 0.42 + Double(i) * 0.33).truncatingRemainder(dividingBy: 1.0)
+                    let alpha = sin(phase * .pi) * 0.76
+                    let side: CGFloat = (i % 2 == 0) ? 0.19 : 0.81
+                    let x = w * side + CGFloat(sin(phase * 3.8 + Double(i)) * 6.0)
+                    let y = h * 0.40 - CGFloat(phase * 40.0)
+                    let g = Text(glyphs[i])
+                        .font(.system(size: 9.5 + phase * 3.5, weight: .bold))
+                        .foregroundColor(cols[i].opacity(alpha))
+                    ctx.draw(g, at: CGPoint(x: x, y: y))
+                }
+
             case "sleep", "nod":
                 let driftSpeed = snap.sleep_stage == "N3" ? 0.30 : 0.44
                 for i in 0..<3 {

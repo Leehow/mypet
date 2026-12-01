@@ -71,6 +71,11 @@ final class DesktopPerceptionManager {
 
     private func sampleDesktop(forceL1: Bool) {
         guard let client = client, client.connected else { return }
+        // Upstream Privacy Hard-Gate: when host enabled Privacy Pause ("闭眼捂耳"),
+        // perform ZERO window capture, ZERO OCR, and ZERO AX inspection!
+        if PrivacyFirewall.isUpstreamPaused() {
+            return
+        }
         let anyInput = CGEventType(rawValue: ~0) ?? .mouseMoved
         let idleSecs = UInt64(max(0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)))
 
@@ -156,11 +161,11 @@ final class DesktopPerceptionManager {
         let baseSnippet = parts.joined(separator: " | ")
 
         // L1 Multi-Window Local Apple Neural Engine Vision OCR (zh-Hans + en-US):
-        // Runs every 9s (or on app switch) when Screen Recording is granted — reads BOTH active window
-        // AND the largest side-by-side visible workspace window (e.g. PowerPoint slides)!
-        // Skip heavy Vision OCR once host has been idle >= 45s (saves battery & CPU while away!)
-        let ocrIntervalElapsed = Date().timeIntervalSince(lastL1ProbeTime) > 9.0
-        let shouldRunL1Ocr = screenGranted && !ocrInFlight && idleSecs < 45 && (forceL1 || ocrIntervalElapsed)
+        // Event-driven attention cadence: triggers on app/window switch OR every 24s while active
+        // (cuts unnecessary background Neural Engine wakeups by >60% while keeping full fidelity!).
+        let windowSignatureChanged = !lastDigestSignature.hasPrefix("\(bundleId)|\(title)|")
+        let ocrIntervalElapsed = Date().timeIntervalSince(lastL1ProbeTime) > 24.0
+        let shouldRunL1Ocr = screenGranted && !ocrInFlight && idleSecs < 45 && (forceL1 || windowSignatureChanged || ocrIntervalElapsed)
 
         if shouldRunL1Ocr {
             lastL1ProbeTime = Date()
@@ -368,22 +373,23 @@ final class DesktopPerceptionManager {
         AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleObj)
         let title = (titleObj as? String) ?? ""
 
-        // Shallow breadth-first extraction of readable AXValue/AXTitle text (max 30 nodes)
+        // Shallow breadth-first extraction of readable AXValue/AXTitle text (max 45 nodes, 650 chars
+        // so IDE file names & Terminal compiler errors reach L3 behavioral trajectory cleanly!)
         var snippets: [String] = []
         var queue: [AXUIElement] = [win]
         var visited = 0
-        while !queue.isEmpty && visited < 30 && snippets.joined(separator: " ").count < 400 {
+        while !queue.isEmpty && visited < 45 && snippets.joined(separator: " ").count < 650 {
             let cur = queue.removeFirst()
             visited += 1
             var valObj: CFTypeRef?
             if AXUIElementCopyAttributeValue(cur, kAXValueAttribute as CFString, &valObj) == .success,
                let s = valObj as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                snippets.append(String(s.prefix(120)))
+                snippets.append(String(s.prefix(160)))
             }
             var childrenObj: CFTypeRef?
             if AXUIElementCopyAttributeValue(cur, kAXChildrenAttribute as CFString, &childrenObj) == .success,
                let children = childrenObj as? [AXUIElement] {
-                queue.append(contentsOf: children.prefix(8))
+                queue.append(contentsOf: children.prefix(10))
             }
         }
         return (title, snippets.joined(separator: " | "))

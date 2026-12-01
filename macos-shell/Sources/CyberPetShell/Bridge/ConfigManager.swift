@@ -13,19 +13,23 @@ struct ShellPrefs: Codable {
     var activeSkin: String = "deepseek"
     /// Automatically launch 大肥鱼 when logging into macOS (default ON)
     var launchAtLogin: Bool = true
+    /// Listen to macOS system audio (ScreenCaptureKit, excludes own TTS, never uses mic) to dance on beat!
+    var musicListeningEnabled: Bool = true
 
     init(
         onboardingCompleted: Bool = false,
         petSize: Double = 210.0,
         bubbleAutoHideSecs: Double = 10.0,
         activeSkin: String = "deepseek",
-        launchAtLogin: Bool = true
+        launchAtLogin: Bool = true,
+        musicListeningEnabled: Bool = true
     ) {
         self.onboardingCompleted = onboardingCompleted
         self.petSize = petSize
         self.bubbleAutoHideSecs = bubbleAutoHideSecs
         self.activeSkin = activeSkin
         self.launchAtLogin = launchAtLogin
+        self.musicListeningEnabled = musicListeningEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -35,6 +39,7 @@ struct ShellPrefs: Codable {
         self.bubbleAutoHideSecs = try c.decodeIfPresent(Double.self, forKey: .bubbleAutoHideSecs) ?? 10.0
         self.activeSkin = try c.decodeIfPresent(String.self, forKey: .activeSkin) ?? "deepseek"
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
+        self.musicListeningEnabled = try c.decodeIfPresent(Bool.self, forKey: .musicListeningEnabled) ?? true
     }
 }
 
@@ -90,6 +95,7 @@ final class ConfigManager: ObservableObject {
     @Published var bubbleAutoHideSecs: Double = 10.0
     @Published var activeSkin: String = "deepseek"
     @Published var launchAtLogin: Bool = true
+    @Published var musicListeningEnabled: Bool = true
     @Published var launchAtLoginActive: Bool = false
     @Published var launchAtLoginHint: String = "登录 macOS 时自动打开大肥鱼"
 
@@ -364,6 +370,7 @@ final class ConfigManager: ObservableObject {
             self.bubbleAutoHideSecs = max(0, min(60, prefs.bubbleAutoHideSecs))
             self.activeSkin = prefs.activeSkin.isEmpty ? "deepseek" : prefs.activeSkin
             self.launchAtLogin = prefs.launchAtLogin
+            self.musicListeningEnabled = prefs.musicListeningEnabled
         }
 
         guard let raw = try? String(contentsOfFile: configPath, encoding: .utf8) else {
@@ -379,7 +386,8 @@ final class ConfigManager: ObservableObject {
             petSize: petSize,
             bubbleAutoHideSecs: bubbleAutoHideSecs,
             activeSkin: activeSkin,
-            launchAtLogin: launchAtLogin
+            launchAtLogin: launchAtLogin,
+            musicListeningEnabled: musicListeningEnabled
         )
         if let pData = try? JSONEncoder().encode(prefs) {
             try? pData.write(to: URL(fileURLWithPath: prefsPath))

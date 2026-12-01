@@ -17,8 +17,10 @@ let package = Package(
                 .copy("Resources")
             ],
             linkerSettings: [
+                .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreMedia"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Vision"),
                 .linkedFramework("ScreenCaptureKit"),

@@ -39,6 +39,43 @@ struct CyberPetShellApp: App {
             Button(appDelegate.config.ttsEnabled ? "🔊 语音播报：已开启 (点击静音)" : "🔇 语音播报：已关闭 (点击开启)") {
                 appDelegate.toggleTtsEnabled()
             }
+            Menu(appDelegate.mediaMenuTitle()) {
+                Text("当前状态：\(appDelegate.mediaStateSummary())")
+                Divider()
+                Button("🎵 邀请一起听歌") {
+                    appDelegate.inviteMusicCompanion()
+                }
+                Button("🍿 邀请一起看视频") {
+                    appDelegate.inviteVideoCompanion()
+                }
+                if appDelegate.client.mediaCompanion.isActive {
+                    Button("⏹ 结束当前一起听/看") {
+                        appDelegate.leaveMediaCompanion()
+                    }
+                }
+                Divider()
+                Button(appDelegate.config.musicListeningEnabled ? "👂 被动系统音频感知：\(appDelegate.audioListener.statusHint) (点击关闭)" : "👂 被动系统音频感知：已关闭 (点击开启)") {
+                    appDelegate.toggleMusicListening()
+                }
+            }
+            Menu(appDelegate.client.situationState.isPrivacyPaused ? "🙈 隐私暂停：已闭眼捂耳" : "🛡️ 隐私管理（闭眼捂耳）") {
+                if appDelegate.client.situationState.isPrivacyPaused {
+                    Button("👀 立即恢复桌面与听觉感知") {
+                        appDelegate.client.setPrivacyPause(paused: false, clearCache: false)
+                    }
+                } else {
+                    Button("🙈 隐私暂停 30 分钟（闭眼捂耳）") {
+                        appDelegate.client.setPrivacyPause(paused: true, durationSecs: 1800, clearCache: true)
+                    }
+                    Button("🙈 隐私暂停（直到手动恢复）") {
+                        appDelegate.client.setPrivacyPause(paused: true, durationSecs: nil, clearCache: true)
+                    }
+                }
+                Divider()
+                Button("🧹 清空临时视频帧与情景轨迹缓存") {
+                    appDelegate.client.setPrivacyPause(paused: appDelegate.client.situationState.isPrivacyPaused, durationSecs: nil, clearCache: true)
+                }
+            }
             Divider()
             Button("🌐 让大肥鱼无头浏览器静默冲浪") {
                 appDelegate.spriteBank.triggerTemporaryEmotion(.surfing_idle, durationSecs: 8.0)
@@ -81,6 +118,7 @@ struct CyberPetShellApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let config = ConfigManager()
     let client = StemUdsClient()
+    let audioListener = SystemAudioListener()
     lazy var ttsManager = TtsVoiceManager(petHome: config.petHome)
     lazy var spriteBank = SpriteBank(
         customSpritesDir: config.customSpritesDir,
@@ -94,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var endocrineWindow: NSWindow?
     private var shopWindow: NSWindow?
     private var perception: DesktopPerceptionManager?
+    private var watchTogether: WatchTogetherManager?
     private var ghostOverlay: GhostCursorOverlayController?
     private var cancellables = Set<AnyCancellable>()
     private let expansionStore = BubbleExpansionStore()
@@ -126,6 +165,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let perceptionMgr = DesktopPerceptionManager(client: client)
         perceptionMgr.start()
         self.perception = perceptionMgr
+
+        audioListener.attach(client: client)
+        if config.musicListeningEnabled {
+            audioListener.start()
+        }
+        self.watchTogether = WatchTogetherManager(
+            client: client,
+            audioListener: audioListener,
+            petHome: URL(fileURLWithPath: config.petHome)
+        )
 
         let ghost = GhostCursorOverlayController(client: client)
         self.ghostOverlay = ghost
@@ -245,6 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             config: config,
             spriteBank: spriteBank,
             ttsManager: ttsManager,
+            audioListener: audioListener,
             expansion: expansionStore,
             bubbleLocalState: bubbleLocalState,
             avatarLocalState: avatarLocalState,
@@ -374,10 +424,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pasteMonitor = nil
         }
         perception?.stop()
+        watchTogether?.stop()
         ttsManager.stopSpeaking()
         ghostOverlay?.hideOverlay()
         client.stop()
+        audioListener.stop()
         daemon.shutdownIfManaged()
+    }
+
+    func mediaMenuTitle() -> String {
+        switch client.mediaCompanion.mode {
+        case "music": return "🎧 听歌共赏中（点击管理）"
+        case "video": return "🍿 看视频共赏中（点击管理）"
+        default: return "🎧 听歌 / 🍿 看视频共赏"
+        }
+    }
+
+    func mediaStateSummary() -> String {
+        let m = client.mediaCompanion
+        switch m.mode {
+        case "music":
+            let who = m.invitedByHost ? "主人邀请" : "自主加入"
+            return "共同听歌 (\(who)) · \(m.title ?? audioListener.statusHint)"
+        case "video":
+            let who = m.invitedByHost ? "主人邀请" : "自主加入"
+            return "一起看视频 (\(who)) · \(m.title ?? "视频窗口")"
+        default:
+            return "未加入（大肥鱼可自主决定，或等你邀请）"
+        }
+    }
+
+    func inviteMusicCompanion() {
+        if !config.musicListeningEnabled {
+            config.musicListeningEnabled = true
+            config.saveShellPrefsOnly()
+            audioListener.start()
+        }
+        client.setMediaCompanion(
+            mode: "music",
+            targetApp: audioListener.currentSourceApp.isEmpty ? nil : audioListener.currentSourceApp,
+            title: audioListener.currentTrackTitle.isEmpty ? nil : audioListener.currentTrackTitle,
+            invited: true
+        )
+    }
+
+    func inviteVideoCompanion() {
+        if !config.musicListeningEnabled {
+            config.musicListeningEnabled = true
+            config.saveShellPrefsOnly()
+            audioListener.start()
+        }
+        client.setMediaCompanion(
+            mode: "video",
+            targetApp: audioListener.currentSourceApp.isEmpty ? nil : audioListener.currentSourceApp,
+            title: audioListener.currentTrackTitle.isEmpty ? nil : audioListener.currentTrackTitle,
+            invited: true
+        )
+    }
+
+    func leaveMediaCompanion() {
+        client.setMediaCompanion(mode: "off", invited: false)
+    }
+
+    func toggleMusicListening() {
+        config.musicListeningEnabled.toggle()
+        config.saveShellPrefsOnly()
+        if config.musicListeningEnabled {
+            audioListener.start()
+            client.showSideToast("👂 已开启被动音频感知（大肥鱼会自己决定要不要来听/看，或等你邀请~）")
+        } else {
+            client.setMediaCompanion(mode: "off", invited: false)
+            audioListener.stop()
+            client.showSideToast("👂 已关闭系统音频感知")
+        }
     }
 
     func toggleTtsEnabled() {
@@ -598,6 +717,7 @@ private struct PetFloatingStageView: View {
     @ObservedObject var config: ConfigManager
     @ObservedObject var spriteBank: SpriteBank
     @ObservedObject var ttsManager: TtsVoiceManager
+    @ObservedObject var audioListener: SystemAudioListener
     @ObservedObject var expansion: BubbleExpansionStore
     @ObservedObject var bubbleLocalState: EmotionBubbleLocalState
     @ObservedObject var avatarLocalState: PetAvatarLocalState
@@ -698,6 +818,7 @@ private struct PetFloatingStageView: View {
                     client: client,
                     config: config,
                     spriteBank: spriteBank,
+                    audioListener: audioListener,
                     isExpanded: $expansion.isExpanded,
                     localState: avatarLocalState,
                     onDragWindowDelta: onMoveWindow,

@@ -33,6 +33,10 @@ final class StemUdsClient: ObservableObject {
     @Published var ghostCursor: GhostCursorState = GhostCursorState()
     @Published var lastNotice: String?
     @Published var remoteStatus: RemoteStatusState = RemoteStatusState()
+    /// Authoritative Music / Video co-presence state owned by BrainEngine ("off" | "music" | "video")
+    @Published var mediaCompanion: MediaCompanionState = MediaCompanionState()
+    /// L4 Persistent Situation Cognition & Attention Gate telemetry
+    @Published var situationState: SituationState = SituationState()
     /// Live conversational facial expression pushed by BrainEngine / Jev (e.g., grumpy_tired when teased!)
     @Published var liveReactionMood: String?
     /// True when the user clicked the floating bubble to pin it open past the auto-hide timer
@@ -366,6 +370,98 @@ final class StemUdsClient: ObservableObject {
         ])
     }
 
+    func sendAudioListening(
+        playing: Bool,
+        sourceApp: String,
+        trackTitle: String,
+        bpm: Double,
+        energy: Double,
+        bass: Double,
+        mid: Double,
+        treble: Double,
+        vibeLabel: String,
+        isVideoContext: Bool = false,
+        lyricsSnippet: String = ""
+    ) {
+        sendEnvelope(message: [
+            "type": "organism_event",
+            "event": [
+                "event_type": "audio_listening",
+                "playing": playing,
+                "source_app": sourceApp,
+                "track_title": trackTitle,
+                "bpm": bpm,
+                "energy": energy,
+                "bass_energy": bass,
+                "mid_energy": mid,
+                "treble_energy": treble,
+                "vibe_label": vibeLabel,
+                "is_video_context": isVideoContext,
+                "lyrics_snippet": lyricsSnippet
+            ]
+        ])
+    }
+
+    func sendVideoFrameDigest(
+        sourceApp: String,
+        windowTitle: String,
+        framePath: String?,
+        transcriptChunk: String,
+        sceneChangeScore: Double,
+        audioSpike: Double,
+        isMusicLyrics: Bool = false
+    ) {
+        var event: [String: Any] = [
+            "event_type": "video_frame_digest",
+            "source_app": sourceApp,
+            "window_title": windowTitle,
+            "transcript_chunk": transcriptChunk,
+            "scene_change_score": sceneChangeScore,
+            "audio_spike": audioSpike,
+            "is_music_lyrics": isMusicLyrics
+        ]
+        if let fp = framePath {
+            event["frame_path"] = fp
+        }
+        sendEnvelope(message: [
+            "type": "organism_event",
+            "event": event
+        ])
+    }
+
+    func setMediaCompanion(mode: String, targetApp: String? = nil, title: String? = nil, invited: Bool = true) {
+        var payload: [String: Any] = [
+            "action": "set_media_companion",
+            "mode": mode,
+            "invited": invited
+        ]
+        if let app = targetApp, !app.isEmpty { payload["target_app"] = app }
+        if let t = title, !t.isEmpty { payload["source_title"] = t }
+        sendCommand(payload)
+    }
+
+    func setPrivacyPause(paused: Bool, durationSecs: UInt64? = nil, clearCache: Bool = false) {
+        if paused {
+            let until: UInt64 = (durationSecs ?? 0) > 0
+                ? UInt64(max(0, Date().timeIntervalSince1970)) + (durationSecs ?? 0)
+                : UInt64.max
+            PrivacyFirewall.setUpstreamPausedUntil(until)
+        } else {
+            PrivacyFirewall.setUpstreamPausedUntil(nil)
+        }
+        var payload: [String: Any] = [
+            "action": "set_privacy_pause",
+            "paused": paused,
+            "clear_cache": clearCache
+        ]
+        if let d = durationSecs { payload["duration_secs"] = d }
+        sendCommand(payload)
+    }
+
+    func querySituationState() {
+        sendCommand(["action": "query_situation_state"])
+    }
+
     func sendCommand(_ commandPayload: [String: Any]) {
         sendEnvelope(message: [
             "type": "organism_event",
@@ -474,6 +570,7 @@ final class StemUdsClient: ObservableObject {
                     "client_name": "macos-shell",
                     "version": "0.2.0"
                 ])
+                self.querySituationState()
             }
 
             while running {
@@ -652,6 +749,35 @@ final class StemUdsClient: ObservableObject {
                     pairUrl: msg["pair_url"] as? String,
                     relay: msg["relay"] as? String ?? "https://remote.deepwood.cn",
                     error: msg["error"] as? String
+                )
+
+            case "media_companion_status":
+                let expNum = msg["expires_at_unix"] as? NSNumber
+                self.mediaCompanion = MediaCompanionState(
+                    mode: msg["mode"] as? String ?? "off",
+                    invitedByHost: msg["invited_by_host"] as? Bool ?? false,
+                    targetApp: msg["target_app"] as? String,
+                    title: msg["title"] as? String,
+                    reason: msg["reason"] as? String ?? "",
+                    expiresAtUnix: expNum?.uint64Value
+                )
+
+            case "situation_status":
+                let pausedNum = msg["privacy_paused_until"] as? NSNumber
+                let pausedUntil = pausedNum?.uint64Value
+                PrivacyFirewall.setUpstreamPausedUntil(pausedUntil)
+                self.situationState = SituationState(
+                    currentActivity: msg["current_activity"] as? String ?? "",
+                    inferredGoal: msg["inferred_goal"] as? String ?? "",
+                    completedSteps: msg["completed_steps"] as? [String] ?? [],
+                    activeBlockers: msg["active_blockers"] as? [String] ?? [],
+                    confidence: (msg["confidence"] as? NSNumber)?.doubleValue ?? 0.0,
+                    flowDepth: (msg["flow_depth"] as? NSNumber)?.doubleValue ?? 0.0,
+                    interruptibility: (msg["interruptibility"] as? NSNumber)?.doubleValue ?? 0.55,
+                    attentionBudgetUsedHour: (msg["attention_budget_used_hour"] as? NSNumber)?.intValue ?? 0,
+                    attentionBudgetLimitHour: (msg["attention_budget_limit_hour"] as? NSNumber)?.intValue ?? 8,
+                    privacyPausedUntil: pausedUntil,
+                    updatedUnix: (msg["updated_unix"] as? NSNumber)?.uint64Value ?? 0
                 )
 
             default:

@@ -564,3 +564,36 @@ struct RemoteStatusState: Equatable {
     var relay: String = "https://remote.deepwood.cn"
     var error: String? = nil
 }
+
+/// Authoritative Music / Video co-presence mode owned by DaFeiYu's brain ("off" | "music" | "video").
+struct MediaCompanionState: Equatable {
+    var mode: String = "off"
+    var invitedByHost: Bool = false
+    var targetApp: String? = nil
+    var title: String? = nil
+    var reason: String = "安静待机中"
+    var expiresAtUnix: UInt64? = nil
+
+    var isActive: Bool { mode == "music" || mode == "video" }
+}
+
+/// L4 Persistent Cognitive Situation State & Attention Gate telemetry pushed from Rust BrainEngine.
+struct SituationState: Equatable {
+    var currentActivity: String = ""
+    var inferredGoal: String = ""
+    var completedSteps: [String] = []
+    var activeBlockers: [String] = []
+    var confidence: Double = 0.0
+    var flowDepth: Double = 0.0
+    var interruptibility: Double = 0.55
+    var attentionBudgetUsedHour: Int = 0
+    var attentionBudgetLimitHour: Int = 8
+    var privacyPausedUntil: UInt64? = nil
+    var updatedUnix: UInt64 = 0
+
+    var isPrivacyPaused: Bool {
+        guard let until = privacyPausedUntil else { return false }
+        if until == UInt64.max { return true }
+        return UInt64(max(0, Date().timeIntervalSince1970)) < until
+    }
+}

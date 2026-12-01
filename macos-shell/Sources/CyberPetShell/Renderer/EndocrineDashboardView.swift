@@ -264,6 +264,7 @@ struct EndocrineDashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headerBanner(snap: snap, liveDay: liveDay, displayDay: displayDay, phaseInfo: phaseInfo)
+                situationAndMediaCard()
                 cardiacAutonomicCard(snap: snap, liveDay: liveDay, displayDay: displayDay)
                 sleepArchitectureCard(snap: snap, displayDay: displayDay)
                 menstrualHpgChartCard(snap: snap, liveDay: liveDay, displayDay: displayDay, displayHpg: displayHpg)
@@ -402,6 +403,153 @@ struct EndocrineDashboardView: View {
                     client.sendCommand(["action": "set_circadian_hour", "hour": NSNull()])
                 }
                 Spacer()
+            }
+        }
+        .padding(14)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Card 0: L4 Situation Cognition, Attention Token Budget, Media Agency & Privacy Gate
+
+    private func situationAndMediaCard() -> some View {
+        let sit = client.situationState
+        let media = client.mediaCompanion
+        let confPct = Int((sit.confidence * 100.0).rounded())
+        let flowPct = Int((sit.flowDepth * 100.0).rounded())
+        let intrPct = Int((sit.interruptibility * 100.0).rounded())
+        let confColor: Color = sit.confidence >= 0.72
+            ? Color(red: 0.14, green: 0.72, blue: 0.45)
+            : (sit.confidence >= 0.45 ? Color(red: 0.94, green: 0.62, blue: 0.14) : .secondary)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("L4 持续情景认知 · 注意力门控与音视频共赏", systemImage: "brain.head.profile")
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                Spacer()
+                if sit.isPrivacyPaused {
+                    Text("🙈 隐私暂停中")
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("注意力预算 \(sit.attentionBudgetUsedHour)/\(sit.attentionBudgetLimitHour) 次/小时")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            if sit.isPrivacyPaused {
+                Text("当前已开启上游隐私硬闸门（闭眼捂耳）：所有窗口 OCR、视频关键帧、系统音频转写和情景推理均已暂停。")
+                    .font(.system(size: 11.5, design: .rounded))
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("当前在做什么:")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 82, alignment: .leading)
+                        Text(sit.currentActivity.isEmpty ? "正在建立桌面轨迹观察…" : sit.currentActivity)
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !sit.inferredGoal.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("推断目标:")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 82, alignment: .leading)
+                            Text(sit.inferredGoal)
+                                .font(.system(size: 11.5, design: .rounded))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if !sit.completedSteps.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("近期推进:")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 82, alignment: .leading)
+                            Text(sit.completedSteps.joined(separator: " · "))
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if !sit.activeBlockers.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("观察到卡点:")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .frame(width: 82, alignment: .leading)
+                            Text(sit.activeBlockers.joined(separator: "；"))
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                HStack(spacing: 12) {
+                    Text("判断把握度: \(confPct)%")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(confColor)
+                    Text("主人心流深度: \(flowPct)%")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                    Text("适合搭话度: \(intrPct)%")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                let mediaLabel: String = {
+                    switch media.mode {
+                    case "music": return "🎧 听歌共赏中 (\(media.invitedByHost ? "邀请" : "自主"))"
+                    case "video": return "🍿 看视频共赏中 (\(media.invitedByHost ? "邀请" : "自主"))"
+                    default: return "👂 音视频共赏：未加入（自主决定中）"
+                    }
+                }()
+                Text(mediaLabel)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                Spacer()
+                actionChip("🎵 一起听歌", active: media.mode == "music", color: Color(red: 0.20, green: 0.62, blue: 0.96)) {
+                    client.setMediaCompanion(mode: "music", invited: true)
+                }
+                actionChip("🍿 一起看视频", active: media.mode == "video", color: Color(red: 0.62, green: 0.42, blue: 0.96)) {
+                    client.setMediaCompanion(mode: "video", invited: true)
+                }
+                if media.isActive {
+                    actionChip("⏹ 退出", active: false, color: .secondary) {
+                        client.setMediaCompanion(mode: "off", invited: false)
+                    }
+                }
+                if sit.isPrivacyPaused {
+                    actionChip("👀 恢复感知", active: true, color: Color(red: 0.14, green: 0.72, blue: 0.45)) {
+                        client.setPrivacyPause(paused: false, clearCache: false)
+                    }
+                } else {
+                    actionChip("🙈 隐私暂停30分", active: false, color: .orange) {
+                        client.setPrivacyPause(paused: true, durationSecs: 1800, clearCache: true)
+                    }
+                }
             }
         }
         .padding(14)
