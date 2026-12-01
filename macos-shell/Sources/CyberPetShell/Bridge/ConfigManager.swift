@@ -15,6 +15,8 @@ struct ShellPrefs: Codable {
     var launchAtLogin: Bool = true
     /// Listen to macOS system audio (ScreenCaptureKit, excludes own TTS, never uses mic) to dance on beat!
     var musicListeningEnabled: Bool = true
+    /// Seconds between her watch-together remarks (0 = don't comment on her own).
+    var watchCommentaryInterval: Double = 40.0
 
     init(
         onboardingCompleted: Bool = false,
@@ -22,7 +24,8 @@ struct ShellPrefs: Codable {
         bubbleAutoHideSecs: Double = 10.0,
         activeSkin: String = "deepseek",
         launchAtLogin: Bool = true,
-        musicListeningEnabled: Bool = true
+        musicListeningEnabled: Bool = true,
+        watchCommentaryInterval: Double = 40.0
     ) {
         self.onboardingCompleted = onboardingCompleted
         self.petSize = petSize
@@ -30,6 +33,7 @@ struct ShellPrefs: Codable {
         self.activeSkin = activeSkin
         self.launchAtLogin = launchAtLogin
         self.musicListeningEnabled = musicListeningEnabled
+        self.watchCommentaryInterval = watchCommentaryInterval
     }
 
     init(from decoder: Decoder) throws {
@@ -40,6 +44,7 @@ struct ShellPrefs: Codable {
         self.activeSkin = try c.decodeIfPresent(String.self, forKey: .activeSkin) ?? "deepseek"
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
         self.musicListeningEnabled = try c.decodeIfPresent(Bool.self, forKey: .musicListeningEnabled) ?? true
+        self.watchCommentaryInterval = try c.decodeIfPresent(Double.self, forKey: .watchCommentaryInterval) ?? 40.0
     }
 }
 
@@ -96,6 +101,8 @@ final class ConfigManager: ObservableObject {
     @Published var activeSkin: String = "deepseek"
     @Published var launchAtLogin: Bool = true
     @Published var musicListeningEnabled: Bool = true
+    /// Watch-together remark interval in seconds (0 = off). Mirrored to `live/watch_together.json` for the kernel.
+    @Published var watchCommentaryInterval: Double = 40.0
     @Published var launchAtLoginActive: Bool = false
     @Published var launchAtLoginHint: String = "登录 macOS 时自动打开大肥鱼"
 
@@ -371,7 +378,9 @@ final class ConfigManager: ObservableObject {
             self.activeSkin = prefs.activeSkin.isEmpty ? "deepseek" : prefs.activeSkin
             self.launchAtLogin = prefs.launchAtLogin
             self.musicListeningEnabled = prefs.musicListeningEnabled
+            self.watchCommentaryInterval = prefs.watchCommentaryInterval
         }
+        writeWatchTogetherPrefs()
 
         guard let raw = try? String(contentsOfFile: configPath, encoding: .utf8) else {
             return
@@ -387,10 +396,20 @@ final class ConfigManager: ObservableObject {
             bubbleAutoHideSecs: bubbleAutoHideSecs,
             activeSkin: activeSkin,
             launchAtLogin: launchAtLogin,
-            musicListeningEnabled: musicListeningEnabled
+            musicListeningEnabled: musicListeningEnabled,
+            watchCommentaryInterval: watchCommentaryInterval
         )
         if let pData = try? JSONEncoder().encode(prefs) {
             try? pData.write(to: URL(fileURLWithPath: prefsPath))
+        }
+        writeWatchTogetherPrefs()
+    }
+
+    /// The kernel reads this file live (no restart) to pace her watch-together remarks.
+    func writeWatchTogetherPrefs() {
+        let obj: [String: Any] = ["commentary_interval_secs": Int(watchCommentaryInterval.rounded())]
+        if let data = try? JSONSerialization.data(withJSONObject: obj) {
+            try? data.write(to: URL(fileURLWithPath: petHome + "/live/watch_together.json"), options: .atomic)
         }
     }
 

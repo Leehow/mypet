@@ -919,6 +919,13 @@ final class StemUdsClient: ObservableObject {
                 showSideToast(delta, duration: 4.5, dedupeSecs: 25.0)
                 return
             }
+            if provider == "watch_together" {
+                // Her watch-together remark is something she *says*, so voice it like a proactive line.
+                let spoken = delta.replacingOccurrences(of: "🍿", with: "").trimmingCharacters(in: .whitespaces)
+                if !spoken.isEmpty {
+                    onAssistantSpeechReady?(spoken, true)
+                }
+            }
             if provider == "tip_toast" || provider == "sleep_toast" || delta.contains("贝壳币投币") {
                 applyReactionMood(mood, durationSecs: provider == "sleep_toast" ? 18.0 : 12.0, isActivityHint: true)
                 showSideToast(delta, duration: provider == "sleep_toast" ? 4.8 : 3.6)

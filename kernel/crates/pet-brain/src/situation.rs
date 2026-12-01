@@ -84,6 +84,16 @@ pub struct CompletedMediaSession {
     pub vibe_label: String,
 }
 
+/// One finished video (switched away from, or session ended) waiting to be digested into memory.
+#[derive(Clone, Debug)]
+pub struct VideoDigestInput {
+    pub title: String,
+    pub source_app: String,
+    pub duration_secs: u64,
+    pub transcript: Vec<String>,
+    pub comments: Vec<String>,
+}
+
 /// Decision returned when DaFeiYu autonomously joins or naturally exits a media session.
 #[derive(Clone, Debug)]
 pub struct MediaTransitionOutcome {
@@ -273,6 +283,10 @@ pub struct SituationAndMediaEngine {
     pub recent_transcript: VecDeque<(u64, String)>,
     /// Title of the window the latest keyframe came from (to notice video switches).
     pub watched_title: Option<String>,
+    /// Her own remarks while watching the current video (what she found interesting).
+    pub watch_comments: Vec<String>,
+    pub video_segment_started_unix: u64,
+    pub pending_video_digests: Vec<VideoDigestInput>,
     pub session_highlights: Vec<String>,
     pub last_watch_commentary_unix: u64,
     pub watch_frames_dir: PathBuf,
@@ -301,6 +315,9 @@ impl SituationAndMediaEngine {
             recent_keyframes: VecDeque::with_capacity(4),
             recent_transcript: VecDeque::with_capacity(14),
             watched_title: None,
+            watch_comments: Vec::new(),
+            video_segment_started_unix: 0,
+            pending_video_digests: Vec::new(),
             session_highlights: Vec::new(),
             last_watch_commentary_unix: 0,
             watch_frames_dir,
@@ -985,7 +1002,10 @@ impl SituationAndMediaEngine {
             // probe may already have updated) to notice that the host switched videos.
             if frame_path.is_some() {
                 if self.watched_title.as_deref().is_some_and(|t| t != new_title) {
-                    self.forget_previous_video();
+                    self.forget_previous_video(now_unix);
+                }
+                if self.watched_title.is_none() {
+                    self.video_segment_started_unix = now_unix;
                 }
                 self.watched_title = Some(new_title.clone());
             }
@@ -1008,10 +1028,44 @@ impl SituationAndMediaEngine {
 
     /// Host switched to another video: drop the old video's frames and subtitle timeline
     /// so she doesn't keep talking about what was on screen before.
-    fn forget_previous_video(&mut self) {
+    fn forget_previous_video(&mut self, now_unix: u64) {
+        self.stash_video_digest(now_unix);
         self.recent_transcript.clear();
         for (_, p) in self.recent_keyframes.drain(..) {
             let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Queue what was seen/heard/said about the current video for memory digestion.
+    fn stash_video_digest(&mut self, now_unix: u64) {
+        let Some(title) = self.watched_title.clone().or_else(|| self.media_title.clone()) else {
+            return;
+        };
+        let duration = now_unix.saturating_sub(self.video_segment_started_unix);
+        if self.recent_transcript.len() >= 3 || !self.watch_comments.is_empty() {
+            self.pending_video_digests.push(VideoDigestInput {
+                title,
+                source_app: self.media_target_app.clone().unwrap_or_default(),
+                duration_secs: duration,
+                transcript: self.recent_transcript.iter().map(|(_, s)| s.clone()).collect(),
+                comments: std::mem::take(&mut self.watch_comments),
+            });
+        }
+        self.watch_comments.clear();
+        self.video_segment_started_unix = now_unix;
+    }
+
+    pub fn take_pending_video_digests(&mut self) -> Vec<VideoDigestInput> {
+        std::mem::take(&mut self.pending_video_digests)
+    }
+
+    pub fn record_watch_comment(&mut self, text: &str) {
+        self.watch_comments.push(text.chars().take(80).collect());
+        if self.watch_comments.len() > 20 {
+            self.watch_comments.remove(0);
+        }
+        if self.session_highlights.len() < 10 {
+            self.session_highlights.push(format!("她的吐槽：{}", text.chars().take(50).collect::<String>()));
         }
     }
 
@@ -1432,9 +1486,13 @@ impl SituationAndMediaEngine {
                     vibe_label: self.passive_media.vibe_label.clone(),
                 });
             }
+            if prev_mode == MediaCompanionMode::Video {
+                self.stash_video_digest(now_unix);
+            }
             self.wipe_watch_frames();
             self.recent_transcript.clear();
             self.watched_title = None;
+            self.watch_comments.clear();
             self.session_highlights.clear();
             if next_mode == MediaCompanionMode::Off && !suppress_cooldown {
                 // Cooldown 25 minutes after leaving so DaFeiYu never oscillates in and out!

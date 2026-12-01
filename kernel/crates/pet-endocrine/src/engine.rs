@@ -570,7 +570,10 @@ impl EndocrineEngine {
         // - When host leaves Mac idle for >= 15 min (900s), she naturally curls up and falls asleep on her own!
         // - While host stays away, she loops healthy NREM <-> REM dream cycles; when host returns and operates
         //   the Mac for >= 3s, she wakes up naturally & warmly without sleep inertia!
-        let host_idle_secs = self.core.last_user_idle_secs;
+        // Watching / listening together with media actually playing: the host sitting still is
+        // NOT "away", and she is busy watching, so neither boredom nor idle-sleep applies.
+        let co_watching = self.active_media_mode != "off" && now_unix <= self.listening_music_until_unix;
+        let host_idle_secs = if co_watching { 0 } else { self.core.last_user_idle_secs };
         let host_long_idle_drowsy = host_idle_secs >= 480;
         let host_long_idle_sleep = host_idle_secs >= 900 && self.core.eating_secs_remaining <= 0.1;
         if host_long_idle_drowsy && matches!(self.core.lifecycle_phase, LifecyclePhase::ActiveWork | LifecyclePhase::IdleBored) {
@@ -641,6 +644,11 @@ impl EndocrineEngine {
                         self.core.lifecycle_phase = LifecyclePhase::RemDreaming;
                         self.core.sleep_secs_in_phase = 0.0;
                         self.core.resumable_dream_pending = false;
+                    } else if co_watching {
+                        if self.core.lifecycle_phase == LifecyclePhase::IdleBored {
+                            self.core.lifecycle_phase = LifecyclePhase::ActiveWork;
+                        }
+                        self.core.idle_secs = 0.0;
                     } else if self.core.lifecycle_phase == LifecyclePhase::ActiveWork
                         && self.core.idle_secs > 90.0
                     {

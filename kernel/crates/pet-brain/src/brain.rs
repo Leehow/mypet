@@ -8,7 +8,7 @@ use crate::jev::JevClient;
 use crate::llm::{ChatMessage, LlmClient, LlmStreamChunk};
 use crate::nociceptor::MetacognitiveNociceptor;
 use crate::situation::{
-    parse_media_companion_intent, AttentionTriggerPayload, CompletedMediaSession,
+    parse_media_companion_intent, AttentionTriggerPayload, CompletedMediaSession, VideoDigestInput,
     HostSituationModel, MediaCompanionIntent, MediaCompanionMode, MediaTransitionOutcome,
     SituationAndMediaEngine, SituationInferenceJson,
 };
@@ -478,6 +478,7 @@ impl BrainEngine {
         is_music_lyrics: bool,
         now_unix: u64,
     ) {
+        let commentary_interval_secs = self.watch_commentary_interval_secs();
         let should_comment = {
             let Ok(mut eng) = self.situation_engine.write() else {
                 return;
@@ -490,11 +491,14 @@ impl BrainEngine {
                 now_unix,
             );
             let strong_moment = scene_change_score >= 0.28 || audio_spike >= 0.52;
-            let cooldown_ok = now_unix.saturating_sub(eng.last_watch_commentary_unix) >= 95;
+            // Pace set by the host in Settings (live/watch_together.json); 0 = don't comment on her own.
+            let interval = commentary_interval_secs;
+            let elapsed = now_unix.saturating_sub(eng.last_watch_commentary_unix);
+            let cooldown_ok = interval > 0
+                && (elapsed >= interval || (strong_moment && elapsed >= interval * 3 / 5));
             let has_context = !eng.recent_transcript.is_empty() || !eng.recent_keyframes.is_empty();
             if eng.media_mode == MediaCompanionMode::Video
                 && !is_music_lyrics
-                && strong_moment
                 && cooldown_ok
                 && has_context
                 && eng.situation.interruptibility >= 0.35
@@ -514,13 +518,16 @@ impl BrainEngine {
                     .rev()
                     .map(|(_, s)| s.clone())
                     .collect();
-                Some((frames, title, lines))
+                let said = eng.watch_comments.iter().rev().take(5).rev().cloned().collect::<Vec<_>>();
+                Some((frames, title, lines, said))
             } else {
                 None
             }
         };
+        // A video just ended / was switched away from: turn it into memories.
+        self.digest_watched_videos().await;
 
-        let Some((frames, title, lines)) = should_comment else {
+        let Some((frames, title, lines, said)) = should_comment else {
             return;
         };
 
@@ -552,7 +559,8 @@ impl BrainEngine {
             ChatMessage {
                 role: "user".to_string(),
                 content: format!(
-                    "字幕/台词时间线（按时间先后）：{transcript_summary}\n请根据视频主题、台词和画面说一句简短自然的陪看感叹。"
+                    "字幕/台词时间线（按时间先后）：{transcript_summary}\n你刚才已经说过：{}\n请根据视频主题、台词和画面说一句简短自然的陪看感叹，挑视频里真正有意思的点，别重复说过的话。",
+                    if said.is_empty() { "（还没说过）".to_string() } else { said.join(" / ") }
                 ),
             },
         ];
@@ -566,6 +574,9 @@ impl BrainEngine {
             }
             let text = comp.content.trim().to_string();
             if !text.is_empty() && text.chars().count() <= 64 {
+                if let Ok(mut eng) = self.situation_engine.write() {
+                    eng.record_watch_comment(&text);
+                }
                 let _ = self
                     .body
                     .emit(KernelMessage::StreamEvent {
@@ -702,6 +713,126 @@ impl BrainEngine {
         if let Some(session) = &outcome.completed_session {
             let snap = self.blackboard.latest();
             self.record_completed_media_session(session, &snap);
+        }
+        self.digest_watched_videos().await;
+    }
+
+    /// Seconds between watch-together remarks, from `live/watch_together.json` (written by the shell's Settings).
+    fn watch_commentary_interval_secs(&self) -> u64 {
+        let path = self.curiosity.paths().live_dir().join("watch_together.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("commentary_interval_secs").and_then(|x| x.as_u64()))
+            .map(|v| if v == 0 { 0 } else { v.clamp(15, 900) })
+            .unwrap_or(40)
+    }
+
+    /// Turns finished videos into lasting memories: what the video was about, what she found
+    /// interesting, what it suggests about the host's taste, and knowledge worth keeping.
+    async fn digest_watched_videos(&self) {
+        let pending = match self.situation_engine.write() {
+            Ok(mut eng) => eng.take_pending_video_digests(),
+            Err(_) => return,
+        };
+        for v in pending {
+            self.digest_one_watched_video(&v).await;
+        }
+    }
+
+    async fn digest_one_watched_video(&self, v: &VideoDigestInput) {
+        let transcript: String = {
+            let joined = v.transcript.join("\n");
+            let n = joined.chars().count();
+            // Keep the tail if it's very long (most recent context matters most).
+            if n > 3500 { joined.chars().skip(n - 3500).collect() } else { joined }
+        };
+        let comments = if v.comments.is_empty() { "（无）".to_string() } else { v.comments.join(" / ") };
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: format!(
+                    "你是桌宠「{}」，刚陪主人看完一段视频。根据标题、字幕/台词记录和你当时的吐槽，整理成要长期记住的东西。\n                     只依据材料里真实出现的内容，不要编。只输出 JSON：\n                     {{\"summary\":\"这期视频讲了什么（1~2句）\",\"moments\":[\"你觉得有意思/值得回味的点，最多3条\"],\
+                     \"host_preference\":\"从主人选这个视频能看出的兴趣偏好（一句，看不出就空字符串）\",\
+                     \"knowledge\":[{{\"topic\":\"知识点主题（短）\",\"fact\":\"视频里讲到的一条具体知识\"}}]（最多3条，没有就空数组）}}",
+                    self.config.organism.name
+                ),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: format!(
+                    "视频标题：《{}》（来源：{}，一起看了约 {} 分钟）\n字幕/台词记录：\n{}\n你当时的吐槽：{}",
+                    v.title,
+                    if v.source_app.is_empty() { "视频" } else { v.source_app.as_str() },
+                    (v.duration_secs / 60).max(1),
+                    if transcript.is_empty() { "（没有记录到）".to_string() } else { transcript },
+                    comments
+                ),
+            },
+        ];
+        let Ok(Some(comp)) = self
+            .llm
+            .complete_fast_json(&msgs, 600, std::time::Duration::from_secs(25))
+            .await
+        else {
+            return;
+        };
+        let raw = comp.content.trim();
+        let json_str = match (raw.find('{'), raw.rfind('}')) {
+            (Some(a), Some(b)) if b > a => &raw[a..=b],
+            _ => return,
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+            return;
+        };
+        let get_str = |k: &str| val.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let summary = get_str("summary");
+        let moments: Vec<String> = val
+            .get("moments")
+            .and_then(|m| m.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).take(3).collect())
+            .unwrap_or_default();
+        let preference = get_str("host_preference");
+
+        let episode = format!(
+            "[一起看视频] 陪主人看了《{}》：{}{}",
+            v.title,
+            if summary.is_empty() { "（没太看懂讲了什么）" } else { summary.as_str() },
+            if moments.is_empty() { String::new() } else { format!("；我觉得有意思的：{}", moments.join(" / ")) }
+        );
+        let ep_id = self
+            .memory
+            .record_episode_in_realm(&episode, &episode, 0.55, REALM_REAL_EXPERIENCE)
+            .ok();
+
+        if !preference.is_empty() {
+            let subject = format!("主人爱看的视频：{}", v.title.chars().take(30).collect::<String>());
+            let _ = self.memory.upsert_semantic_fact("preference", &subject, &preference, 0.7, ep_id.as_deref());
+        }
+        if let Some(items) = val.get("knowledge").and_then(|k| k.as_array()) {
+            for it in items.iter().take(3) {
+                let topic = it.get("topic").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let fact = it.get("fact").and_then(|x| x.as_str()).unwrap_or("").trim();
+                if topic.is_empty() || fact.is_empty() {
+                    continue;
+                }
+                let content = format!("{fact}（看《{}》时学到）", v.title.chars().take(30).collect::<String>());
+                let _ = self.memory.upsert_semantic_fact("knowledge", topic, &content, 0.6, ep_id.as_deref());
+            }
+        }
+        if !summary.is_empty() {
+            let topic = format!("视频兴趣:{}", v.title.chars().take(24).collect::<String>());
+            let stance = if moments.is_empty() { summary.clone() } else { moments.join("；") };
+            let _ = self.memory.upsert_interest_or_value(
+                &topic,
+                "shared",
+                "interest",
+                &stance,
+                0.6,
+                0.6,
+                Some("一起看视频"),
+                ep_id.as_deref(),
+            );
         }
     }
 

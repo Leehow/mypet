@@ -507,6 +507,22 @@ struct SettingsOnboardingView: View {
                         .disabled(!config.ttsEnabled)
                 }
                 .font(.caption)
+                HStack(spacing: 8) {
+                    Text("🍿 一起看视频时的吐槽频率").font(.caption)
+                    Picker("", selection: $config.watchCommentaryInterval) {
+                        Text("话痨 · 约 20 秒").tag(20.0)
+                        Text("频繁 · 约 40 秒").tag(40.0)
+                        Text("适中 · 约 1.5 分钟").tag(90.0)
+                        Text("偶尔 · 约 3 分钟").tag(180.0)
+                        Text("安静陪看 · 不主动吐槽").tag(0.0)
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 200)
+                    .onChange(of: config.watchCommentaryInterval) { _, _ in
+                        config.saveShellPrefsOnly()
+                    }
+                }
+                Text("陪看吐槽会和「主动搭话」一样用语音念出来。").font(.caption2).foregroundStyle(.secondary)
 
                 Divider()
 
