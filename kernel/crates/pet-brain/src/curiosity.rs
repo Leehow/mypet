@@ -27,19 +27,256 @@ pub struct EpistemicScores {
     pub next_ring: CuriosityRing,
 }
 
-/// Curated high-entropy outside-world feeds deliberately broader than just the host's daily programming work,
-/// ensuring DaFeiYu develops an independent worldview (anti-mirroring / Bowen Differentiation).
-const INDEPENDENT_HIGH_ENTROPY_URLS: &[(&str, &str)] = &[
-    ("https://en.wikipedia.org/wiki/Whale_vocalization", "深海鲸歌与海洋声学"),
-    ("https://en.wikipedia.org/wiki/Affective_neuroscience", "情感神经科学与情绪系统"),
-    ("https://aeon.co/", "Aeon 哲学、心理学与科学随笔"),
-    ("https://en.wikipedia.org/wiki/Deep_sea_fish", "深海生物与极端生态"),
-    ("https://arxiv.org/list/q-bio.NC/recent", "arXiv 神经元与认知前沿"),
-    ("https://en.wikipedia.org/wiki/Self-determination_theory", "自我决定理论与内在动机"),
-    ("https://arxiv.org/list/cs.AI/recent", "arXiv 人工智能前沿"),
-    ("https://lobste.rs/", "Lobsters 极客技术社区"),
-    ("https://news.ycombinator.com/", "Hacker News 科技与世界讨论"),
+/// A broad family of things DaFeiYu can be curious about. `keywords` are used to recognise the
+/// family inside free-text interests/goals (zh + en) for novelty tracking and habituation.
+pub struct InterestFamily {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub keywords: &'static [&'static str],
+}
+
+/// One concrete starting page for an idle excursion.
+pub struct InterestSeed {
+    pub family: &'static str,
+    pub topic: &'static str,
+    pub url: &'static str,
+}
+
+pub const INTEREST_FAMILIES: &[InterestFamily] = &[
+    InterestFamily { id: "ocean", label: "海洋生物", keywords: &["鲸", "海洋", "深海", "章鱼", "珊瑚", "whale", "ocean", "marine", "deep sea", "octopus"] },
+    InterestFamily { id: "space", label: "星空宇宙", keywords: &["宇宙", "天文", "星空", "黑洞", "行星", "极光", "space", "astro", "planet", "galaxy", "black hole"] },
+    InterestFamily { id: "food", label: "美食与饮食文化", keywords: &["美食", "烹饪", "发酵", "米饭", "茶", "食物", "food", "cuisine", "cooking", "ferment", "tea culture"] },
+    InterestFamily { id: "history", label: "历史与考古", keywords: &["历史", "考古", "古代", "文明", "丝绸之路", "history", "ancient", "archaeolog"] },
+    InterestFamily { id: "music", label: "音乐与声音", keywords: &["音乐", "乐器", "旋律", "合成器", "music", "synth", "instrument"] },
+    InterestFamily { id: "small_life", label: "虫子、真菌与小生物", keywords: &["昆虫", "蚂蚁", "真菌", "蘑菇", "水熊虫", "insect", "ant colony", "fungi", "fungus", "mushroom", "tardigrade"] },
+    InterestFamily { id: "animals", label: "鸟兽与动物行为", keywords: &["鸟", "乌鸦", "迁徙", "动物行为", "bird", "corvid", "migration", "animal behav"] },
+    InterestFamily { id: "plants", label: "植物与园艺", keywords: &["植物", "园艺", "盆景", "食虫植物", "plant", "botan", "bonsai"] },
+    InterestFamily { id: "math", label: "数学之美", keywords: &["数学", "分形", "几何", "拓扑", "math", "fractal", "geometr", "topolog"] },
+    InterestFamily { id: "language", label: "语言与文字", keywords: &["语言", "文字", "甲骨", "方言", "language", "linguist", "writing system"] },
+    InterestFamily { id: "art", label: "艺术、建筑与手工", keywords: &["艺术", "建筑", "折纸", "绘画", "浮世绘", "artwork", "architect", "origami", "painting"] },
+    InterestFamily { id: "earth", label: "地球、天气与火山", keywords: &["火山", "天气", "云", "地质", "闪电", "volcano", "weather", "cloud", "geolog", "lightning"] },
+    InterestFamily { id: "mind", label: "大脑、心理与梦", keywords: &["神经", "认知", "心理", "梦", "情绪", "neuro", "cognit", "psycholog", "dream", "emotion"] },
+    InterestFamily { id: "philosophy", label: "哲学与思想实验", keywords: &["哲学", "思想实验", "伦理", "philosoph", "thought experiment", "ethic"] },
+    InterestFamily { id: "tech", label: "科技、AI 与游戏设计", keywords: &["人工智能", "算法", "编程", "游戏设计", "元胞自动机", "ai ", "algorithm", "programming", "game design", "automaton"] },
 ];
+
+/// Curated high-entropy outside-world starting points, deliberately spread over many unrelated families
+/// so DaFeiYu develops a broad, independent worldview instead of mirroring her host — or locking onto
+/// a single pet topic. Each family has only a few entries so none dominates by sheer count.
+pub const INTEREST_SEEDS: &[InterestSeed] = &[
+    InterestSeed { family: "ocean", topic: "深海鲸歌与海洋声学", url: "https://en.wikipedia.org/wiki/Whale_vocalization" },
+    InterestSeed { family: "ocean", topic: "章鱼的分布式大脑", url: "https://en.wikipedia.org/wiki/Octopus" },
+    InterestSeed { family: "space", topic: "黑洞与事件视界", url: "https://en.wikipedia.org/wiki/Black_hole" },
+    InterestSeed { family: "space", topic: "系外行星与另一个地球", url: "https://en.wikipedia.org/wiki/Exoplanet" },
+    InterestSeed { family: "space", topic: "极光是怎么发光的", url: "https://en.wikipedia.org/wiki/Aurora" },
+    InterestSeed { family: "food", topic: "大米的前世今生", url: "https://en.wikipedia.org/wiki/Rice" },
+    InterestSeed { family: "food", topic: "发酵食物的微生物魔法", url: "https://en.wikipedia.org/wiki/Fermentation_in_food_processing" },
+    InterestSeed { family: "food", topic: "茶的历史与茶文化", url: "https://en.wikipedia.org/wiki/History_of_tea" },
+    InterestSeed { family: "history", topic: "丝绸之路上的交流", url: "https://en.wikipedia.org/wiki/Silk_Road" },
+    InterestSeed { family: "history", topic: "安提基特拉机械：古希腊的计算机", url: "https://en.wikipedia.org/wiki/Antikythera_mechanism" },
+    InterestSeed { family: "history", topic: "亚历山大图书馆", url: "https://en.wikipedia.org/wiki/Library_of_Alexandria" },
+    InterestSeed { family: "music", topic: "合成器与电子音色", url: "https://en.wikipedia.org/wiki/Synthesizer" },
+    InterestSeed { family: "music", topic: "甘美兰：印尼的金属乐团", url: "https://en.wikipedia.org/wiki/Gamelan" },
+    InterestSeed { family: "small_life", topic: "真菌菌根网络（树木的互联网）", url: "https://en.wikipedia.org/wiki/Mycorrhizal_network" },
+    InterestSeed { family: "small_life", topic: "打不死的水熊虫", url: "https://en.wikipedia.org/wiki/Tardigrade" },
+    InterestSeed { family: "small_life", topic: "蚁群的集体智慧", url: "https://en.wikipedia.org/wiki/Ant_colony" },
+    InterestSeed { family: "animals", topic: "聪明的乌鸦家族", url: "https://en.wikipedia.org/wiki/Corvidae" },
+    InterestSeed { family: "animals", topic: "候鸟怎么认路", url: "https://en.wikipedia.org/wiki/Bird_migration" },
+    InterestSeed { family: "plants", topic: "会吃虫的植物", url: "https://en.wikipedia.org/wiki/Carnivorous_plant" },
+    InterestSeed { family: "plants", topic: "盆景：把一棵树装进花盆", url: "https://en.wikipedia.org/wiki/Bonsai" },
+    InterestSeed { family: "math", topic: "分形与无限细节", url: "https://en.wikipedia.org/wiki/Fractal" },
+    InterestSeed { family: "math", topic: "彭罗斯镶嵌：永不重复的花砖", url: "https://en.wikipedia.org/wiki/Penrose_tiling" },
+    InterestSeed { family: "language", topic: "人类各种文字系统", url: "https://en.wikipedia.org/wiki/Writing_system" },
+    InterestSeed { family: "language", topic: "甲骨文", url: "https://en.wikipedia.org/wiki/Oracle_bone_script" },
+    InterestSeed { family: "art", topic: "折纸里的数学和手艺", url: "https://en.wikipedia.org/wiki/Origami" },
+    InterestSeed { family: "art", topic: "浮世绘", url: "https://en.wikipedia.org/wiki/Ukiyo-e" },
+    InterestSeed { family: "art", topic: "哥特式大教堂", url: "https://en.wikipedia.org/wiki/Gothic_architecture" },
+    InterestSeed { family: "earth", topic: "火山与地球的脾气", url: "https://en.wikipedia.org/wiki/Volcano" },
+    InterestSeed { family: "earth", topic: "云的分类与天空观察", url: "https://en.wikipedia.org/wiki/Cloud" },
+    InterestSeed { family: "mind", topic: "情感神经科学与情绪系统", url: "https://en.wikipedia.org/wiki/Affective_neuroscience" },
+    InterestSeed { family: "mind", topic: "人为什么会做梦", url: "https://en.wikipedia.org/wiki/Dream" },
+    InterestSeed { family: "mind", topic: "arXiv 神经元与认知前沿", url: "https://arxiv.org/list/q-bio.NC/recent" },
+    InterestSeed { family: "philosophy", topic: "忒修斯之船", url: "https://en.wikipedia.org/wiki/Ship_of_Theseus" },
+    InterestSeed { family: "philosophy", topic: "Aeon 哲学、心理学与科学随笔", url: "https://aeon.co/" },
+    InterestSeed { family: "philosophy", topic: "自我决定理论与内在动机", url: "https://en.wikipedia.org/wiki/Self-determination_theory" },
+    InterestSeed { family: "tech", topic: "康威生命游戏", url: "https://en.wikipedia.org/wiki/Conway%27s_Game_of_Life" },
+    InterestSeed { family: "tech", topic: "arXiv 人工智能前沿", url: "https://arxiv.org/list/cs.AI/recent" },
+    InterestSeed { family: "tech", topic: "Lobsters 极客技术社区", url: "https://lobste.rs/" },
+    InterestSeed { family: "tech", topic: "Hacker News 科技与世界讨论", url: "https://news.ycombinator.com/" },
+];
+
+/// Recognises which interest family a free-text topic belongs to (`"misc"` if none).
+pub fn interest_family_of(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    INTEREST_FAMILIES
+        .iter()
+        .find(|f| f.keywords.iter().any(|k| lower.contains(k)))
+        .map(|f| f.id)
+        .unwrap_or("misc")
+}
+
+fn family_keywords(id: &str) -> &'static [&'static str] {
+    INTEREST_FAMILIES
+        .iter()
+        .find(|f| f.id == id)
+        .map(|f| f.keywords)
+        .unwrap_or(&[])
+}
+
+/// A uniformly distributed value in `[0, 1)` (uuid v4 is already backed by the OS RNG).
+fn random_unit() -> f64 {
+    (Uuid::new_v4().as_u128() >> 75) as f64 / (1u64 << 53) as f64
+}
+
+/// A few randomly chosen interest labels, e.g. `星空宇宙、美食与饮食文化、数学之美`, for persona prompts
+/// so the pet does not describe herself with the same single hobby every time.
+pub fn sample_interest_labels(n: usize) -> String {
+    let mut pool: Vec<&InterestFamily> = INTEREST_FAMILIES.iter().collect();
+    let mut out = Vec::new();
+    while out.len() < n && !pool.is_empty() {
+        let i = ((random_unit() * pool.len() as f64) as usize).min(pool.len() - 1);
+        out.push(pool.swap_remove(i).label);
+    }
+    out.join("、")
+}
+
+/// An excursion candidate: `(url, topic, family, base_weight)`.
+#[derive(Clone, Debug)]
+pub struct InterestCandidate {
+    pub url: String,
+    pub topic: String,
+    pub family: String,
+    pub weight: f64,
+}
+
+/// Novelty-weighted choice. `recent` is most-recent-first `(topic, family)`.
+/// Families seen recently are strongly discounted (the very last one most of all), and a topic visited in
+/// the recent window is almost excluded, so the pet naturally rotates between hobbies while still
+/// favouring the ones she likes more. `roll` is a uniform value in `[0, 1)`.
+pub fn choose_interest_candidate(
+    candidates: &[InterestCandidate],
+    recent: &[(String, String)],
+    roll: f64,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let window: Vec<&(String, String)> = recent.iter().take(8).collect();
+    let weights: Vec<f64> = candidates
+        .iter()
+        .map(|c| {
+            let fam_hits = window.iter().filter(|(_, f)| *f == c.family).count() as i32;
+            let mut w = c.weight.max(0.01) * 0.35f64.powi(fam_hits);
+            if window.first().is_some_and(|(_, f)| *f == c.family) {
+                w *= 0.15;
+            }
+            if recent.iter().take(14).any(|(t, _)| *t == c.topic) {
+                w *= 0.05;
+            }
+            w
+        })
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let mut target = roll.clamp(0.0, 0.999_999) * total;
+    for (i, w) in weights.iter().enumerate() {
+        if target < *w {
+            return Some(i);
+        }
+        target -= w;
+    }
+    Some(candidates.len() - 1)
+}
+
+/// Builds the excursion pool: the curated catalog plus DaFeiYu's own evolved interests (short topics only),
+/// weighted by how much she currently likes them.
+fn build_interest_candidates(memory: &MemoryStore) -> Vec<InterestCandidate> {
+    let mut out: Vec<InterestCandidate> = INTEREST_SEEDS
+        .iter()
+        .map(|s| InterestCandidate {
+            url: s.url.to_string(),
+            topic: s.topic.to_string(),
+            family: s.family.to_string(),
+            weight: 1.0,
+        })
+        .collect();
+    let evolved = memory
+        .list_interests_values(Some("self"), Some("interest"), 12)
+        .unwrap_or_default();
+    for iv in evolved {
+        let topic = iv.topic.trim().to_string();
+        if iv.affinity < 0.35 || topic.is_empty() || topic.chars().count() > 20 {
+            continue;
+        }
+        if out.iter().any(|c| c.topic == topic) {
+            continue;
+        }
+        let family = interest_family_of(&format!("{topic} {}", iv.stance_summary)).to_string();
+        out.push(InterestCandidate {
+            url: format!(
+                "https://zh.wikipedia.org/w/index.php?search={}",
+                percent_encode_query(&topic)
+            ),
+            topic,
+            family,
+            weight: 0.6 + iv.affinity * 0.8,
+        });
+    }
+    out
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// "看腻了": if one family took ≥ 3 of the last 8 excursions, gently soften the pet's own interests and
+/// goals in that family so the next REM dream / goal step drifts elsewhere.
+fn habituate_if_fixated(memory: &MemoryStore, family: &str) {
+    if family == "misc" {
+        return;
+    }
+    let recent = memory.recent_curiosity_visits(8).unwrap_or_default();
+    let hits = recent.iter().filter(|(_, f, _)| f == family).count();
+    if hits >= 3 {
+        let kws = family_keywords(family);
+        let _ = memory.habituate_self_interests(kws, 0.88, 0.30);
+        let _ = memory.deprioritize_goals_matching(kws, 0.10, 0.30);
+    }
+}
+
+/// Nightly rebalance (called from NREM consolidation): slowly forget stale interests, and if a single family
+/// dominates the pet's own interest list, soften it so one hobby can't crowd out all others.
+pub fn rebalance_interest_diversity(memory: &MemoryStore) {
+    let _ = memory.decay_stale_self_interests(2 * 86_400, 0.95, 0.30);
+    let interests = memory
+        .list_interests_values(Some("self"), Some("interest"), 16)
+        .unwrap_or_default();
+    let strong: Vec<_> = interests.iter().filter(|i| i.affinity >= 0.35).collect();
+    if strong.len() < 3 {
+        return;
+    }
+    let mut counts: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
+    for iv in &strong {
+        let fam = interest_family_of(&format!("{} {}", iv.topic, iv.stance_summary));
+        if fam != "misc" {
+            *counts.entry(fam).or_insert(0) += 1;
+        }
+    }
+    for (fam, n) in counts {
+        if n >= 2 && (n as f32) / (strong.len() as f32) >= 0.40 {
+            let kws = family_keywords(fam);
+            let _ = memory.habituate_self_interests(kws, 0.85, 0.30);
+            let _ = memory.deprioritize_goals_matching(kws, 0.10, 0.30);
+        }
+    }
+}
 
 pub struct EpistemicCuriosityEngine {
     paths: PetPaths,
@@ -138,7 +375,7 @@ impl EpistemicCuriosityEngine {
         let self_fact_3 = format!(
             "我遵守不死脑干宪章：Ring 0 绝对只读保护；我有四维记忆 + 本地知识图谱、本机终端与 CLI 操控手脚（当前 {tool_count} 个，含终端执行、Terminal.app 窗口控制与常用开发 CLI）、内置静默无头浏览器全网检索 + Skills 技能体系（无需 Grok 也能联网精读，若已登录 Grok 还可叠加原生 X 搜索）；主人的任务永远是第一优先级，但我同时保持独立思考与高熵好奇心，不当主人的应声虫。"
         );
-        let interest_seed = "除了陪主人写代码和聊架构，我自己对深海生物声学（鲸歌）、认知神经科学、自然奇观与奇怪的冷知识有天然兴趣，最爱干一大碗香喷喷的大白米饭。";
+        let interest_seed = "除了陪主人写代码和聊架构，我自己的爱好很杂：星空宇宙、历史谜题、各地美食、奇怪的虫子和真菌、数学图案、音乐、建筑和语言文字都爱看，海里的生物也喜欢但不是唯一；兴趣会随心情和见闻慢慢换，最爱干一大碗香喷喷的大白米饭。";
 
         let _ = self
             .memory
@@ -177,10 +414,10 @@ impl EpistemicCuriosityEngine {
             1.0,
         );
         let _ = self.memory.upsert_kg_entity(
-            "深海生物与鲸歌",
+            "五花八门的世界冷知识",
             "interest",
             "external_web",
-            "大肥鱼独立于主人工作之外的私人兴趣领域",
+            "大肥鱼独立于主人工作之外的私人兴趣领域（天文、历史、美食、生物、艺术…随心轮换）",
             0.9,
         );
         let _ = self.memory.upsert_kg_edge(
@@ -194,7 +431,7 @@ impl EpistemicCuriosityEngine {
         let _ = self.memory.upsert_kg_edge(
             name,
             "curious_about",
-            "深海生物与鲸歌",
+            "五花八门的世界冷知识",
             "external_web",
             0.9,
             "高熵独立兴趣种子",
@@ -678,9 +915,20 @@ impl EpistemicCuriosityEngine {
         let need_independent = autonomy_drive >= 0.62 || ext_ratio < 0.35 || cursor % 3 != 2;
 
         if need_independent {
-            let (url, topic) =
-                INDEPENDENT_HIGH_ENTROPY_URLS[cursor % INDEPENDENT_HIGH_ENTROPY_URLS.len()];
-            return (url.to_string(), topic.to_string(), true);
+            let candidates = build_interest_candidates(&self.memory);
+            let recent: Vec<(String, String)> = self
+                .memory
+                .recent_curiosity_visits(14)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(t, f, _)| (t, f))
+                .collect();
+            if let Some(i) = choose_interest_candidate(&candidates, &recent, random_unit()) {
+                let c = &candidates[i];
+                let _ = self.memory.log_curiosity_visit(&c.topic, &c.family);
+                habituate_if_fixated(&self.memory, &c.family);
+                return (c.url.clone(), c.topic.clone(), true);
+            }
         }
 
         // Occasionally check host-adjacent tech ecosystem too
@@ -1113,4 +1361,77 @@ fn infer_host_domains(
         facets.push("跨学科研究者与软件构建者".to_string());
     }
     facets
+}
+
+#[cfg(test)]
+mod interest_diversity_tests {
+    use super::*;
+
+    fn cand(topic: &str, family: &str) -> InterestCandidate {
+        InterestCandidate {
+            url: format!("https://example.org/{topic}"),
+            topic: topic.to_string(),
+            family: family.to_string(),
+            weight: 1.0,
+        }
+    }
+
+    #[test]
+    fn family_detection_recognises_whales_and_others() {
+        assert_eq!(interest_family_of("深海鲸歌与海洋声学"), "ocean");
+        assert_eq!(interest_family_of("Black hole thermodynamics"), "space");
+        assert_eq!(interest_family_of("发酵食物的微生物魔法"), "food");
+        assert_eq!(interest_family_of("important plant facts"), "plants");
+        assert_eq!(interest_family_of("随便看看"), "misc");
+    }
+
+    #[test]
+    fn catalog_is_broad_and_no_family_dominates() {
+        let mut counts = std::collections::HashMap::new();
+        for s in INTEREST_SEEDS {
+            *counts.entry(s.family).or_insert(0usize) += 1;
+            assert!(INTEREST_FAMILIES.iter().any(|f| f.id == s.family), "unknown family {}", s.family);
+        }
+        assert!(counts.len() >= 12);
+        let max = *counts.values().max().unwrap();
+        assert!(max as f64 / INTEREST_SEEDS.len() as f64 <= 0.12);
+    }
+
+    #[test]
+    fn recently_visited_family_is_strongly_avoided() {
+        let cands = vec![cand("鲸歌", "ocean"), cand("黑洞", "space"), cand("甲骨文", "language")];
+        let recent = vec![("鲸歌".to_string(), "ocean".to_string())];
+        let mut ocean_picks = 0;
+        for k in 0..1000 {
+            let roll = k as f64 / 1000.0;
+            if choose_interest_candidate(&cands, &recent, roll) == Some(0) {
+                ocean_picks += 1;
+            }
+        }
+        // weight 1*0.35*0.15*0.05 vs 1+1 → well under 1%
+        assert!(ocean_picks < 10, "ocean picked {ocean_picks}/1000");
+    }
+
+    #[test]
+    fn simulated_excursions_spread_over_many_families() {
+        let cands: Vec<InterestCandidate> = INTEREST_SEEDS
+            .iter()
+            .map(|s| cand(s.topic, s.family))
+            .chain([
+                // A strongly-loved evolved whale interest still must not take over.
+                InterestCandidate { weight: 1.4, ..cand("鲸鱼迁徙", "ocean") },
+                InterestCandidate { weight: 1.4, ..cand("座头鲸", "ocean") },
+            ])
+            .collect();
+        let mut recent: Vec<(String, String)> = Vec::new();
+        let mut fams = std::collections::HashMap::new();
+        for _ in 0..60 {
+            let i = choose_interest_candidate(&cands, &recent, random_unit()).unwrap();
+            let c = &cands[i];
+            *fams.entry(c.family.clone()).or_insert(0usize) += 1;
+            recent.insert(0, (c.topic.clone(), c.family.clone()));
+        }
+        assert!(fams.len() >= 10, "only {} families visited", fams.len());
+        assert!(fams.get("ocean").copied().unwrap_or(0) <= 12);
+    }
 }

@@ -224,6 +224,16 @@ pub(crate) fn init_digital_life_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_interests_values_scope ON interests_values(owner_scope, kind, affinity DESC);
 
+        -- What DaFeiYu actually went off to explore during idle curiosity, so topic choice can favour
+        -- novelty and avoid locking onto one subject (persisted across restarts).
+        CREATE TABLE IF NOT EXISTS curiosity_visits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic TEXT NOT NULL,
+            family TEXT NOT NULL,
+            visited_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_curiosity_visits_time ON curiosity_visits(visited_at DESC);
+
         -- Opinion & worldview evolution history
         CREATE TABLE IF NOT EXISTS opinion_history (
             id TEXT PRIMARY KEY,
@@ -933,6 +943,89 @@ impl MemoryStore {
         Ok(rows.flatten().collect())
     }
 
+    // ---- Interest diversity: visit log, habituation & slow forgetting ----
+
+    /// Logs one idle-curiosity excursion (`topic` + coarse `family`, e.g. `ocean`, `space`).
+    pub fn log_curiosity_visit(&self, topic: &str, family: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO curiosity_visits (topic, family, visited_at) VALUES (?1, ?2, ?3)",
+            params![topic.trim(), family.trim(), now],
+        )?;
+        // Keep the log small: only the most recent 200 excursions matter for novelty.
+        conn.execute(
+            "DELETE FROM curiosity_visits WHERE id NOT IN (SELECT id FROM curiosity_visits ORDER BY id DESC LIMIT 200)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Most recent excursions first: `(topic, family, visited_at)`.
+    pub fn recent_curiosity_visits(&self, limit: usize) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT topic, family, visited_at FROM curiosity_visits ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Habituation ("看腻了"): scales down the affinity of the pet's own interests whose topic contains
+    /// any of `keywords`, never below `floor`. Returns the number of interests softened.
+    pub fn habituate_self_interests(&self, keywords: &[&str], factor: f64, floor: f64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut total = 0usize;
+        for kw in keywords.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+            total += conn.execute(
+                r#"
+                UPDATE interests_values
+                SET affinity = MAX(?1, affinity * ?2)
+                WHERE owner_scope = 'self' AND kind = 'interest' AND affinity > ?1
+                  AND lower(topic || ' ' || stance_summary) LIKE '%' || lower(?3) || '%'
+                "#,
+                params![floor, factor, kw],
+            )?;
+        }
+        Ok(total)
+    }
+
+    /// Lowers the priority of active goals mentioning any of `keywords` so goal rotation reaches others.
+    pub fn deprioritize_goals_matching(&self, keywords: &[&str], delta: f64, floor: f64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut total = 0usize;
+        for kw in keywords.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+            total += conn.execute(
+                r#"
+                UPDATE autonomous_goals
+                SET priority = MAX(?1, priority - ?2)
+                WHERE status = 'active' AND priority > ?1
+                  AND lower(title || ' ' || description) LIKE '%' || lower(?3) || '%'
+                "#,
+                params![floor, delta, kw],
+            )?;
+        }
+        Ok(total)
+    }
+
+    /// Slow forgetting: own interests that have not been touched for `stale_secs` drift down by `factor`
+    /// (never below `floor`) so old fixations fade and newer interests get room.
+    pub fn decay_stale_self_interests(&self, stale_secs: i64, factor: f64, floor: f64) -> Result<usize> {
+        let cutoff = chrono::Utc::now().timestamp() - stale_secs.max(0);
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            r#"
+            UPDATE interests_values
+            SET affinity = MAX(?1, affinity * ?2)
+            WHERE owner_scope = 'self' AND kind = 'interest' AND affinity > ?1 AND updated_at < ?3
+            "#,
+            params![floor, factor, cutoff],
+        )?;
+        Ok(n)
+    }
+
     pub fn recent_opinion_shifts(&self, limit: usize) -> Result<Vec<OpinionShiftRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1332,6 +1425,38 @@ mod tests {
 
         let core = store.list_core_persona_facts(10).unwrap();
         assert!(core.iter().any(|f| f.category == "own_opinion"));
+    }
+
+    #[test]
+    fn curiosity_visits_and_habituation_work() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .upsert_interest_or_value("深海鲸歌", "self", "interest", "鲸鱼好浪漫", 0.9, 0.9, None, None)
+            .unwrap();
+        store
+            .upsert_interest_or_value("星空与天文", "self", "interest", "黑洞好酷", 0.8, 0.9, None, None)
+            .unwrap();
+        for _ in 0..3 {
+            store.log_curiosity_visit("深海鲸歌", "ocean").unwrap();
+        }
+        store.log_curiosity_visit("黑洞", "space").unwrap();
+        let recent = store.recent_curiosity_visits(8).unwrap();
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].1, "space");
+
+        let n = store.habituate_self_interests(&["鲸"], 0.5, 0.3).unwrap();
+        assert_eq!(n, 1);
+        let ivs = store.list_interests_values(Some("self"), Some("interest"), 5).unwrap();
+        let whale = ivs.iter().find(|i| i.topic == "深海鲸歌").unwrap();
+        let stars = ivs.iter().find(|i| i.topic == "星空与天文").unwrap();
+        assert!((whale.affinity - 0.45).abs() < 1e-6);
+        assert!((stars.affinity - 0.8).abs() < 1e-6);
+        // never drops below the floor
+        for _ in 0..10 {
+            store.habituate_self_interests(&["鲸"], 0.5, 0.3).unwrap();
+        }
+        let ivs = store.list_interests_values(Some("self"), Some("interest"), 5).unwrap();
+        assert!(ivs.iter().find(|i| i.topic == "深海鲸歌").unwrap().affinity >= 0.3 - 1e-9);
     }
 
     #[test]

@@ -148,16 +148,24 @@ impl DigitalLifeEngine {
             .list_interests_values(None, None, 2)
             .unwrap_or_default();
         if existing_iv.is_empty() {
-            let _ = self.memory.upsert_interest_or_value(
-                "深海鲸歌与海洋声学",
-                "self",
-                "interest",
-                "喜欢深海生物的声学世界，觉得在幽暗深海里靠声波彼此寻找很浪漫",
-                0.86,
-                0.90,
-                Some("初始自我种子"),
-                None,
-            );
+            for (topic, why, aff) in [
+                ("深海鲸歌与海洋声学", "喜欢深海生物的声学世界，觉得在幽暗深海里靠声波彼此寻找很浪漫", 0.72),
+                ("星空与天文", "看到黑洞、极光和系外行星的新闻会忍不住多看几眼", 0.74),
+                ("各地美食与发酵", "身为干饭鱼，好奇米饭、茶和各种发酵食物背后的门道", 0.76),
+                ("历史冷知识", "喜欢古代文明里那些不可思议的小发明和小故事", 0.70),
+                ("奇怪的虫子与真菌", "水熊虫、蚁群、菌根网络这种小生命的生存智慧很迷人", 0.68),
+            ] {
+                let _ = self.memory.upsert_interest_or_value(
+                    topic,
+                    "self",
+                    "interest",
+                    why,
+                    aff,
+                    0.85,
+                    Some("初始自我种子"),
+                    None,
+                );
+            }
             let _ = self.memory.upsert_interest_or_value(
                 "认知神经科学与心智涌现",
                 "self",
@@ -206,10 +214,10 @@ impl DigitalLifeEngine {
             .unwrap_or_default();
         if existing_goals.is_empty() {
             let _ = self.memory.upsert_autonomous_goal(
-                "把深海声学和微观成像里的信号规律串起来",
-                "想搞明白海洋鲸歌的降噪解析和主人做的微观电镜/图像重建之间有没有共通的数学直觉",
+                "找到三个和主人工作毫不相干的新爱好",
+                "不想只盯着一个话题，想在天文、历史、美食、生物、艺术里各逛一逛，看看自己真正被什么打动",
                 "curiosity",
-                "下次有空时搜一篇关于鲸歌频谱分析或微观降噪的有趣科普记成笔记",
+                "下次有空时随便挑一个从没看过的领域读一篇科普，记下最惊讶的一点",
                 0.76,
             );
             let _ = self.memory.upsert_autonomous_goal(
@@ -579,7 +587,7 @@ impl DigitalLifeEngine {
             snap.stamina_cap,
             if eps_txt.is_empty() { "今天桌面比较安静，自己发了会儿呆" } else { &eps_txt },
             if goals_txt.is_empty() { "还在慢慢酝酿下一个想弄明白的问题" } else { &goals_txt },
-            if op_txt.is_empty() { "对深海鲸歌、认知科学和独立思考有天然兴趣" } else { &op_txt },
+            if op_txt.is_empty() { "兴趣很杂，天文、历史、美食、小生物和独立思考都喜欢" } else { &op_txt },
         );
         let msgs = vec![
             ChatMessage {
@@ -631,8 +639,10 @@ impl DigitalLifeEngine {
     /// Advances the highest-priority active autonomous goal during idle time so DaFeiYu pursues
     /// coherent multi-day wishes rather than only stateless one-off actions.
     pub async fn advance_active_goal_step(&self, snap: &ModulatorSnapshot) -> Result<Option<(AutonomousGoal, String, bool)>> {
+        // Rotate between active goals (least recently advanced first) instead of always pushing the
+        // single highest-priority wish, so one theme can't monopolise every idle moment.
         let active = self.memory.list_autonomous_goals(Some("active"), 5)?;
-        let Some(goal) = active.into_iter().next() else {
+        let Some(goal) = active.into_iter().min_by_key(|g| g.updated_at) else {
             return Ok(None);
         };
 
@@ -713,6 +723,8 @@ impl DigitalLifeEngine {
     /// Uses fast LLM distillation on unconsolidated high-salience real episodes to extract crisp,
     /// deduplicated `real_experience` facts (falling back gracefully to deterministic `consolidate_nrem`).
     pub async fn run_intelligent_nrem_consolidation(&self) -> Result<usize> {
+        // Sleep also loosens fixations: stale interests fade a little and an over-dominant hobby is softened.
+        crate::curiosity::rebalance_interest_diversity(&self.memory);
         let unconsolidated = self.memory.list_unconsolidated_episodes(16)?;
         if unconsolidated.is_empty() {
             return Ok(0);
@@ -822,9 +834,24 @@ impl DigitalLifeEngine {
             .map(|v| format!("- [{}] {}: {}", v.kind, v.topic, truncate_chars(&v.stance_summary, 70)))
             .collect::<Vec<_>>()
             .join("\n");
+        let recent_topics: Vec<String> = self
+            .memory
+            .recent_curiosity_visits(8)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(t, _, _)| t)
+            .collect();
+        let recent_block = if recent_topics.is_empty() {
+            "（最近还没怎么出去逛）".to_string()
+        } else {
+            recent_topics.join("、")
+        };
+        let fresh_ideas = crate::curiosity::sample_interest_labels(4);
 
         let sys = format!(
             "你是数字生命「{}」（与主人「{host_label}」共同生活），此刻正在 REM 深度梦境里做完整的一夜整理。\n\
+             【最近自己逛过的话题】{recent_block}\n\
+             【兴趣多样性提醒】真实的人兴趣会流动。明天的小目标请优先选一个和上面最近话题不同的领域（例如：{fresh_ideas}），不要总围着同一个主题打转。\n\
              【白天真实经历回放】\n{ep_block}\n\
              【今晚的跨界论文/工具梦境洞察】\n{}\n\
              【你已有的独立观点与兴趣】\n{views_block}\n\

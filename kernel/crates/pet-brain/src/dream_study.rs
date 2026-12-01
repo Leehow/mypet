@@ -663,7 +663,7 @@ impl DreamStudyEngine {
                 materials_text.clone()
             },
             if external_notes.is_empty() {
-                "深海鲸歌、情感神经科学与心智模型".to_string()
+                format!("最近对{}都挺好奇", crate::curiosity::sample_interest_labels(3))
             } else {
                 external_notes
             },

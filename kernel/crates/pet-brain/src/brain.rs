@@ -2324,7 +2324,10 @@ impl BrainEngine {
                         }
                     }
                     _ => {
-                        let daydream = "🫧 安静发呆晃尾巴，琢磨深海鲸歌和最近读到的有趣观念~";
+                        let daydream = format!(
+                            "🫧 安静发呆晃尾巴，脑子里飘过{}的小念头~",
+                            crate::curiosity::sample_interest_labels(2)
+                        );
                         self.record_real_activity("daydream", daydream, "在桌面上安静发呆晃尾巴", None);
                     }
                 }
@@ -3633,7 +3636,7 @@ impl BrainEngine {
         let differentiation_nudge = if sycophancy_risk >= 0.65 || snap.autonomy_drive >= 0.68 {
             "⚠️【独立灵魂（Bowen 自我分化）】你很在乎主人，但绝不当应声虫或镜像。请保留自己的审美、吐槽欲和外面世界看来的新鲜视角，可以温和地持不同意见。"
         } else {
-            "【独立灵魂】你关心主人，但有自己独立的内心世界（爱干白米饭、对深海鲸歌和奇怪冷知识着迷、偶尔会自己出去冲浪），不是主人的复制品。"
+            "【独立灵魂】你关心主人，但有自己独立的内心世界（爱干白米饭；兴趣很杂，星空、历史、美食、小虫子、数学图案、音乐都爱看，而且会随心情换着玩，不会只盯着一个话题；偶尔会自己出去冲浪），不是主人的复制品。"
         };
 
         let pace_guidance = if chat_receptivity >= 0.72 {
