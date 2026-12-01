@@ -3,6 +3,7 @@ import Combine
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
+import Vision
 
 /// On-Demand Video & Lyrics Co-Presence Engine ("一起看视频 / 歌词听写"):
 /// - STRICTLY dormant (0% CPU, 0 screenshots, 0 whisper invocations) whenever `mediaCompanion.mode == "off"`
@@ -32,6 +33,7 @@ final class WatchTogetherManager {
     private var lastFrameEmitTime: TimeInterval = 0
     private var rollingFiles: [URL] = []
     private var lastEnergySample: Double = 0.0
+    private var lastSubtitleText: String = ""
 
     init(client: StemUdsClient, audioListener: SystemAudioListener, petHome: URL) {
         self.client = client
@@ -129,6 +131,25 @@ final class WatchTogetherManager {
         let beat = audioListener?.sampleLiveBeat(now: now) ?? LiveAudioBeatSample()
         let audioSpike = max(0.0, beat.energy - lastEnergySample) * 2.2
         lastEnergySample = lastEnergySample * 0.65 + beat.energy * 0.35
+
+        // Burned-in subtitles carry what the video is actually ABOUT (most Bilibili/YouTube videos have them).
+        // OCR only the bottom band so danmaku and on-screen clutter don't drown the narration.
+        let frameImage = captured.image
+        let subtitle = await Task.detached(priority: .utility) {
+            Self.ocrSubtitleBand(of: frameImage)
+        }.value
+        if let sub = subtitle, sub != lastSubtitleText, activeMode == "video" {
+            lastSubtitleText = sub
+            client?.sendVideoFrameDigest(
+                sourceApp: captured.appName,
+                windowTitle: captured.title,
+                framePath: nil,
+                transcriptChunk: "字幕：\(sub)",
+                sceneChangeScore: 0.0,
+                audioSpike: 0.0,
+                isMusicLyrics: false
+            )
+        }
 
         let thumb = Self.grayscaleThumbnail(from: captured.image, width: 32, height: 18)
         let sceneChange = Self.computeFrameDiff(prev: prevThumb, next: thumb)
@@ -343,6 +364,48 @@ final class WatchTogetherManager {
             score -= 1.0
         }
         return score
+    }
+
+    // MARK: - Local Vision OCR of the subtitle band
+
+    /// Reads burned-in subtitles from the bottom ~30% of the frame (above the player control bar).
+    /// Returns nil when nothing subtitle-like is found.
+    /// Player UI text that shows up in the bottom band when the controls are visible.
+    nonisolated private static let playerChromeWords = [
+        "发个友善的弹幕", "弹幕见证", "发送", "倍速", "超高清", "全屏", "字幕设置"
+    ]
+
+    nonisolated private static func ocrSubtitleBand(of image: CGImage) -> String? {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0 else { return nil }
+        // CGImage origin is top-left: keep rows from 66% to 93% of the height
+        // (below the picture's middle, above the player's control bar).
+        let band = CGRect(x: 0, y: Int(Double(h) * 0.66), width: w, height: Int(Double(h) * 0.27))
+        guard let crop = image.cropping(to: band) else { return nil }
+
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.usesLanguageCorrection = true
+        do {
+            try VNImageRequestHandler(cgImage: crop, options: [:]).perform([request])
+        } catch {
+            return nil
+        }
+        var lines: [(y: CGFloat, text: String)] = []
+        for o in request.results ?? [] {
+                guard let cand = o.topCandidates(1).first, cand.confidence >= 0.45 else { continue }
+                let t = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                // Subtitles are wide-ish centered lines; skip tiny HUD fragments like "00:40" or "4K".
+                guard t.count >= 3, o.boundingBox.width >= 0.12 else { continue }
+                if t.range(of: #"^[\d:/ .]+$"#, options: .regularExpression) != nil { continue }
+                if playerChromeWords.contains(where: { t.contains($0) }) { continue }
+                lines.append((o.boundingBox.midY, t))
+        }
+        guard !lines.isEmpty else { return nil }
+        // Vision's y grows upward: sort top-to-bottom for natural reading order.
+        let text = lines.sorted { $0.y > $1.y }.map(\.text).joined(separator: " ")
+        return String(text.prefix(120))
     }
 
     // MARK: - Fast Local 32x18 Scene-Change Detector

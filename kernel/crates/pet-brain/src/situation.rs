@@ -974,7 +974,15 @@ impl SituationAndMediaEngine {
             self.media_target_app = Some(source_app.trim().to_string());
         }
         if !window_title.trim().is_empty() {
-            self.media_title = Some(window_title.trim().to_string());
+            let new_title = window_title.trim().to_string();
+            // A keyframe from a differently-titled window means the host switched videos:
+            // the old subtitle timeline would only confuse what this one is about.
+            if frame_path.is_some()
+                && self.media_title.as_deref().is_some_and(|t| t != new_title)
+            {
+                self.recent_transcript.clear();
+            }
+            self.media_title = Some(new_title);
         }
         if let Some(path) = frame_path {
             if !path.trim().is_empty() && Path::new(&path).exists() {
@@ -996,18 +1004,27 @@ impl SituationAndMediaEngine {
         if clean.chars().count() < 2 {
             return;
         }
-        if self
-            .recent_transcript
-            .back()
-            .map(|(_, prev)| prev == &clean)
-            .unwrap_or(false)
-        {
-            return;
+        let clean: String = clean.chars().take(180).collect();
+        // Subtitle OCR re-reads the same line across frames, often partially:
+        // skip repeats, and let a longer reading replace its own prefix.
+        let mut replaced = false;
+        for (ts, prev) in self.recent_transcript.iter_mut().rev().take(6) {
+            if prev == &clean || prev.contains(clean.as_str()) {
+                return;
+            }
+            if clean.contains(prev.as_str()) {
+                *prev = clean.clone();
+                *ts = now_unix;
+                replaced = true;
+                break;
+            }
         }
-        self.recent_transcript
-            .push_back((now_unix, clean.chars().take(180).collect()));
-        let cutoff = now_unix.saturating_sub(90);
-        while self.recent_transcript.len() > 10
+        if !replaced {
+            self.recent_transcript.push_back((now_unix, clean.clone()));
+        }
+        // Keep ~6 minutes so she can follow what the video is building up to, not just the last line.
+        let cutoff = now_unix.saturating_sub(360);
+        while self.recent_transcript.len() > 48
             || self
                 .recent_transcript
                 .front()
@@ -1452,7 +1469,7 @@ impl SituationAndMediaEngine {
                 format!(
                     "\n【你此刻正处于「一起看视频」共赏状态（{origin}）】\n\
                      - 正在看的视频：{title}（窗口：{src} · 已同步最近 {frame_count} 张视频画面关键帧）{transcript_lines}\n\
-                     - 互动原则：结合眼前同步过来的视频关键帧和最近听到的台词/声音自然跟主人吐槽、聊天或发表你的真实看法；如果画面因 DRM 保护黑屏或还没截到新画面，如实说明，绝不瞎编没看到的剧情！"
+                     - 怎么看懂这个视频（按可信度排序）：\n                       1) 标题是主题锚点：先从标题判断这是什么类型的视频（解说/盘点/评测/攻略/vlog/剧集/MV…）、在讲什么对象；\n                       2) 字幕/台词时间线是内容主线：视频「在说什么」以它为准，把前后几句串起来理解，而不是只看最后一句；\n                       3) 关键帧只是零星几张截图：用来补充画面，不要盯着沙发、手柄、家具这类偶然入镜的道具展开；\n                       4) 分清讲述者和内容：解说/评测类视频里，对着镜头说话的真人（坐沙发、坐桌前、出镜主播）是 UP 主/主持人，穿插的游戏或影视片段才是被讲的内容，别把主持人当成游戏/剧里的角色；\n                       5) 画面上方滚动的短句多半是弹幕，是观众评论，不是视频内容本身。\n                     - 互动原则：先抓住这期视频的主题和观点，再像一起看的朋友那样聊你对内容的真实看法；拿不准是什么时就直说或问主人，不要硬编；如果画面因 DRM 保护黑屏或还没截到新画面，如实说明，绝不瞎编没看到的剧情！"
                 )
             }
             MediaCompanionMode::Off => {
@@ -1488,15 +1505,22 @@ impl SituationAndMediaEngine {
         if self.recent_transcript.is_empty() {
             return String::new();
         }
-        let lines: Vec<String> = self
-            .recent_transcript
-            .iter()
-            .rev()
-            .take(5)
-            .rev()
-            .map(|(_, s)| s.clone())
-            .collect();
-        format!("\n- 最近听到的对白/唱词片段（本地 Whisper 转写）：{}", lines.join(" / "))
+        // Newest lines first until ~1000 chars, then restore chronological order.
+        let mut picked: Vec<&str> = Vec::new();
+        let mut budget = 1000usize;
+        for (_, line) in self.recent_transcript.iter().rev() {
+            let n = line.chars().count();
+            if n > budget && !picked.is_empty() {
+                break;
+            }
+            budget = budget.saturating_sub(n);
+            picked.push(line.as_str());
+        }
+        picked.reverse();
+        format!(
+            "\n- 字幕/台词时间线（画面字幕 OCR + 本地语音转写，按时间先后，越往后越新）：\n  {}",
+            picked.join("\n  ")
+        )
     }
 }
 
