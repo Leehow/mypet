@@ -764,6 +764,14 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // Periodic 8s Agency-Driven Media Co-Presence lifecycle check (autonomous join/exit & sleep/privacy sync)
+            if tick_counter % 8 == 0 {
+                let mb = tick_brain.clone();
+                tokio::spawn(async move {
+                    mb.tick_media_agency().await;
+                });
+            }
+
             // Periodic 60s continuous-life checkpoint & relationship-trust sync so restarts NEVER lose cycle/sleep/personality!
             if tick_counter % 60 == 0 {
                 if let Ok(trust) = tick_memory.relationship_trust_score() {
@@ -835,10 +843,11 @@ async fn main() -> Result<()> {
                 }
                 OrganismEvent::DesktopDigestChanged {
                     app,
+                    bundle_id,
                     title,
                     ocr_diff,
+                    idle_secs,
                     privacy_redacted,
-                    ..
                 } => {
                     let line = if privacy_redacted {
                         format!("[隐私遮蔽] {app}")
@@ -846,6 +855,75 @@ async fn main() -> Result<()> {
                         format!("[{app}] {title} | {ocr_diff}")
                     };
                     handler_working.lock().await.push("desktop", line, pe.ts_unix);
+                    let sb = handler_brain.clone();
+                    let ts = pe.ts_unix;
+                    tokio::spawn(async move {
+                        sb.ingest_desktop_digest_and_maybe_infer(
+                            &app,
+                            &bundle_id,
+                            &title,
+                            &ocr_diff,
+                            idle_secs,
+                            privacy_redacted,
+                            ts,
+                        )
+                        .await;
+                    });
+                }
+                OrganismEvent::AudioListening {
+                    playing,
+                    source_app,
+                    track_title,
+                    bpm,
+                    energy,
+                    bass_energy,
+                    mid_energy,
+                    treble_energy,
+                    vibe_label,
+                    is_video_context,
+                    lyrics_snippet,
+                } => {
+                    // Passive ear perception ONLY — NEVER forces dancing or overrides activity!
+                    // DaFeiYu enters Music/Video co-presence strictly by her own autonomous agency or host invitation.
+                    handler_brain.update_passive_media(
+                        playing,
+                        &source_app,
+                        &track_title,
+                        bpm,
+                        energy,
+                        bass_energy,
+                        mid_energy,
+                        treble_energy,
+                        &vibe_label,
+                        is_video_context,
+                        &lyrics_snippet,
+                        pe.ts_unix,
+                    );
+                }
+                OrganismEvent::VideoFrameDigest {
+                    source_app,
+                    window_title,
+                    frame_path,
+                    transcript_chunk,
+                    scene_change_score,
+                    audio_spike,
+                    is_music_lyrics,
+                } => {
+                    let vb = handler_brain.clone();
+                    let ts = pe.ts_unix;
+                    tokio::spawn(async move {
+                        vb.ingest_video_frame_digest(
+                            &source_app,
+                            &window_title,
+                            frame_path,
+                            &transcript_chunk,
+                            scene_change_score,
+                            audio_spike,
+                            is_music_lyrics,
+                            ts,
+                        )
+                        .await;
+                    });
                 }
                 OrganismEvent::ConsumableFed { item_id } => {
                     handler_brain.record_host_interaction();
@@ -1204,6 +1282,65 @@ async fn main() -> Result<()> {
                     let r = handler_remote.clone();
                     tokio::spawn(async move {
                         r.broadcast_status().await;
+                    });
+                }
+                OrganismEvent::Command(CommandAction::SetMediaCompanion {
+                    mode,
+                    target_app,
+                    source_title,
+                    invited,
+                }) => {
+                    let mb = handler_brain.clone();
+                    let body = handler_body.clone();
+                    let ts = pe.ts_unix;
+                    tokio::spawn(async move {
+                        let parsed = pet_brain::MediaCompanionMode::parse(&mode);
+                        let outcome = mb
+                            .set_media_companion_mode(parsed, target_app, source_title, invited, ts)
+                            .await;
+                        let notice = match outcome.mode {
+                            pet_brain::MediaCompanionMode::Music => {
+                                "🎧 好耶！戴上耳机，跟你一起听歌踩拍啦~"
+                            }
+                            pet_brain::MediaCompanionMode::Video => {
+                                "🍿 端好小板凳啦！我来跟你一起看视频~"
+                            }
+                            pet_brain::MediaCompanionMode::Off => {
+                                "好的，那我先摘下耳机自己玩一会儿~"
+                            }
+                        };
+                        let mood = match outcome.mode {
+                            pet_brain::MediaCompanionMode::Music => "play_headphones",
+                            pet_brain::MediaCompanionMode::Video => "aff_peek",
+                            pet_brain::MediaCompanionMode::Off => "active_happy",
+                        };
+                        let _ = body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: Uuid::new_v4().to_string(),
+                                kind: "activity".to_string(),
+                                delta: notice.to_string(),
+                                mood: Some(mood.to_string()),
+                                provider: Some("media_companion".to_string()),
+                            })
+                            .await;
+                    });
+                }
+                OrganismEvent::Command(CommandAction::SetPrivacyPause {
+                    paused,
+                    duration_secs,
+                    clear_cache,
+                }) => {
+                    let pb = handler_brain.clone();
+                    let ts = pe.ts_unix;
+                    tokio::spawn(async move {
+                        pb.set_privacy_pause(paused, duration_secs, clear_cache, ts)
+                            .await;
+                    });
+                }
+                OrganismEvent::Command(CommandAction::QuerySituationState) => {
+                    let sb = handler_brain.clone();
+                    tokio::spawn(async move {
+                        sb.broadcast_situation_and_media_status().await;
                     });
                 }
                 OrganismEvent::Command(CommandAction::TriggerEvolution {

@@ -762,6 +762,83 @@ async fn main() -> Result<()> {
             }
         }
 
+        "situation" => {
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::QuerySituationState),
+            )
+            .await?;
+            let mut got_sit = false;
+            let mut got_media = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while (!got_sit || !got_media) && tokio::time::Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if let Ok(Ok(Some(env))) =
+                    tokio::time::timeout(rem, read_frame::<_, IpcEnvelope<KernelMessage>>(&mut stream)).await
+                {
+                    match env.message {
+                        KernelMessage::SituationStatus { .. } => {
+                            got_sit = true;
+                            print_kernel_msg(&env.message, json_mode)?;
+                        }
+                        KernelMessage::MediaCompanionStatus { .. } => {
+                            got_media = true;
+                            print_kernel_msg(&env.message, json_mode)?;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        "media" => {
+            let mode = args.get(1).map(String::as_str).unwrap_or("off").to_string();
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::SetMediaCompanion {
+                    mode,
+                    target_app: None,
+                    source_title: None,
+                    invited: true,
+                }),
+            )
+            .await?;
+            if let Some(m) = wait_for_message(&mut stream, Duration::from_secs(4), |m| {
+                matches!(m, KernelMessage::MediaCompanionStatus { .. })
+            })
+            .await?
+            {
+                print_kernel_msg(&m, json_mode)?;
+            }
+        }
+
+        "privacy" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("pause");
+            let (paused, duration_secs, clear_cache) = match sub {
+                "resume" | "off" => (false, None, false),
+                "clear" => (false, None, true),
+                _ => (true, Some(1800), true),
+            };
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::SetPrivacyPause {
+                    paused,
+                    duration_secs,
+                    clear_cache,
+                }),
+            )
+            .await?;
+            if let Some(m) = wait_for_message(&mut stream, Duration::from_secs(4), |m| {
+                matches!(m, KernelMessage::SituationStatus { .. })
+            })
+            .await?
+            {
+                print_kernel_msg(&m, json_mode)?;
+            }
+        }
+
         "watch" => {
             while let Some(env) = read_frame::<_, IpcEnvelope<KernelMessage>>(&mut stream).await? {
                 if json_mode {
@@ -881,6 +958,42 @@ fn print_kernel_msg(msg: &KernelMessage, json_mode: bool) -> Result<()> {
             if let Some(e) = error {
                 println!("  error: {e}");
             }
+        }
+        KernelMessage::MediaCompanionStatus {
+            mode,
+            invited_by_host,
+            target_app,
+            title,
+            reason,
+            ..
+        } => {
+            println!(
+                "[media mode={mode} invited={invited_by_host}] app={:?} title={:?} — {reason}",
+                target_app, title
+            );
+        }
+        KernelMessage::SituationStatus {
+            current_activity,
+            inferred_goal,
+            confidence,
+            flow_depth,
+            interruptibility,
+            attention_budget_used_hour,
+            attention_budget_limit_hour,
+            privacy_paused_until,
+            ..
+        } => {
+            println!(
+                "[situation conf={:.0}% flow={:.0}% intr={:.0}% budget={}/{}] {} | goal={} | privacy_paused={}",
+                confidence * 100.0,
+                flow_depth * 100.0,
+                interruptibility * 100.0,
+                attention_budget_used_hour,
+                attention_budget_limit_hour,
+                current_activity,
+                inferred_goal,
+                privacy_paused_until.is_some()
+            );
         }
         other => {
             println!("{}", serde_json::to_string(other)?);

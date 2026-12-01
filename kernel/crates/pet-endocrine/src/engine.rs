@@ -88,6 +88,13 @@ pub struct EndocrineEngine {
     plugins: Vec<Box<dyn GlandPlugin>>,
     sleep_arch: SleepArchitecturePlugin,
     cardiac: CardiacAutonomicPlugin,
+    /// Authoritative media co-presence mode ("off" | "music" | "video") owned by BrainEngine.
+    /// Passive system audio alone never hijacks DaFeiYu's physiology unless she chose to join!
+    active_media_mode: String,
+    /// Ephemeral live system-audio music listening state (Salimpoor 2011; Koelsch 2014; Bernardi 2006)
+    listening_music_until_unix: u64,
+    listening_music_bpm: f32,
+    listening_music_energy: f32,
     last_snapshot: ModulatorSnapshot,
 }
 
@@ -102,6 +109,10 @@ impl EndocrineEngine {
             plugins: Vec::new(),
             sleep_arch: SleepArchitecturePlugin::default(),
             cardiac: CardiacAutonomicPlugin::default(),
+            active_media_mode: "off".to_string(),
+            listening_music_until_unix: 0,
+            listening_music_bpm: 0.0,
+            listening_music_energy: 0.0,
             last_snapshot: ModulatorSnapshot::default(),
         };
         engine.register_plugin(Box::new(SoulWeightsPlugin::from_archetype(
@@ -254,6 +265,48 @@ impl EndocrineEngine {
                 }
                 OrganismEvent::DesktopDigestChanged { idle_secs, .. } => {
                     self.core.last_user_idle_secs = *idle_secs;
+                }
+                OrganismEvent::MediaCompanionChanged { mode, .. } => {
+                    let norm = mode.trim().to_ascii_lowercase();
+                    self.active_media_mode = match norm.as_str() {
+                        "music" | "video" => norm,
+                        _ => "off".to_string(),
+                    };
+                    if self.active_media_mode != "music" {
+                        self.listening_music_until_unix = 0;
+                        self.listening_music_energy = 0.0;
+                    }
+                    if self.active_media_mode == "video" {
+                        self.listening_music_until_unix = now_unix.saturating_add(45);
+                    }
+                }
+                OrganismEvent::AudioListening {
+                    playing,
+                    bpm,
+                    energy,
+                    ..
+                } => {
+                    if *playing && self.active_media_mode == "music" {
+                        self.listening_music_until_unix = now_unix.saturating_add(16);
+                        self.listening_music_bpm = *bpm;
+                        self.listening_music_energy = energy.clamp(0.0, 1.0);
+                        // Salimpoor et al. (2011) Nature Neurosci & Koelsch (2014):
+                        // Pleasant co-listened music gently boosts endorphins and eases mental fatigue!
+                        self.interoception.endorphin =
+                            (self.interoception.endorphin + 0.025).min(0.98);
+                        self.interoception.mental_fatigue =
+                            (self.interoception.mental_fatigue - 0.014).max(0.02);
+                    } else if *playing && self.active_media_mode == "video" {
+                        self.listening_music_until_unix = now_unix.saturating_add(24);
+                        self.listening_music_energy = energy.clamp(0.0, 1.0);
+                        self.interoception.endorphin =
+                            (self.interoception.endorphin + 0.012).min(0.98);
+                        self.interoception.mental_fatigue =
+                            (self.interoception.mental_fatigue - 0.008).max(0.02);
+                    } else if !*playing || self.active_media_mode == "off" {
+                        self.listening_music_until_unix = 0;
+                        self.listening_music_energy = 0.0;
+                    }
                 }
                 OrganismEvent::UserPetted { intensity } => {
                     self.core.base_irritability =
@@ -717,6 +770,29 @@ impl EndocrineEngine {
         snap.genome_summary = self.genome.summary_zh();
         if snap.personality_summary.is_empty() {
             snap.personality_summary = self.personality.summary_zh();
+        }
+
+        // 7c. Live Music / Video Co-Presence Neuroscience Coupling (Salimpoor 2011; Koelsch 2014; Bernardi 2006):
+        //     ONLY engages when DaFeiYu has actively chosen (or been invited) to co-listen / co-watch!
+        if !is_asleep && now_unix <= self.listening_music_until_unix {
+            if self.active_media_mode == "music" && self.listening_music_energy > 0.05 {
+                let e = self.listening_music_energy;
+                snap.dopamine_seeking = (snap.dopamine_seeking + 0.055 * e + 0.025).clamp(0.0, 1.0);
+                snap.serotonin_serenity = (snap.serotonin_serenity + 0.035).clamp(0.0, 1.0);
+                snap.cortisol_stress = (snap.cortisol_stress - 0.045).clamp(0.0, 1.0);
+                if self.listening_music_bpm >= 106.0 {
+                    snap.heart_rate_bpm = (snap.heart_rate_bpm + 2.8 * e).clamp(48.0, 132.0);
+                    snap.somatic_tags.push("正在听歌踩拍 🎵".to_string());
+                } else {
+                    snap.vagal_tone = (snap.vagal_tone + 0.035).clamp(0.10, 0.98);
+                    snap.somatic_tags.push("戴耳机听歌放松 🎧".to_string());
+                }
+            } else if self.active_media_mode == "video" {
+                snap.oxytocin_bond = (snap.oxytocin_bond + 0.035).clamp(0.0, 1.0);
+                snap.serotonin_serenity = (snap.serotonin_serenity + 0.025).clamp(0.0, 1.0);
+                snap.cortisol_stress = (snap.cortisol_stress - 0.030).clamp(0.0, 1.0);
+                snap.somatic_tags.push("一起看视频中 🍿".to_string());
+            }
         }
 
         // 8. Unified Whole-Body Coupling: Stamina × Cognitive Entropy × Mindset × Animation × Speech/Voice!
@@ -1268,5 +1344,64 @@ mod pose_tests {
             cost_fatigued > cost_fresh * 1.45,
             "Marcora (2009) & Craven (2022): fatigued/sleepy RPE must amplify task ATP cost (fresh={cost_fresh:.2} vs fatigued={cost_fatigued:.2})"
         );
+    }
+
+    #[test]
+    fn music_listening_only_couples_when_companion_mode_active() {
+        let cfg = pet_spine::PetConfig::default();
+        let mut engine = EndocrineEngine::from_config(&cfg);
+        let now = 1_700_000_000_u64;
+        let base = engine.tick(1.0, now, &[]);
+
+        // 1. Passive background audio while mode == "off" must NOT hijack physiology or force groove tags!
+        let passive = engine.tick(
+            1.0,
+            now + 1,
+            &[OrganismEvent::AudioListening {
+                playing: true,
+                source_app: "Safari · Suno".to_string(),
+                track_title: "Midnight Whale Disco".to_string(),
+                bpm: 124.0,
+                energy: 0.72,
+                bass_energy: 0.65,
+                mid_energy: 0.50,
+                treble_energy: 0.44,
+                vibe_label: "动感舞曲/强低音鼓点".to_string(),
+                is_video_context: false,
+                lyrics_snippet: String::new(),
+            }],
+        );
+        assert!(
+            !passive.somatic_tags.iter().any(|t| t.contains("正在听歌踩拍")),
+            "Passive audio must not force groove tag when DaFeiYu chose not to join"
+        );
+
+        // 2. Once DaFeiYu joins Music co-presence (invited or autonomous), full neuroscience coupling engages!
+        let disco = engine.tick(
+            1.0,
+            now + 2,
+            &[
+                OrganismEvent::MediaCompanionChanged {
+                    mode: "music".to_string(),
+                    invited_by_host: true,
+                },
+                OrganismEvent::AudioListening {
+                    playing: true,
+                    source_app: "Safari · Suno".to_string(),
+                    track_title: "Midnight Whale Disco".to_string(),
+                    bpm: 124.0,
+                    energy: 0.72,
+                    bass_energy: 0.65,
+                    mid_energy: 0.50,
+                    treble_energy: 0.44,
+                    vibe_label: "动感舞曲/强低音鼓点".to_string(),
+                    is_video_context: false,
+                    lyrics_snippet: String::new(),
+                },
+            ],
+        );
+        assert!(disco.dopamine_seeking > base.dopamine_seeking);
+        assert!(disco.endorphin > base.endorphin);
+        assert!(disco.somatic_tags.iter().any(|t| t.contains("正在听歌踩拍")));
     }
 }

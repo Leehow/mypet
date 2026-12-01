@@ -125,6 +125,30 @@ pub enum KernelMessage {
         relay: String,
         error: Option<String>,
     },
+    /// Authoritative Music / Video co-presence state owned by DaFeiYu's brain ("off" | "music" | "video").
+    /// SwiftUI gates beat-dance animations, keyframe capture, and local `mlx_whisper` transcription strictly on this!
+    MediaCompanionStatus {
+        mode: String,
+        invited_by_host: bool,
+        target_app: Option<String>,
+        title: Option<String>,
+        reason: String,
+        expires_at_unix: Option<u64>,
+    },
+    /// L4 Persistent Cognitive Situation State & Attention Gate telemetry pushed to shell / dashboard.
+    SituationStatus {
+        current_activity: String,
+        inferred_goal: String,
+        completed_steps: Vec<String>,
+        active_blockers: Vec<String>,
+        confidence: f32,
+        flow_depth: f32,
+        interruptibility: f32,
+        attention_budget_used_hour: u32,
+        attention_budget_limit_hour: u32,
+        privacy_paused_until: Option<u64>,
+        updated_unix: u64,
+    },
 }
 
 /// Complete live-state handoff bundle serialized during blue-green kernel hot-swap.

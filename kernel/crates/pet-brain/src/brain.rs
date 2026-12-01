@@ -7,6 +7,11 @@ use crate::expressions::ExpressionPicker;
 use crate::jev::JevClient;
 use crate::llm::{ChatMessage, LlmClient, LlmStreamChunk};
 use crate::nociceptor::MetacognitiveNociceptor;
+use crate::situation::{
+    parse_media_companion_intent, AttentionTriggerPayload, CompletedMediaSession,
+    HostSituationModel, MediaCompanionIntent, MediaCompanionMode, MediaTransitionOutcome,
+    SituationAndMediaEngine, SituationInferenceJson,
+};
 use crate::skills::{SkillKind, SkillRegistry};
 use crate::web_search::WebSearchPipeline;
 use anyhow::Result;
@@ -184,6 +189,9 @@ pub struct BrainEngine {
     recent_proactive_openers: Arc<StdRwLock<VecDeque<String>>>,
     /// Last proactive impulse category chosen so consecutive reach-outs naturally shift mood & angle
     last_proactive_impulse: Arc<StdRwLock<String>>,
+    /// Four-layer Perception -> Attention Gate -> L4 Persistent Situation Cognition
+    /// + Agency-Driven Music & Video Co-Presence + Privacy Pause Hard-Gate
+    pub situation_engine: Arc<StdRwLock<SituationAndMediaEngine>>,
     /// Live Agent execution workload tracker coupled to CardiacAutonomicPlugin (HR / HRV / HRR)
     workload_tracker: AgentWorkloadTracker,
 }
@@ -261,6 +269,15 @@ impl BrainEngine {
         ));
         let now_boot = chrono::Utc::now().timestamp().max(0) as u64;
         let proactive_enabled = config.organism.proactive_chat_enabled;
+        let watch_frames_dir = paths.live_dir().join("watch-frames");
+        let mut sit_engine = SituationAndMediaEngine::new(watch_frames_dir);
+        // Clean up any orphaned watch-frame PNGs from an earlier crash/restart
+        sit_engine.wipe_watch_frames();
+        if let Ok(Some((saved_json, _))) = memory.get_self_state_json("host_situation_model") {
+            if let Ok(saved) = serde_json::from_str::<HostSituationModel>(&saved_json) {
+                sit_engine.situation = saved;
+            }
+        }
         Self {
             config,
             blackboard,
@@ -299,8 +316,549 @@ impl BrainEngine {
             proactive_cancel: Arc::new(Mutex::new(None)),
             recent_proactive_openers: Arc::new(StdRwLock::new(VecDeque::with_capacity(10))),
             last_proactive_impulse: Arc::new(StdRwLock::new(String::new())),
+            situation_engine: Arc::new(StdRwLock::new(sit_engine)),
             workload_tracker: AgentWorkloadTracker::default(),
         }
+    }
+
+    /// Feeds an L1/L2 `DesktopDigestChanged` into L3 trajectory + Tier-0 Attention Gate.
+    /// Runs Tier-1 fast JSON situation delta inference ONLY when salience & hourly budget allow!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_desktop_digest_and_maybe_infer(
+        &self,
+        app: &str,
+        bundle_id: &str,
+        title: &str,
+        ocr_diff: &str,
+        idle_secs: u64,
+        privacy_redacted: bool,
+        now_unix: u64,
+    ) {
+        let snap = self.blackboard.latest();
+        let is_asleep = matches!(
+            snap.lifecycle_phase,
+            LifecyclePhase::NremConsolidating | LifecyclePhase::RemDreaming
+        );
+        let (maybe_trigger, status_msg) = {
+            let Ok(mut eng) = self.situation_engine.write() else {
+                return;
+            };
+            let trig = eng.ingest_desktop_digest(
+                app,
+                bundle_id,
+                title,
+                ocr_diff,
+                idle_secs,
+                privacy_redacted,
+                is_asleep,
+                now_unix,
+            );
+            let msg = eng.situation_status_message(now_unix);
+            (trig, msg)
+        };
+
+        // Keep shell dashboard in sync with live flow/interruptibility & heuristic updates
+        let _ = self.body.emit(status_msg).await;
+
+        let Some(trigger) = maybe_trigger else {
+            return;
+        };
+
+        let sit_arc = self.situation_engine.clone();
+        let llm = self.llm.clone();
+        let memory = self.memory.clone();
+        let body = self.body.clone();
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            let prev_goal = trigger.previous_situation.inferred_goal.clone();
+            let inferred = run_tier1_situation_inference(&llm, &trigger).await;
+            let now_done = chrono::Utc::now().timestamp().max(0) as u64;
+
+            let (updated_msg, save_json, milestone_summary) = {
+                let Ok(mut eng) = sit_arc.write() else {
+                    return;
+                };
+                if let Some((parsed, tokens_used, ms)) = inferred {
+                    bus.publish(OrganismEvent::MetabolicBill {
+                        source_limb: "situation_attention_gate".to_string(),
+                        stamina_spent: 0.15,
+                        tokens_used,
+                        success: true,
+                        duration_ms: ms,
+                    });
+                    eng.apply_situation_inference(parsed, now_done);
+                    let json = serde_json::to_string(&eng.situation).ok();
+                    let milestone = if eng.situation.confidence >= 0.72
+                        && !eng.situation.inferred_goal.is_empty()
+                        && eng.situation.inferred_goal != prev_goal
+                    {
+                        Some(format!(
+                            "[情景感知] 观察到主人当前在做：{}；目标：{}{}",
+                            eng.situation.current_activity,
+                            eng.situation.inferred_goal,
+                            if eng.situation.active_blockers.is_empty() {
+                                String::new()
+                            } else {
+                                format!("；卡点：{}", eng.situation.active_blockers.join("；"))
+                            }
+                        ))
+                    } else {
+                        None
+                    };
+                    (Some(eng.situation_status_message(now_done)), json, milestone)
+                } else {
+                    eng.attention.mark_llm_finished();
+                    eng.apply_local_heuristic_situation(now_done);
+                    (Some(eng.situation_status_message(now_done)), None, None)
+                }
+            };
+
+            if let Some(json) = save_json {
+                let _ = memory.set_self_state_json("host_situation_model", &json);
+            }
+            if let Some(summary) = milestone_summary {
+                let _ = memory.record_episode_in_realm(
+                    &summary,
+                    &trigger.timeline_text,
+                    0.25,
+                    REALM_REAL_EXPERIENCE,
+                );
+            }
+            if let Some(msg) = updated_msg {
+                let _ = body.emit(msg).await;
+            }
+        });
+    }
+
+    /// Updates passive system audio/media awareness (zero forced dancing or activity takeover!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_passive_media(
+        &self,
+        playing: bool,
+        source_app: &str,
+        track_title: &str,
+        bpm: f32,
+        energy: f32,
+        bass_energy: f32,
+        mid_energy: f32,
+        treble_energy: f32,
+        vibe_label: &str,
+        is_video_context: bool,
+        lyrics_snippet: &str,
+        now_unix: u64,
+    ) {
+        if let Ok(mut eng) = self.situation_engine.write() {
+            eng.update_passive_media(
+                playing,
+                source_app,
+                track_title,
+                bpm,
+                energy,
+                bass_energy,
+                mid_energy,
+                treble_energy,
+                vibe_label,
+                is_video_context,
+                lyrics_snippet,
+                now_unix,
+            );
+        }
+    }
+
+    /// Ingests a rolling video keyframe and/or local `mlx_whisper` transcript while actively co-watching/co-listening.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_video_frame_digest(
+        &self,
+        source_app: &str,
+        window_title: &str,
+        frame_path: Option<String>,
+        transcript_chunk: &str,
+        scene_change_score: f32,
+        audio_spike: f32,
+        is_music_lyrics: bool,
+        now_unix: u64,
+    ) {
+        let should_comment = {
+            let Ok(mut eng) = self.situation_engine.write() else {
+                return;
+            };
+            eng.ingest_video_frame_digest(
+                source_app,
+                window_title,
+                frame_path,
+                transcript_chunk,
+                now_unix,
+            );
+            let strong_moment = scene_change_score >= 0.28 || audio_spike >= 0.52;
+            let cooldown_ok = now_unix.saturating_sub(eng.last_watch_commentary_unix) >= 95;
+            let has_context = !eng.recent_transcript.is_empty() || !eng.recent_keyframes.is_empty();
+            if eng.media_mode == MediaCompanionMode::Video
+                && !is_music_lyrics
+                && strong_moment
+                && cooldown_ok
+                && has_context
+                && eng.situation.interruptibility >= 0.35
+                && !self.proactive_in_flight.load(Ordering::SeqCst)
+            {
+                eng.last_watch_commentary_unix = now_unix;
+                let frames = eng.latest_video_keyframes(2, now_unix);
+                let title = eng
+                    .media_title
+                    .clone()
+                    .unwrap_or_else(|| window_title.to_string());
+                let lines: Vec<String> = eng
+                    .recent_transcript
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .rev()
+                    .map(|(_, s)| s.clone())
+                    .collect();
+                Some((frames, title, lines))
+            } else {
+                None
+            }
+        };
+
+        let Some((frames, title, lines)) = should_comment else {
+            return;
+        };
+
+        // Optional low-frequency, gentle watch-together reaction (max 1 line every ~95s on big scene/audio moments!)
+        let turn_seq_before = self.dialog_turn_seq.load(Ordering::SeqCst);
+        let snap = self.blackboard.latest();
+        if matches!(
+            snap.lifecycle_phase,
+            LifecyclePhase::NremConsolidating | LifecyclePhase::RemDreaming
+        ) {
+            return;
+        }
+        let transcript_summary = if lines.is_empty() {
+            "（刚切换画面，暂未听清对白）".to_string()
+        } else {
+            lines.join(" / ")
+        };
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: format!(
+                    "你是蓝色小鲸鱼女仆「{}」，正和主人一起看视频《{}》。\n\
+                     请结合眼前画面关键帧和最近听到的台词，随口发一句极简自然、像身边朋友一起看片时的轻声吐槽或感叹（12~34个中文字，只说一句，绝不剧透，绝不编造画面里没看到的东西，也不要用“主人你觉得呢”这种客服反问）。",
+                    self.config.organism.name, title
+                ),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: format!(
+                    "最近听到的视频声音/台词：{transcript_summary}\n请根据画面和台词说一句简短自然的陪看感叹。"
+                ),
+            },
+        ];
+        if let Ok(Some(comp)) = self
+            .llm
+            .complete_streaming_multimodal(&msgs, &frames, true, None)
+            .await
+        {
+            if self.dialog_turn_seq.load(Ordering::SeqCst) != turn_seq_before {
+                return;
+            }
+            let text = comp.content.trim().to_string();
+            if !text.is_empty() && text.chars().count() <= 64 {
+                let _ = self
+                    .body
+                    .emit(KernelMessage::StreamEvent {
+                        message_id: Uuid::new_v4().to_string(),
+                        kind: "activity".to_string(),
+                        delta: format!("🍿 {text}"),
+                        mood: Some("aff_peek".to_string()),
+                        provider: Some("watch_together".to_string()),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    /// Authoritatively switches Music / Video co-presence mode (from host chat, MenuBar, or CLI),
+    /// syncing `pet-endocrine`, SwiftUI shell, and episodic aesthetic memory.
+    pub async fn set_media_companion_mode(
+        &self,
+        mode: MediaCompanionMode,
+        target_app: Option<String>,
+        title: Option<String>,
+        invited: bool,
+        now_unix: u64,
+    ) -> MediaTransitionOutcome {
+        let outcome = {
+            let Ok(mut eng) = self.situation_engine.write() else {
+                return MediaTransitionOutcome {
+                    changed: false,
+                    status_msg: KernelMessage::MediaCompanionStatus {
+                        mode: "off".to_string(),
+                        invited_by_host: false,
+                        target_app: None,
+                        title: None,
+                        reason: String::new(),
+                        expires_at_unix: None,
+                    },
+                    mode: MediaCompanionMode::Off,
+                    invited_by_host: false,
+                    announcement: None,
+                    completed_session: None,
+                };
+            };
+            eng.apply_host_media_command(mode, target_app, title, invited, now_unix)
+        };
+        self.apply_media_transition_side_effects(&outcome).await;
+        outcome
+    }
+
+    /// Periodic autonomous agency check: lets DaFeiYu decide for herself whether to join
+    /// playing music/video, or naturally step out when media stops / session expires / sleepy!
+    pub async fn tick_media_agency(&self) {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let snap = self.blackboard.latest();
+        let is_asleep = matches!(
+            snap.lifecycle_phase,
+            LifecyclePhase::NremConsolidating | LifecyclePhase::RemDreaming
+        );
+        let is_surfing = self.surf_cancel.lock().await.is_some();
+        let receptivity = self.chat_receptivity();
+
+        let media_text_lower = self
+            .situation_engine
+            .read()
+            .map(|e| {
+                format!(
+                    "{} {} {}",
+                    e.passive_media.source_app,
+                    e.passive_media.track_title,
+                    e.passive_media.vibe_label
+                )
+                .to_lowercase()
+            })
+            .unwrap_or_default();
+        let taste_resonance = if media_text_lower.trim().is_empty() {
+            0.0
+        } else {
+            self.digital_life
+                .dynamic_interest_resonance(&media_text_lower)
+        };
+
+        let maybe_outcome = {
+            let Ok(mut eng) = self.situation_engine.write() else {
+                return;
+            };
+            eng.tick_media_agency(
+                &snap,
+                taste_resonance,
+                is_asleep,
+                is_surfing,
+                receptivity,
+                now,
+            )
+        };
+
+        if let Some(outcome) = maybe_outcome {
+            self.apply_media_transition_side_effects(&outcome).await;
+        }
+    }
+
+    async fn apply_media_transition_side_effects(&self, outcome: &MediaTransitionOutcome) {
+        self.bus.publish(OrganismEvent::MediaCompanionChanged {
+            mode: outcome.mode.as_str().to_string(),
+            invited_by_host: outcome.invited_by_host,
+        });
+        let _ = self.body.emit(outcome.status_msg.clone()).await;
+
+        match outcome.mode {
+            MediaCompanionMode::Music => {
+                self.set_activity("🎧 正在和主人一起听歌踩拍~".to_string());
+            }
+            MediaCompanionMode::Video => {
+                self.set_activity("🍿 正在端着小板凳和主人一起看视频~".to_string());
+            }
+            MediaCompanionMode::Off => {
+                if outcome.changed {
+                    self.set_activity("摘下耳机回到自己的小节奏啦~".to_string());
+                }
+            }
+        }
+
+        if let Some((text, mood)) = &outcome.announcement {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: Uuid::new_v4().to_string(),
+                    kind: "activity".to_string(),
+                    delta: text.clone(),
+                    mood: Some(mood.clone()),
+                    provider: Some("media_agency".to_string()),
+                })
+                .await;
+        }
+
+        if let Some(session) = &outcome.completed_session {
+            let snap = self.blackboard.latest();
+            self.record_completed_media_session(session, &snap);
+        }
+    }
+
+    fn record_completed_media_session(
+        &self,
+        session: &CompletedMediaSession,
+        snap: &ModulatorSnapshot,
+    ) {
+        let mins = (session.duration_secs / 60).max(1);
+        let tag = if session.mode == MediaCompanionMode::Video {
+            "一起看视频"
+        } else {
+            "共同听歌"
+        };
+        let origin = if session.invited_by_host {
+            "应主人邀请"
+        } else {
+            "自己凑过去"
+        };
+        let hl = if session.highlights.is_empty() {
+            String::new()
+        } else {
+            format!("；印象片段：{}", session.highlights.join(" / "))
+        };
+        let summary = format!(
+            "[{tag}] {origin}和主人一起沉浸了约 {mins} 分钟：《{}》（来源：{} · {}）{hl}",
+            session.title,
+            session.source_app,
+            if session.vibe_label.is_empty() {
+                "共赏时刻"
+            } else {
+                session.vibe_label.as_str()
+            }
+        );
+        let valence = ((snap.endorphin + snap.dopamine_seeking) * 0.5 - snap.cortisol_stress * 0.3)
+            .clamp(-0.3, 0.9) as f64;
+        let ep_id = self
+            .memory
+            .record_episode_in_realm(&summary, &summary, valence, REALM_REAL_EXPERIENCE)
+            .ok();
+
+        // Gently evolve independent music / video aesthetic taste so REM dreams consolidate real preferences!
+        let topic = if session.mode == MediaCompanionMode::Video {
+            format!("视频品味:{}", session.title.chars().take(24).collect::<String>())
+        } else if !session.vibe_label.is_empty() {
+            format!("音乐品味:{}", session.vibe_label.chars().take(20).collect::<String>())
+        } else {
+            format!("音乐品味:{}", session.title.chars().take(24).collect::<String>())
+        };
+        let affinity = if session.duration_secs >= 300 {
+            0.72
+        } else {
+            0.48
+        };
+        let stance = format!(
+            "陪主人{tag}《{}》约{mins}分钟后感觉挺有意思",
+            session.title.chars().take(28).collect::<String>()
+        );
+        let _ = self.memory.upsert_interest_or_value(
+            &topic,
+            "shared",
+            "interest",
+            &stance,
+            affinity,
+            0.65,
+            Some("音视频共同经历"),
+            ep_id.as_deref(),
+        );
+    }
+
+    /// Upstream Privacy Hard-Gate pause ("闭眼捂耳") and rolling cache wipe.
+    pub async fn set_privacy_pause(
+        &self,
+        paused: bool,
+        duration_secs: Option<u64>,
+        clear_cache: bool,
+        now_unix: u64,
+    ) {
+        let (media_outcome, sit_msg) = {
+            let Ok(mut eng) = self.situation_engine.write() else {
+                return;
+            };
+            let mo = eng.set_privacy_pause(paused, duration_secs, clear_cache, now_unix);
+            let sm = eng.situation_status_message(now_unix);
+            (mo, sm)
+        };
+        if let Some(outcome) = media_outcome {
+            self.apply_media_transition_side_effects(&outcome).await;
+        }
+        let _ = self.body.emit(sit_msg).await;
+        if paused {
+            let dur_label = match duration_secs {
+                Some(d) if d >= 60 => format!("{} 分钟", d / 60),
+                Some(d) if d > 0 => format!("{d} 秒"),
+                _ => "手动恢复前".to_string(),
+            };
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: Uuid::new_v4().to_string(),
+                    kind: "activity".to_string(),
+                    delta: format!("🙈 已开启隐私暂停（{dur_label}），乖乖闭眼捂耳并清空临时帧~"),
+                    mood: Some("aff_shy_hide".to_string()),
+                    provider: Some("privacy".to_string()),
+                })
+                .await;
+        } else if clear_cache {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: Uuid::new_v4().to_string(),
+                    kind: "activity".to_string(),
+                    delta: "🧹 已清空本地临时视频帧与情景轨迹缓存，感知恢复正常~".to_string(),
+                    mood: Some("active_happy".to_string()),
+                    provider: Some("privacy".to_string()),
+                })
+                .await;
+        } else {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: Uuid::new_v4().to_string(),
+                    kind: "activity".to_string(),
+                    delta: "👀 隐私暂停已解除，重新睁开眼睛陪伴主人啦~".to_string(),
+                    mood: Some("joy_wave".to_string()),
+                    provider: Some("privacy".to_string()),
+                })
+                .await;
+        }
+    }
+
+    pub async fn broadcast_situation_and_media_status(&self) {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let pair = self.situation_engine.write().ok().map(|mut eng| {
+            (
+                eng.media_status_message(),
+                eng.situation_status_message(now),
+            )
+        });
+        if let Some((m_msg, s_msg)) = pair {
+            let _ = self.body.emit(m_msg).await;
+            let _ = self.body.emit(s_msg).await;
+        }
+    }
+
+    fn situation_prompt_block(&self) -> String {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        self.situation_engine
+            .write()
+            .map(|mut eng| eng.situation_prompt_block(now))
+            .unwrap_or_default()
+    }
+
+    fn media_prompt_block(&self) -> String {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        self.situation_engine
+            .write()
+            .map(|mut eng| eng.media_prompt_block(now))
+            .unwrap_or_default()
     }
 
     pub fn enter_workload(&self, load: f32, label: impl Into<String>) -> WorkloadGuard {
@@ -748,6 +1306,26 @@ impl BrainEngine {
 
         // Natural-language schedule adjustment: host tells DaFeiYu their work hours / overtime / day off in chat!
         let schedule_note = self.maybe_apply_conversational_schedule(prompt, now);
+
+        // Agency + Host Invitation gate for Music / Video Co-Presence:
+        // If host explicitly invites DaFeiYu to listen/watch together or asks her to stop,
+        // transition authoritatively BEFORE crafting her reply!
+        if let Some(intent) = parse_media_companion_intent(prompt) {
+            match intent {
+                MediaCompanionIntent::JoinMusic => {
+                    self.set_media_companion_mode(MediaCompanionMode::Music, None, None, true, now)
+                        .await;
+                }
+                MediaCompanionIntent::JoinVideo => {
+                    self.set_media_companion_mode(MediaCompanionMode::Video, None, None, true, now)
+                        .await;
+                }
+                MediaCompanionIntent::Leave => {
+                    self.set_media_companion_mode(MediaCompanionMode::Off, None, None, false, now)
+                        .await;
+                }
+            }
+        }
 
         let snap = self.blackboard.latest();
         let readiness = self.llm.readiness();
@@ -1513,9 +2091,22 @@ impl BrainEngine {
         for extra in &skill_context_blocks {
             system_prompt.push_str(extra);
         }
-        let user_content_for_llm = if image_paths.is_empty() {
-            prompt.to_string()
+        // When actively co-watching video and user didn't paste their own screenshots,
+        // automatically attach up to 2 recent rolling keyframes so multimodal vision sees the live video!
+        let watch_keyframes: Vec<String> = if image_paths.is_empty() {
+            self.situation_engine
+                .read()
+                .map(|eng| eng.latest_video_keyframes(2, now))
+                .unwrap_or_default()
         } else {
+            Vec::new()
+        };
+        let effective_image_paths: Vec<String> = if !image_paths.is_empty() {
+            image_paths.clone()
+        } else {
+            watch_keyframes.clone()
+        };
+        let user_content_for_llm = if !image_paths.is_empty() {
             tool_trace.push(format!("pasted_images:{}", image_paths.len()));
             let names: Vec<String> = image_paths
                 .iter()
@@ -1539,6 +2130,14 @@ impl BrainEngine {
                     names.join(", ")
                 ),
             }
+        } else if !watch_keyframes.is_empty() {
+            tool_trace.push(format!("watch_keyframes:{}", watch_keyframes.len()));
+            format!(
+                "{prompt}\n\n[系统附带了你们正在一起看的视频最近 {} 张实时画面关键帧，请直接结合画面与台词自然聊]",
+                watch_keyframes.len()
+            )
+        } else {
+            prompt.to_string()
         };
         // Use STRICTLY prior dialog turns (`user` / `assistant`) normalized into clean alternating roles!
         let messages = build_dialog_messages(system_prompt, prior_dialog, user_content_for_llm, 14);
@@ -1704,7 +2303,7 @@ impl BrainEngine {
         }
         let llm_res = self
             .llm
-            .complete_streaming_multimodal(&messages, &image_paths, prefer_fast, Some(chunk_tx))
+            .complete_streaming_multimodal(&messages, &effective_image_paths, prefer_fast, Some(chunk_tx))
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "complete_streaming error; degrading gracefully");
@@ -2876,6 +3475,15 @@ impl BrainEngine {
             if snap.focus_guard >= 0.78 || snap.social_saturation >= 0.76 {
                 return None;
             }
+            // Protect host deep-focus flow inferred by L4 Situation Cognition!
+            let deep_flow_do_not_disturb = self
+                .situation_engine
+                .read()
+                .map(|eng| eng.situation.flow_depth >= 0.78 && eng.situation.interruptibility < 0.28)
+                .unwrap_or(false);
+            if deep_flow_do_not_disturb {
+                return None;
+            }
             if self.surf_cancel.lock().await.is_some() {
                 return None;
             }
@@ -3251,7 +3859,50 @@ impl BrainEngine {
             }
         }
 
-        // 2. Inner life: autonomous goals, personal diary / dream notes, real non-proactive activities, wishlist craving
+        // 2. Inner life: active co-presence media, L4 persistent situation blockers, autonomous goals, diary, wishlist
+        let now_seed = chrono::Utc::now().timestamp().max(0) as u64;
+        if let Ok(eng) = self.situation_engine.read() {
+            if eng.media_mode == MediaCompanionMode::Music && eng.passive_media.playing {
+                let title = eng.media_title.as_deref().unwrap_or("");
+                let src = eng.media_target_app.as_deref().unwrap_or("系统音频");
+                let label = if !title.is_empty() {
+                    format!(
+                        "正戴着耳机和主人一起听《{}》（{} · 约 {:.0} BPM · {}）",
+                        title,
+                        src,
+                        eng.passive_media.bpm.max(60.0),
+                        eng.passive_media.vibe_label
+                    )
+                } else {
+                    format!(
+                        "正戴着耳机一起听歌（约 {:.0} BPM · {}），跟着节奏轻晃",
+                        eng.passive_media.bpm.max(60.0),
+                        eng.passive_media.vibe_label
+                    )
+                };
+                if !topic_already_echoed(&label, recent_openers) {
+                    seeds.inner_life.push(label);
+                }
+            } else if eng.media_mode == MediaCompanionMode::Video {
+                let title = eng.media_title.as_deref().unwrap_or("主人的视频");
+                let label = format!("正和主人一起看视频《{title}》");
+                if !topic_already_echoed(&label, recent_openers) {
+                    seeds.inner_life.push(label);
+                }
+            }
+            let conf = eng.decayed_confidence(now_seed);
+            if conf >= 0.70 && !eng.situation.active_blockers.is_empty() && eng.situation.interruptibility >= 0.45 {
+                let b = eng.situation.active_blockers.join(" / ");
+                let label = format!(
+                    "看主人刚才在做「{}」好像遇到点小卡壳（{}），想轻轻关心一句",
+                    truncate_clean(&eng.situation.current_activity, 30),
+                    truncate_clean(&b, 40)
+                );
+                if !topic_already_echoed(&label, recent_openers) {
+                    seeds.inner_life.push(label);
+                }
+            }
+        }
         if let Ok(goals) = self.memory.list_autonomous_goals(Some("active"), 5) {
             for g in goals {
                 if !topic_already_echoed(&g.title, recent_openers) {
@@ -3717,6 +4368,8 @@ impl BrainEngine {
              - 你可以直接执行命令行、读取主人当前打开的终端窗口输出/报错、拉起新的 Terminal.app 窗口，也可以直接调用本机已安装的 `codex`（如 `codex exec` / 交互式 `codex`）、`claude`、`grok`、`agy`、`git`、`gh`、`tmux` 等 CLI 工具；高危/破坏性命令会自动弹签字单请主人确认。\n\
              - 严禁再说「我这边没有终端 / 操控不了终端 / 接不上 Codex CLI」；如果主人让你用终端或拉起 CLI 干活，直接爽快接下即可！";
 
+        let situation_block = self.situation_prompt_block();
+        let live_media_block = self.media_prompt_block();
         let digital_life_block = self.digital_life.build_prompt_context_block(
             prompt,
             snap,
@@ -3732,7 +4385,7 @@ impl BrainEngine {
              - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
              - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、操控终端跑命令或拉起 Codex/Claude、实时搜全网和 X 动态、把论文或 PPT 里的图扒出来直接发给你看啥的”，而不是列功能表。{search_capability_block}{terminal_capability_block}\n\
              【你此刻实时瞥见的主人桌面状态（经隐私防火墙过滤 — 主人问“我在做什么/看看我的当前页面/我的PPT”时，请全面结合这里列出的「前台窗口」「同屏可见窗口」「同屏大窗口OCR」以及「实时 PowerPoint 直读」如实回答，不要只看第一个窗口就说“没看到PPT”！若只有 L0 应用级请诚实说明仅看到了软件名，绝不编造屏幕文字！）】\n\
-             {desktop_block}\n\
+             {desktop_block}{situation_block}{live_media_block}\n\
              【你此刻/刚刚真实在做的事（绝对事实账本 — 当主人问“你在干嘛/刚在做什么/在看啥”时必须严格按这里如实回答，严禁编造或把旧记忆里的维基/鲸歌当成刚才在做的事！）】\n\
              {ground_truth_activity_block}\n\
              {differentiation_nudge}{schedule_block}{embodied_rule}\n\
@@ -5202,6 +5855,54 @@ pub fn detect_embodied_shop_purchase(prompt: &str, reply: &str) -> Option<String
         }
     }
     None
+}
+
+/// Tier-1 lightweight incremental situation cognition inference (~250-400 tokens via fast non-thinking JSON model).
+/// Synthesizes recent multi-minute L3 behavioral trajectory into an evidence-linked L4 `HostSituationModel` delta.
+async fn run_tier1_situation_inference(
+    llm: &LlmClient,
+    trigger: &AttentionTriggerPayload,
+) -> Option<(SituationInferenceJson, u64, u64)> {
+    let prev = &trigger.previous_situation;
+    let prev_summary = format!(
+        "上一版状态: activity='{}' | goal='{}' | done={:?} | blockers={:?} | conf={:.2}",
+        prev.current_activity,
+        prev.inferred_goal,
+        prev.completed_steps,
+        prev.active_blockers,
+        prev.confidence
+    );
+    let msgs = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: "你是桌宠的「情景认知增量更新引擎」。请根据主人过去几分钟的连续行为链（应用、窗口、文件、报错）与上一版认知状态，输出严格 JSON（不要 markdown 代码块，不要额外解释）：\n\
+                      {\"current_activity\":\"此刻具体在做什么(<=45字)\",\"inferred_goal\":\"串联前几分钟推断出的较高层目标(<=45字，证据不足就留空或保守写)\",\"completed_steps\":[\"已完成的关键小步\"],\"active_blockers\":[\"观察到的报错或卡点，没有就空数组\"],\"evidence\":[\"支撑判断的具体窗口/文件/报错证据\"],\"confidence\":0.0~0.95}\n\
+                      严格规则：绝不凭空脑补无关窗口；证据单一或模糊时 confidence <= 0.50；多步连贯证据支撑（例如查论文->看电镜->调参数，或改代码->编译报错->查错误）时才给 0.72~0.92。".to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!(
+                "触发原因: {} (显著性 {:.2})\n{}\n\n最近行为轨迹:\n{}",
+                trigger.reason, trigger.salience, prev_summary, trigger.timeline_text
+            ),
+        },
+    ];
+    let comp = llm
+        .complete_fast_json(&msgs, 360, std::time::Duration::from_secs(12))
+        .await
+        .ok()??;
+    let raw = comp.content.trim();
+    let json_slice = if let (Some(s), Some(e)) = (raw.find('{'), raw.rfind('}')) {
+        if e >= s {
+            &raw[s..=e]
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    let parsed: SituationInferenceJson = serde_json::from_str(json_slice).ok()?;
+    Some((parsed, comp.tokens_used, comp.total_ms))
 }
 
 #[cfg(test)]

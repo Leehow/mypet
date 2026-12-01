@@ -96,6 +96,26 @@ pub enum CommandAction {
     RotateRemoteRoom,
     /// Request immediate broadcast of `KernelMessage::RemoteStatus`
     QueryRemoteStatus,
+    /// Authoritatively join or leave Music/Video co-presence ("off" | "music" | "video").
+    SetMediaCompanion {
+        mode: String,
+        #[serde(default)]
+        target_app: Option<String>,
+        #[serde(default)]
+        source_title: Option<String>,
+        #[serde(default = "default_true_flag")]
+        invited: bool,
+    },
+    /// Upstream Privacy Hard-Gate pause ("闭眼捂耳") and optional rolling watch-frame/situation cache wipe.
+    SetPrivacyPause {
+        paused: bool,
+        #[serde(default)]
+        duration_secs: Option<u64>,
+        #[serde(default)]
+        clear_cache: bool,
+    },
+    /// Request immediate broadcast of `KernelMessage::SituationStatus` & `KernelMessage::MediaCompanionStatus`
+    QuerySituationState,
 }
 
 fn default_true_flag() -> bool {
@@ -121,6 +141,57 @@ pub enum OrganismEvent {
         ocr_diff: String,
         idle_secs: u64,
         privacy_redacted: bool,
+    },
+    /// Real-time system music/audio perception from macOS ScreenCaptureKit + Accelerate vDSP FFT
+    /// (zero microphone capture, excludes DaFeiYu's own TTS process!).
+    AudioListening {
+        playing: bool,
+        #[serde(default)]
+        source_app: String,
+        #[serde(default)]
+        track_title: String,
+        #[serde(default)]
+        bpm: f32,
+        #[serde(default)]
+        energy: f32,
+        #[serde(default)]
+        bass_energy: f32,
+        #[serde(default)]
+        mid_energy: f32,
+        #[serde(default)]
+        treble_energy: f32,
+        #[serde(default)]
+        vibe_label: String,
+        /// True when the active media source looks like a video player / video page (Bilibili, YouTube, IINA, VLC, QuickTime, etc.)
+        #[serde(default)]
+        is_video_context: bool,
+        /// Optional local zero-token lyric/speech snippet transcribed while actively co-listening
+        #[serde(default)]
+        lyrics_snippet: String,
+    },
+    /// Emitted ONLY while DaFeiYu has actively joined Video (or lyric-assisted Music) co-presence:
+    /// carries a temporary rolling keyframe path (wiped on exit) and/or local `mlx_whisper` transcript chunk.
+    VideoFrameDigest {
+        source_app: String,
+        #[serde(default)]
+        window_title: String,
+        #[serde(default)]
+        frame_path: Option<String>,
+        #[serde(default)]
+        transcript_chunk: String,
+        #[serde(default)]
+        scene_change_score: f32,
+        #[serde(default)]
+        audio_spike: f32,
+        #[serde(default)]
+        is_music_lyrics: bool,
+    },
+    /// Internal kernel bus event synchronizing DaFeiYu's authoritative media co-presence choice
+    /// ("off" | "music" | "video") into `pet-endocrine` so passive background sound never hijacks her physiology!
+    MediaCompanionChanged {
+        mode: String,
+        #[serde(default)]
+        invited_by_host: bool,
     },
     ScheduleUpdated {
         duty_windows: Vec<TimeWindow>,
@@ -181,8 +252,12 @@ impl OrganismEvent {
             OrganismEvent::ScheduleUpdated { .. }
             | OrganismEvent::MetabolicBill { .. }
             | OrganismEvent::AgentWorkloadSample { .. }
-            | OrganismEvent::PainSignal { .. } => EventPriority::NormalTask,
-            OrganismEvent::DesktopDigestChanged { .. } | OrganismEvent::SystemNotice { .. } => {
+            | OrganismEvent::PainSignal { .. }
+            | OrganismEvent::MediaCompanionChanged { .. } => EventPriority::NormalTask,
+            OrganismEvent::DesktopDigestChanged { .. }
+            | OrganismEvent::AudioListening { .. }
+            | OrganismEvent::VideoFrameDigest { .. }
+            | OrganismEvent::SystemNotice { .. } => {
                 EventPriority::BackgroundIdle
             }
         }
