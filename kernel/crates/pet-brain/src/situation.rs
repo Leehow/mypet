@@ -271,6 +271,8 @@ pub struct SituationAndMediaEngine {
     pub passive_media: PassiveMediaSignal,
     pub recent_keyframes: VecDeque<(u64, String)>,
     pub recent_transcript: VecDeque<(u64, String)>,
+    /// Title of the window the latest keyframe came from (to notice video switches).
+    pub watched_title: Option<String>,
     pub session_highlights: Vec<String>,
     pub last_watch_commentary_unix: u64,
     pub watch_frames_dir: PathBuf,
@@ -298,6 +300,7 @@ impl SituationAndMediaEngine {
             passive_media: PassiveMediaSignal::default(),
             recent_keyframes: VecDeque::with_capacity(4),
             recent_transcript: VecDeque::with_capacity(14),
+            watched_title: None,
             session_highlights: Vec::new(),
             last_watch_commentary_unix: 0,
             watch_frames_dir,
@@ -349,6 +352,7 @@ impl SituationAndMediaEngine {
             }
             self.wipe_watch_frames();
             self.recent_transcript.clear();
+            self.watched_title = None;
             if clear_cache {
                 self.trajectory.clear();
                 self.pending_window = None;
@@ -977,10 +981,13 @@ impl SituationAndMediaEngine {
             let new_title = window_title.trim().to_string();
             // A keyframe from a differently-titled window means the host switched videos:
             // the old subtitle timeline would only confuse what this one is about.
-            if frame_path.is_some()
-                && self.media_title.as_deref().is_some_and(|t| t != new_title)
-            {
-                self.recent_transcript.clear();
+            // Compare against the title of the last *keyframe* (not media_title, which the audio
+            // probe may already have updated) to notice that the host switched videos.
+            if frame_path.is_some() {
+                if self.watched_title.as_deref().is_some_and(|t| t != new_title) {
+                    self.forget_previous_video();
+                }
+                self.watched_title = Some(new_title.clone());
             }
             self.media_title = Some(new_title);
         }
@@ -996,6 +1003,15 @@ impl SituationAndMediaEngine {
         }
         if !transcript_chunk.trim().is_empty() {
             self.push_transcript_chunk(transcript_chunk, now_unix);
+        }
+    }
+
+    /// Host switched to another video: drop the old video's frames and subtitle timeline
+    /// so she doesn't keep talking about what was on screen before.
+    fn forget_previous_video(&mut self) {
+        self.recent_transcript.clear();
+        for (_, p) in self.recent_keyframes.drain(..) {
+            let _ = std::fs::remove_file(p);
         }
     }
 
@@ -1418,6 +1434,7 @@ impl SituationAndMediaEngine {
             }
             self.wipe_watch_frames();
             self.recent_transcript.clear();
+            self.watched_title = None;
             self.session_highlights.clear();
             if next_mode == MediaCompanionMode::Off && !suppress_cooldown {
                 // Cooldown 25 minutes after leaving so DaFeiYu never oscillates in and out!

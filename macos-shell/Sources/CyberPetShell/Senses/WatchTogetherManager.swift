@@ -35,6 +35,7 @@ final class WatchTogetherManager {
     private var rollingFiles: [URL] = []
     private var lastEnergySample: Double = 0.0
     private var lastSubtitleText: String = ""
+    private var lastCapturedTitle: String?
     /// Small thumbnails of every captured frame over the last few minutes, for the storyboard grids.
     private var storyboardThumbs: [(t: TimeInterval, img: CGImage)] = []
 
@@ -112,6 +113,7 @@ final class WatchTogetherManager {
 
     private func wipeFramesOnDisk() {
         storyboardThumbs.removeAll()
+        lastCapturedTitle = nil
         for u in rollingFiles {
             try? FileManager.default.removeItem(at: u)
         }
@@ -135,6 +137,16 @@ final class WatchTogetherManager {
             return
         }
         let now = Date().timeIntervalSinceReferenceDate
+        // Host switched to a different video: start the storyboard and scene diff over,
+        // and emit the first frame of the new video right away.
+        var switchedVideo = false
+        if let prev = lastCapturedTitle, prev != captured.title {
+            storyboardThumbs.removeAll()
+            prevThumb = nil
+            lastSubtitleText = ""
+            switchedVideo = true
+        }
+        lastCapturedTitle = captured.title
         let beat = audioListener?.sampleLiveBeat(now: now) ?? LiveAudioBeatSample()
         let audioSpike = max(0.0, beat.energy - lastEnergySample) * 2.2
         lastEnergySample = lastEnergySample * 0.65 + beat.energy * 0.35
@@ -165,7 +177,7 @@ final class WatchTogetherManager {
 
         let thumb = Self.grayscaleThumbnail(from: captured.image, width: 32, height: 18)
         let sceneChange = Self.computeFrameDiff(prev: prevThumb, next: thumb)
-        let shouldEmit = forceEmit || prevThumb == nil || sceneChange >= 0.14 || (now - lastFrameEmitTime >= 16.0)
+        let shouldEmit = forceEmit || switchedVideo || prevThumb == nil || sceneChange >= 0.14 || (now - lastFrameEmitTime >= 16.0)
         guard shouldEmit else { return }
 
         prevThumb = thumb
