@@ -7,6 +7,11 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 const KNOWN_CLI_TOOLS: &[(&str, &str)] = &[
+    ("codex", "OpenAI Codex CLI coding & automation agent (`codex exec \"...\"` / interactive `codex`)"),
+    ("claude", "Anthropic Claude Code CLI (`claude -p \"...\"` / interactive `claude`)"),
+    ("grok", "xAI Grok Build CLI (`grok -p \"...\"` / interactive `grok`)"),
+    ("agy", "Antigravity CLI (`agy -p \"...\"`)"),
+    ("tmux", "Terminal multiplexer for managing persistent shell sessions"),
     ("rg", "Fast recursive regex search across files (ripgrep)"),
     ("fd", "Fast file finder alternative to find"),
     ("jq", "JSON processor and query CLI"),
@@ -16,6 +21,9 @@ const KNOWN_CLI_TOOLS: &[(&str, &str)] = &[
     ("uv", "Ultra-fast Python script & environment runner"),
     ("cargo", "Rust package manager and compiler"),
     ("python3", "Python 3 interpreter"),
+    ("node", "Node.js runtime"),
+    ("npm", "Node.js package manager"),
+    ("brew", "Homebrew package manager for macOS"),
     ("curl", "HTTP transfer utility"),
     ("osascript", "macOS AppleScript / JXA automation bridge"),
     ("shortcuts", "macOS Shortcuts automation runner"),
@@ -221,8 +229,8 @@ fn extract_args(val: &serde_json::Value) -> Vec<String> {
 }
 
 pub fn resolve_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let enriched = crate::terminal::TerminalLimb::enriched_path();
+    for dir in std::env::split_paths(&enriched) {
         let candidate = dir.join(binary);
         if candidate.is_file() {
             return Some(candidate);

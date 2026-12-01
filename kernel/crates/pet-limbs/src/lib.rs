@@ -2,11 +2,13 @@ pub mod desktop_cua;
 pub mod dream_forge;
 pub mod headless_browser;
 pub mod local_harvester;
+pub mod terminal;
 
 pub use desktop_cua::*;
 pub use dream_forge::*;
 pub use headless_browser::*;
 pub use local_harvester::*;
+pub use terminal::*;
 
 use anyhow::Result;
 use pet_memory::MemoryStore;
@@ -20,11 +22,13 @@ use std::sync::Arc;
 
 /// Unified Limb Dispatcher implementing the biological cost ladder:
 /// 1. Native macOS CLI (`LocalHarvester` · 0.5 ATP)
-/// 2. Compiled Wasm / Workbench Script (`DreamForge` · 0.4 ~ 5.0 ATP)
-/// 3. Built-in Silent Headless Browser (`SilentHeadlessBrowser` · 0.6 ATP)
-/// 4. Desktop Collaborative CUA (`DesktopCuaLimb` · 5.0 ATP)
+/// 2. User Login Shell & Terminal.app (`TerminalLimb` · 0.4 ~ 0.8 ATP)
+/// 3. Compiled Wasm / Workbench Script (`DreamForge` · 0.4 ~ 5.0 ATP)
+/// 4. Built-in Silent Headless Browser (`SilentHeadlessBrowser` · 0.6 ATP)
+/// 5. Desktop Collaborative CUA (`DesktopCuaLimb` · 5.0 ATP)
 pub struct LimbSystem {
     pub harvester: Arc<LocalHarvester>,
+    pub terminal: Arc<TerminalLimb>,
     pub forge: Arc<DreamForge>,
     pub browser: Arc<SilentHeadlessBrowser>,
     pub desktop_cua: Arc<DesktopCuaLimb>,
@@ -45,6 +49,7 @@ impl LimbSystem {
     ) -> Result<Self> {
         Ok(Self {
             harvester: Arc::new(LocalHarvester::new(memory.clone())),
+            terminal: Arc::new(TerminalLimb::new()),
             forge: Arc::new(DreamForge::new(paths.clone(), memory.clone(), repo_root)?),
             browser: Arc::new(SilentHeadlessBrowser::new(paths, browser_cfg)),
             desktop_cua: Arc::new(DesktopCuaLimb::new(body.clone(), cua_yield_flag)),
@@ -59,6 +64,8 @@ impl LimbSystem {
 
         let result = if name.starts_with("headless_") {
             self.browser.execute(req).await?
+        } else if name.starts_with("terminal_") {
+            self.execute_terminal_checked(req).await?
         } else if name.starts_with("cua_") {
             self.desktop_cua.execute(req).await?
         } else if name == "create_script" {
@@ -84,6 +91,40 @@ impl LimbSystem {
         });
 
         Ok(result)
+    }
+
+    async fn execute_terminal_checked(&self, req: LimbCallRequest) -> Result<LimbCallResult> {
+        if self.terminal.risk_level(&req) == LimbRiskLevel::Destructive {
+            let cmd = req
+                .args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let approved = self
+                .body
+                .request_sign_off(
+                    "destructive_terminal",
+                    "高危终端命令确认单",
+                    &format!("大肥鱼请求在终端执行高危命令：\n`{cmd}`"),
+                    None,
+                    "critical",
+                )
+                .await?;
+            if !approved {
+                return Ok(LimbCallResult {
+                    limb_name: "terminal_limb".to_string(),
+                    tool_name: req.tool_name,
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "主人通过签字单拒绝了这条高危终端命令。".to_string(),
+                    stamina_cost: 0.2,
+                    duration_ms: 0,
+                    requires_sign_off: true,
+                    artifacts_hash: None,
+                });
+            }
+        }
+        self.terminal.execute(req).await
     }
 
     async fn execute_harvester_checked(&self, req: LimbCallRequest) -> Result<LimbCallResult> {
