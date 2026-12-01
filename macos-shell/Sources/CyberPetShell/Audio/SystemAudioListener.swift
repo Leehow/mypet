@@ -249,6 +249,38 @@ final class SystemAudioListener: NSObject, ObservableObject {
 
     /// Lightweight non-blocking media metadata probe for Apple Music, Spotify, video players
     /// (IINA, VLC, QuickTime Player), and web media tabs (Suno, YouTube, Bilibili, NetEase, QQ Music, Netflix, etc.).
+    /// Bundle ids of native video apps that AppleScript can't query.
+    nonisolated private static let nativeVideoBundleIds: Set<String> = [
+        "com.bilibili.bilibiliPC", "com.colliderli.iina", "org.videolan.vlc", "io.mpv",
+        "com.firecore.infuse", "com.tencent.tenvideo", "com.iqiyi.player", "com.youku.mac",
+        "com.apple.TV", "com.netflix.Netflix", "com.hulu.HuluMac", "com.movist.MovistPro",
+        "com.eltima.elmedia-video"
+    ]
+
+    /// Front-most on-screen window that belongs to a known native video app.
+    nonisolated private static func probeOnScreenVideoApp() -> (sourceApp: String, trackTitle: String, isVideo: Bool)? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return nil }
+        var fallback: (String, String)?
+        for entry in info {
+            guard (entry[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  let bid = app.bundleIdentifier, nativeVideoBundleIds.contains(bid) else { continue }
+            if let b = entry[kCGWindowBounds as String] as? [String: Any],
+               let w = b["Width"] as? Double, let h = b["Height"] as? Double, w < 320 || h < 200 { continue }
+            let name = app.localizedName ?? bid
+            let title = (entry[kCGWindowName as String] as? String) ?? ""
+            // Prefer a window titled with the video over the app's home window ("哔哩哔哩 (゜-゜)つロ…").
+            if !title.isEmpty && title != name && !title.hasPrefix(name) {
+                return (name, title, true)
+            }
+            if fallback == nil { fallback = (name, title) }
+        }
+        if let f = fallback { return (f.0, "", true) }
+        return nil
+    }
+
     nonisolated private static func probePlayingMediaMetadata() -> (sourceApp: String, trackTitle: String, isVideo: Bool) {
         let script = """
         try
@@ -355,7 +387,7 @@ final class SystemAudioListener: NSObject, ObservableObject {
         do {
             try proc.run()
         } catch {
-            return ("", "", false)
+            return probeOnScreenVideoApp() ?? ("", "", false)
         }
 
         let deadline = Date().addingTimeInterval(1.4)
@@ -364,13 +396,15 @@ final class SystemAudioListener: NSObject, ObservableObject {
         }
         if proc.isRunning {
             proc.terminate()
-            return ("", "", false)
+            return probeOnScreenVideoApp() ?? ("", "", false)
         }
 
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
         guard let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
-            return ("", "", false)
+            // No scriptable player claimed the audio: a native video app on screen (Bilibili client,
+            // IINA, Tencent Video…) is the likely source, so a song inside a video isn't mistaken for music.
+            return probeOnScreenVideoApp() ?? ("", "", false)
         }
         let parts = raw.components(separatedBy: "|||")
         guard parts.count >= 2 else { return ("", "", false) }

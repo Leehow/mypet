@@ -221,12 +221,14 @@ final class WatchTogetherManager {
         Task.detached(priority: .utility) { [weak self] in
             // Prefer Apple's on-device recognizer (no install needed, good Mandarin);
             // fall back to a locally installed mlx_whisper.
-            var text: String? = nil
-            if speechReady {
-                text = await Self.transcribeWithAppleSpeech(wavData: wavData)
-            }
-            if (text ?? "").isEmpty, let bin = whisperBin {
+            let apple: String? = speechReady ? await Self.transcribeWithAppleSpeech(wavData: wavData) : nil
+            let text: String?
+            if let a = apple, !a.isEmpty {
+                text = a
+            } else if let bin = whisperBin {
                 text = Self.transcribeWavWithMlxWhisper(binaryPath: bin, wavData: wavData)
+            } else {
+                text = nil
             }
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
@@ -641,6 +643,23 @@ final class WatchTogetherManager {
         return nil
     }
 
+    /// Use a model that is already in the HuggingFace cache. Naming an uncached one (the old hard-coded
+    /// whisper-tiny) makes mlx_whisper download it first, which blew the timeout every time.
+    nonisolated private static func whisperModel() -> String {
+        let hub = "\(NSHomeDirectory())/.cache/huggingface/hub"
+        let preferred = [
+            "mlx-community/whisper-large-v3-turbo",
+            "mlx-community/whisper-small-mlx",
+            "mlx-community/whisper-base-mlx",
+            "mlx-community/whisper-tiny"
+        ]
+        for repo in preferred {
+            let dir = "\(hub)/models--" + repo.replacingOccurrences(of: "/", with: "--")
+            if FileManager.default.fileExists(atPath: dir) { return repo }
+        }
+        return "mlx-community/whisper-large-v3-turbo"
+    }
+
     nonisolated private static func transcribeWavWithMlxWhisper(binaryPath: String, wavData: Data) -> String? {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mypet-whisper-\(UUID().uuidString)", isDirectory: true)
@@ -662,7 +681,7 @@ final class WatchTogetherManager {
         proc.executableURL = URL(fileURLWithPath: binaryPath)
         proc.arguments = [
             wavUrl.path,
-            "--model", "mlx-community/whisper-tiny",
+            "--model", whisperModel(),
             "--output-dir", tmpDir.path,
             "--output-format", "txt",
             "--verbose", "False",
@@ -681,7 +700,7 @@ final class WatchTogetherManager {
             return nil
         }
 
-        let deadline = Date().addingTimeInterval(10.0)
+        let deadline = Date().addingTimeInterval(25.0)
         while proc.isRunning && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.08)
         }

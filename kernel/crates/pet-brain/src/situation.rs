@@ -1206,6 +1206,31 @@ impl SituationAndMediaEngine {
             return None;
         }
 
+        // 1a. Joined as "music" but the sound turns out to come from a video (e.g. a song inside a
+        // Bilibili video): switch to watching instead of dancing to people talking.
+        if self.media_mode == MediaCompanionMode::Music
+            && self.passive_media.playing
+            && self.passive_media.is_video_context
+            && now_unix.saturating_sub(self.passive_media.updated_unix) <= 16
+        {
+            let invited = self.invited_by_host;
+            let expires = self.media_expires_at_unix;
+            let app = (!self.passive_media.source_app.is_empty())
+                .then(|| self.passive_media.source_app.clone());
+            let title = (!self.passive_media.track_title.is_empty())
+                .then(|| self.passive_media.track_title.clone());
+            return Some(self.set_media_mode_internal(
+                MediaCompanionMode::Video,
+                invited,
+                app,
+                title,
+                "原来是在放视频呀，摘下耳机改成一起看~".to_string(),
+                expires,
+                now_unix,
+                true,
+            ));
+        }
+
         // 1. Lifecycle check for an active session
         if self.media_mode != MediaCompanionMode::Off {
             let media_silent_secs = if self.passive_media.playing
