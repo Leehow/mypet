@@ -121,15 +121,38 @@ pub const INTEREST_SEEDS: &[InterestSeed] = &[
     InterestSeed { family: "ocean", topic: "史密森尼海洋门户", url: "https://ocean.si.edu/" },
     InterestSeed { family: "language", topic: "Omniglot 世界文字百科", url: "https://www.omniglot.com/" },
     InterestSeed { family: "music", topic: "Bandcamp Daily 独立音乐", url: "https://daily.bandcamp.com/" },
+    // International outlets and communities, several of them not in English.
+    InterestSeed { family: "music", topic: "NPR Music 世界音乐", url: "https://www.npr.org/music/" },
+    InterestSeed { family: "space", topic: "Space.com 太空新闻", url: "https://www.space.com/" },
+    InterestSeed { family: "mind", topic: "New Scientist 新科学家", url: "https://www.newscientist.com/" },
+    InterestSeed { family: "tech", topic: "Ars Technica 科技深度", url: "https://arstechnica.com/" },
+    InterestSeed { family: "philosophy", topic: "The Conversation 学者写给大众", url: "https://theconversation.com/global" },
+    InterestSeed { family: "history", topic: "Public Domain Review 古老的奇书奇图", url: "https://publicdomainreview.org/" },
+    InterestSeed { family: "earth", topic: "卫报环境版", url: "https://www.theguardian.com/environment" },
+    InterestSeed { family: "earth", topic: "世界报科学版（法语）", url: "https://www.lemonde.fr/sciences/" },
+    InterestSeed { family: "mind", topic: "明镜周刊科学版（德语）", url: "https://www.spiegel.de/wissenschaft/" },
+    InterestSeed { family: "plants", topic: "邱园的植物故事", url: "https://www.kew.org/read-and-watch" },
+    InterestSeed { family: "ocean", topic: "MBARI 深海研究所新闻", url: "https://www.mbari.org/news/" },
+    InterestSeed { family: "math", topic: "Plus 数学杂志", url: "https://plus.maths.org/content/" },
+    InterestSeed { family: "art", topic: "Colossal 艺术与视觉文化", url: "https://www.thisiscolossal.com/" },
+    InterestSeed { family: "language", topic: "Etymonline 英语词源", url: "https://www.etymonline.com/" },
+    InterestSeed { family: "tech", topic: "Nature 科研新闻", url: "https://www.nature.com/news" },
+    InterestSeed { family: "history", topic: "美联社世界新闻", url: "https://apnews.com/world-news" },
+    InterestSeed { family: "history", topic: "半岛电视台看世界", url: "https://www.aljazeera.com/" },
+    InterestSeed { family: "art", topic: "NHK World 日本文化", url: "https://www3.nhk.or.jp/nhkworld/" },
+    InterestSeed { family: "philosophy", topic: "Arts & Letters Daily 思想文摘", url: "https://www.aldaily.com/" },
+    InterestSeed { family: "music", topic: "Open Culture 免费文化宝藏", url: "https://www.openculture.com/" },
 ];
 
 /// Search engines the pet can type her own evolved interests into: `(name, query-URL prefix)`.
 /// Wikipedia search is just one equal option among them.
 pub const SEARCH_ENGINES: &[(&str, &str)] = &[
-    ("必应", "https://cn.bing.com/search?q="),
+    ("Bing", "https://www.bing.com/search?q="),
     ("DuckDuckGo", "https://html.duckduckgo.com/html/?q="),
+    ("YouTube", "https://www.youtube.com/results?search_query="),
     ("B站搜索", "https://search.bilibili.com/all?keyword="),
-    ("维基百科", "https://zh.wikipedia.org/w/index.php?search="),
+    ("Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
+    ("中文维基", "https://zh.wikipedia.org/w/index.php?search="),
 ];
 
 /// The short searchable part of a topic: anything after `：` / `（` / `(` is dropped.
