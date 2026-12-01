@@ -372,7 +372,12 @@ async fn main() -> Result<()> {
             let shop_action = {
                 let w = tick_wallet.lock().await;
                 w.apply_to_snapshot(&mut snap);
-                w.decide_tick_action(&snap, now)
+                // Co-watching a video: defer autonomous shopping / coin-begging speeches.
+                if tick_brain.is_co_watching_video() {
+                    AutonomousShopAction::None
+                } else {
+                    w.decide_tick_action(&snap, now)
+                }
             };
             tick_sleep_history.lock().await.record_if_due(now, &snap);
             tick_blackboard.publish(snap.clone());
@@ -648,6 +653,7 @@ async fn main() -> Result<()> {
                             });
                         }
                     }
+                    LifecyclePhase::IdleBored if tick_brain.is_co_watching_video() => {}
                     LifecyclePhase::IdleBored => {
                         let msg = "🫧 摸鱼发呆中，等会儿自己琢磨点新东西或逛逛外面世界~";
                         tick_brain.set_activity(msg);

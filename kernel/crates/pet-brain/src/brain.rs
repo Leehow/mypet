@@ -721,6 +721,8 @@ impl BrainEngine {
                 self.set_activity("🎧 正在和主人一起听歌踩拍~".to_string());
             }
             MediaCompanionMode::Video => {
+                // Put down any background page so a finished surf can't pipe up mid-video.
+                self.preempt_background_surfing().await;
                 self.set_activity("🍿 正在端着小板凳和主人一起看视频~".to_string());
             }
             MediaCompanionMode::Off => {
@@ -1017,6 +1019,16 @@ impl BrainEngine {
             .write()
             .map(|mut eng| eng.situation_prompt_block(now))
             .unwrap_or_default()
+    }
+
+    /// True while she is co-watching a video with the host. Unprompted everyday chatter
+    /// (proactive nudges, curiosity/surf shares, idle remarks, shop speeches) and idle surfing
+    /// stay quiet so she focuses on the video; watch-together remarks and replies still flow.
+    pub fn is_co_watching_video(&self) -> bool {
+        self.situation_engine
+            .read()
+            .map(|eng| eng.media_mode == MediaCompanionMode::Video)
+            .unwrap_or(false)
     }
 
     fn media_prompt_block(&self) -> String {
@@ -2722,6 +2734,10 @@ impl BrainEngine {
         if now < self.host_active_until_unix.load(Ordering::SeqCst) {
             return;
         }
+        // Co-watching a video: stay on the video instead of wandering off to explore.
+        if self.is_co_watching_video() {
+            return;
+        }
         if self.curiosity_in_flight.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -3135,6 +3151,9 @@ impl BrainEngine {
                 return;
             }
             if now < self.host_active_until_unix.load(Ordering::SeqCst) {
+                return;
+            }
+            if self.is_co_watching_video() {
                 return;
             }
             if !matches!(snap.lifecycle_phase, LifecyclePhase::IdleBored)
@@ -3662,6 +3681,10 @@ impl BrainEngine {
             if snap.focus_guard >= 0.78 || snap.social_saturation >= 0.76 {
                 return None;
             }
+            // Co-watching a video: her watch-together remarks cover it; no unrelated small talk.
+            if self.is_co_watching_video() {
+                return None;
+            }
             // Protect host deep-focus flow inferred by L4 Situation Cognition!
             let deep_flow_do_not_disturb = self
                 .situation_engine
@@ -3937,6 +3960,10 @@ impl BrainEngine {
 
         // If host spoke while we were generating a proactive nudge, silently drop it!
         if !force && self.dialog_turn_seq.load(Ordering::SeqCst) != turn_seq_before {
+            return None;
+        }
+        // A video started while the nudge was being composed: drop it too.
+        if !force && self.is_co_watching_video() {
             return None;
         }
         let line = line_opt?;
