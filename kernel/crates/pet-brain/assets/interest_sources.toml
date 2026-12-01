@@ -1,0 +1,493 @@
+# 大肥鱼的好奇心来源 (interest sources for idle web excursions)
+#
+# Runtime copy: ~/.pet/live/interest_sources.toml (or $PET_HOME/live/...).
+# Edit that file freely: the pet notices the change on her next excursion,
+# no rebuild or restart needed. If the file has a syntax error she keeps
+# using the last version that parsed (see the kernel log for the warning).
+# Delete the file to get this default back on the next start.
+#
+# [[families]]       broad interest families. `keywords` (zh + en, lowercase
+#                    substrings) recognise a family inside free text, used for
+#                    novelty tracking and "getting bored" of one topic.
+# [[seeds]]          concrete starting pages. `family` must be a family id.
+# [[search_engines]] where the pet searches her own evolved interests;
+#                    the query is appended to `url_prefix`.
+
+[[families]]
+id = "ocean"
+label = "海洋生物"
+keywords = ["鲸", "海洋", "深海", "章鱼", "珊瑚", "whale", "ocean", "marine", "deep sea", "octopus"]
+
+[[families]]
+id = "space"
+label = "星空宇宙"
+keywords = ["宇宙", "天文", "星空", "黑洞", "行星", "极光", "space", "astro", "planet", "galaxy", "black hole"]
+
+[[families]]
+id = "food"
+label = "美食与饮食文化"
+keywords = ["美食", "烹饪", "发酵", "米饭", "茶", "食物", "food", "cuisine", "cooking", "ferment", "tea culture"]
+
+[[families]]
+id = "history"
+label = "历史与考古"
+keywords = ["历史", "考古", "古代", "文明", "丝绸之路", "history", "ancient", "archaeolog"]
+
+[[families]]
+id = "music"
+label = "音乐与声音"
+keywords = ["音乐", "乐器", "旋律", "合成器", "music", "synth", "instrument"]
+
+[[families]]
+id = "small_life"
+label = "虫子、真菌与小生物"
+keywords = ["昆虫", "蚂蚁", "真菌", "蘑菇", "水熊虫", "insect", "ant colony", "fungi", "fungus", "mushroom", "tardigrade"]
+
+[[families]]
+id = "animals"
+label = "鸟兽与动物行为"
+keywords = ["鸟", "乌鸦", "迁徙", "动物行为", "bird", "corvid", "migration", "animal behav"]
+
+[[families]]
+id = "plants"
+label = "植物与园艺"
+keywords = ["植物", "园艺", "盆景", "食虫植物", "plant", "botan", "bonsai"]
+
+[[families]]
+id = "math"
+label = "数学之美"
+keywords = ["数学", "分形", "几何", "拓扑", "math", "fractal", "geometr", "topolog"]
+
+[[families]]
+id = "language"
+label = "语言与文字"
+keywords = ["语言", "文字", "甲骨", "方言", "language", "linguist", "writing system"]
+
+[[families]]
+id = "art"
+label = "艺术、建筑与手工"
+keywords = ["艺术", "建筑", "折纸", "绘画", "浮世绘", "artwork", "architect", "origami", "painting"]
+
+[[families]]
+id = "earth"
+label = "地球、天气与火山"
+keywords = ["火山", "天气", "云", "地质", "闪电", "volcano", "weather", "cloud", "geolog", "lightning"]
+
+[[families]]
+id = "mind"
+label = "大脑、心理与梦"
+keywords = ["神经", "认知", "心理", "梦", "情绪", "neuro", "cognit", "psycholog", "dream", "emotion"]
+
+[[families]]
+id = "philosophy"
+label = "哲学与思想实验"
+keywords = ["哲学", "思想实验", "伦理", "philosoph", "thought experiment", "ethic"]
+
+[[families]]
+id = "tech"
+label = "科技、AI 与游戏设计"
+keywords = ["人工智能", "算法", "编程", "游戏设计", "元胞自动机", "ai ", "algorithm", "programming", "game design", "automaton"]
+
+[[seeds]]
+family = "ocean"
+topic = "深海鲸歌与海洋声学"
+url = "https://en.wikipedia.org/wiki/Whale_vocalization"
+
+[[seeds]]
+family = "ocean"
+topic = "章鱼的分布式大脑"
+url = "https://en.wikipedia.org/wiki/Octopus"
+
+[[seeds]]
+family = "space"
+topic = "黑洞与事件视界"
+url = "https://en.wikipedia.org/wiki/Black_hole"
+
+[[seeds]]
+family = "space"
+topic = "系外行星与另一个地球"
+url = "https://en.wikipedia.org/wiki/Exoplanet"
+
+[[seeds]]
+family = "space"
+topic = "极光是怎么发光的"
+url = "https://en.wikipedia.org/wiki/Aurora"
+
+[[seeds]]
+family = "food"
+topic = "大米的前世今生"
+url = "https://en.wikipedia.org/wiki/Rice"
+
+[[seeds]]
+family = "food"
+topic = "发酵食物的微生物魔法"
+url = "https://en.wikipedia.org/wiki/Fermentation_in_food_processing"
+
+[[seeds]]
+family = "food"
+topic = "茶的历史与茶文化"
+url = "https://en.wikipedia.org/wiki/History_of_tea"
+
+[[seeds]]
+family = "history"
+topic = "丝绸之路上的交流"
+url = "https://en.wikipedia.org/wiki/Silk_Road"
+
+[[seeds]]
+family = "history"
+topic = "安提基特拉机械：古希腊的计算机"
+url = "https://en.wikipedia.org/wiki/Antikythera_mechanism"
+
+[[seeds]]
+family = "history"
+topic = "亚历山大图书馆"
+url = "https://en.wikipedia.org/wiki/Library_of_Alexandria"
+
+[[seeds]]
+family = "music"
+topic = "合成器与电子音色"
+url = "https://en.wikipedia.org/wiki/Synthesizer"
+
+[[seeds]]
+family = "music"
+topic = "甘美兰：印尼的金属乐团"
+url = "https://en.wikipedia.org/wiki/Gamelan"
+
+[[seeds]]
+family = "small_life"
+topic = "真菌菌根网络（树木的互联网）"
+url = "https://en.wikipedia.org/wiki/Mycorrhizal_network"
+
+[[seeds]]
+family = "small_life"
+topic = "打不死的水熊虫"
+url = "https://en.wikipedia.org/wiki/Tardigrade"
+
+[[seeds]]
+family = "small_life"
+topic = "蚁群的集体智慧"
+url = "https://en.wikipedia.org/wiki/Ant_colony"
+
+[[seeds]]
+family = "animals"
+topic = "聪明的乌鸦家族"
+url = "https://en.wikipedia.org/wiki/Corvidae"
+
+[[seeds]]
+family = "animals"
+topic = "候鸟怎么认路"
+url = "https://en.wikipedia.org/wiki/Bird_migration"
+
+[[seeds]]
+family = "plants"
+topic = "会吃虫的植物"
+url = "https://en.wikipedia.org/wiki/Carnivorous_plant"
+
+[[seeds]]
+family = "plants"
+topic = "盆景：把一棵树装进花盆"
+url = "https://en.wikipedia.org/wiki/Bonsai"
+
+[[seeds]]
+family = "math"
+topic = "分形与无限细节"
+url = "https://en.wikipedia.org/wiki/Fractal"
+
+[[seeds]]
+family = "math"
+topic = "彭罗斯镶嵌：永不重复的花砖"
+url = "https://en.wikipedia.org/wiki/Penrose_tiling"
+
+[[seeds]]
+family = "language"
+topic = "人类各种文字系统"
+url = "https://en.wikipedia.org/wiki/Writing_system"
+
+[[seeds]]
+family = "language"
+topic = "甲骨文"
+url = "https://en.wikipedia.org/wiki/Oracle_bone_script"
+
+[[seeds]]
+family = "art"
+topic = "折纸里的数学和手艺"
+url = "https://en.wikipedia.org/wiki/Origami"
+
+[[seeds]]
+family = "art"
+topic = "浮世绘"
+url = "https://en.wikipedia.org/wiki/Ukiyo-e"
+
+[[seeds]]
+family = "art"
+topic = "哥特式大教堂"
+url = "https://en.wikipedia.org/wiki/Gothic_architecture"
+
+[[seeds]]
+family = "earth"
+topic = "火山与地球的脾气"
+url = "https://en.wikipedia.org/wiki/Volcano"
+
+[[seeds]]
+family = "earth"
+topic = "云的分类与天空观察"
+url = "https://en.wikipedia.org/wiki/Cloud"
+
+[[seeds]]
+family = "mind"
+topic = "情感神经科学与情绪系统"
+url = "https://en.wikipedia.org/wiki/Affective_neuroscience"
+
+[[seeds]]
+family = "mind"
+topic = "人为什么会做梦"
+url = "https://en.wikipedia.org/wiki/Dream"
+
+[[seeds]]
+family = "mind"
+topic = "arXiv 神经元与认知前沿"
+url = "https://arxiv.org/list/q-bio.NC/recent"
+
+[[seeds]]
+family = "philosophy"
+topic = "忒修斯之船"
+url = "https://en.wikipedia.org/wiki/Ship_of_Theseus"
+
+[[seeds]]
+family = "philosophy"
+topic = "Aeon 哲学、心理学与科学随笔"
+url = "https://aeon.co/"
+
+[[seeds]]
+family = "philosophy"
+topic = "自我决定理论与内在动机"
+url = "https://en.wikipedia.org/wiki/Self-determination_theory"
+
+[[seeds]]
+family = "tech"
+topic = "康威生命游戏"
+url = "https://en.wikipedia.org/wiki/Conway%27s_Game_of_Life"
+
+[[seeds]]
+family = "tech"
+topic = "arXiv 人工智能前沿"
+url = "https://arxiv.org/list/cs.AI/recent"
+
+[[seeds]]
+family = "tech"
+topic = "Lobsters 极客技术社区"
+url = "https://lobste.rs/"
+
+[[seeds]]
+family = "tech"
+topic = "Hacker News 科技与世界讨论"
+url = "https://news.ycombinator.com/"
+
+[[seeds]]
+family = "space"
+topic = "NASA 每日一天文图"
+url = "https://apod.nasa.gov/apod/astropix.html"
+
+[[seeds]]
+family = "math"
+topic = "Quanta 数学与物理故事"
+url = "https://www.quantamagazine.org/"
+
+[[seeds]]
+family = "history"
+topic = "Atlas Obscura 世界奇妙角落"
+url = "https://www.atlasobscura.com/"
+
+[[seeds]]
+family = "history"
+topic = "史密森尼杂志的历史与科学"
+url = "https://www.smithsonianmag.com/"
+
+[[seeds]]
+family = "history"
+topic = "澎湃新闻里的人间百态"
+url = "https://www.thepaper.cn/"
+
+[[seeds]]
+family = "animals"
+topic = "国家地理的动物世界"
+url = "https://www.nationalgeographic.com/animals"
+
+[[seeds]]
+family = "small_life"
+topic = "果壳的科学趣闻"
+url = "https://www.guokr.com/"
+
+[[seeds]]
+family = "tech"
+topic = "少数派的数字生活"
+url = "https://sspai.com/"
+
+[[seeds]]
+family = "tech"
+topic = "Solidot 奇客资讯"
+url = "https://www.solidot.org/"
+
+[[seeds]]
+family = "tech"
+topic = "爱范儿的新产品与新潮流"
+url = "https://www.ifanr.com/"
+
+[[seeds]]
+family = "tech"
+topic = "V2EX 创意工作者社区"
+url = "https://www.v2ex.com/"
+
+[[seeds]]
+family = "earth"
+topic = "BBC 科学与环境新闻"
+url = "https://www.bbc.com/news/science_environment"
+
+[[seeds]]
+family = "food"
+topic = "Serious Eats 厨房里的科学"
+url = "https://www.seriouseats.com/"
+
+[[seeds]]
+family = "art"
+topic = "kottke.org 的有趣发现"
+url = "https://kottke.org/"
+
+[[seeds]]
+family = "ocean"
+topic = "史密森尼海洋门户"
+url = "https://ocean.si.edu/"
+
+[[seeds]]
+family = "language"
+topic = "Omniglot 世界文字百科"
+url = "https://www.omniglot.com/"
+
+[[seeds]]
+family = "music"
+topic = "Bandcamp Daily 独立音乐"
+url = "https://daily.bandcamp.com/"
+
+[[seeds]]
+family = "music"
+topic = "NPR Music 世界音乐"
+url = "https://www.npr.org/music/"
+
+[[seeds]]
+family = "space"
+topic = "Space.com 太空新闻"
+url = "https://www.space.com/"
+
+[[seeds]]
+family = "mind"
+topic = "New Scientist 新科学家"
+url = "https://www.newscientist.com/"
+
+[[seeds]]
+family = "tech"
+topic = "Ars Technica 科技深度"
+url = "https://arstechnica.com/"
+
+[[seeds]]
+family = "philosophy"
+topic = "The Conversation 学者写给大众"
+url = "https://theconversation.com/global"
+
+[[seeds]]
+family = "history"
+topic = "Public Domain Review 古老的奇书奇图"
+url = "https://publicdomainreview.org/"
+
+[[seeds]]
+family = "earth"
+topic = "卫报环境版"
+url = "https://www.theguardian.com/environment"
+
+[[seeds]]
+family = "earth"
+topic = "世界报科学版（法语）"
+url = "https://www.lemonde.fr/sciences/"
+
+[[seeds]]
+family = "mind"
+topic = "明镜周刊科学版（德语）"
+url = "https://www.spiegel.de/wissenschaft/"
+
+[[seeds]]
+family = "plants"
+topic = "邱园的植物故事"
+url = "https://www.kew.org/read-and-watch"
+
+[[seeds]]
+family = "ocean"
+topic = "MBARI 深海研究所新闻"
+url = "https://www.mbari.org/news/"
+
+[[seeds]]
+family = "math"
+topic = "Plus 数学杂志"
+url = "https://plus.maths.org/content/"
+
+[[seeds]]
+family = "art"
+topic = "Colossal 艺术与视觉文化"
+url = "https://www.thisiscolossal.com/"
+
+[[seeds]]
+family = "language"
+topic = "Etymonline 英语词源"
+url = "https://www.etymonline.com/"
+
+[[seeds]]
+family = "tech"
+topic = "Nature 科研新闻"
+url = "https://www.nature.com/news"
+
+[[seeds]]
+family = "history"
+topic = "美联社世界新闻"
+url = "https://apnews.com/world-news"
+
+[[seeds]]
+family = "history"
+topic = "半岛电视台看世界"
+url = "https://www.aljazeera.com/"
+
+[[seeds]]
+family = "art"
+topic = "NHK World 日本文化"
+url = "https://www3.nhk.or.jp/nhkworld/"
+
+[[seeds]]
+family = "philosophy"
+topic = "Arts & Letters Daily 思想文摘"
+url = "https://www.aldaily.com/"
+
+[[seeds]]
+family = "music"
+topic = "Open Culture 免费文化宝藏"
+url = "https://www.openculture.com/"
+
+[[search_engines]]
+name = "Bing"
+url_prefix = "https://www.bing.com/search?q="
+
+[[search_engines]]
+name = "DuckDuckGo"
+url_prefix = "https://html.duckduckgo.com/html/?q="
+
+[[search_engines]]
+name = "YouTube"
+url_prefix = "https://www.youtube.com/results?search_query="
+
+[[search_engines]]
+name = "B站搜索"
+url_prefix = "https://search.bilibili.com/all?keyword="
+
+[[search_engines]]
+name = "Wikipedia"
+url_prefix = "https://en.wikipedia.org/w/index.php?search="
+
+[[search_engines]]
+name = "中文维基"
+url_prefix = "https://zh.wikipedia.org/w/index.php?search="

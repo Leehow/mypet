@@ -109,6 +109,8 @@ async fn main() -> Result<()> {
     let paths = PetPaths::from_env_or_default();
     paths.ensure_layout()?;
     let config = PetConfig::load_or_default(&paths.config_file());
+    // Editable curiosity sources (hot-reloaded); writes the default file on first run.
+    pet_brain::interest_catalog::init(&paths);
 
     let internal_sock = std::env::var("PET_INTERNAL_SOCKET")
         .map(PathBuf::from)

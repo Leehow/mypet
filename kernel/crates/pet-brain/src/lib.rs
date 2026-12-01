@@ -4,6 +4,7 @@ pub mod curiosity;
 pub mod digital_life;
 pub mod dream_study;
 pub mod expressions;
+pub mod interest_catalog;
 pub mod jev;
 pub mod llm;
 pub mod nociceptor;

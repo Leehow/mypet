@@ -180,6 +180,9 @@ open "/Applications/大肥鱼.app"
    - 填了 `JEV_API_KEY` 时走 TypeSafe Jev (~0.3s)；**不填时自动由你当前配置的大模型做结构化 JSON 筛选替代**（无需额外账号），离线时自动退回本地启发式规则。
 4. **更多进阶引擎（折叠选项，完全可选）**
    - 设置页「更多模型选项」折叠栏中还保留了对 **Grok CLI (`grok-cli`)** 与 **OpenCode Go (`opencode-go`)** 的原生支持。
+5. **闲逛冲浪的兴趣来源（`~/.pet/live/interest_sources.toml`）**
+   - 大肥鱼闲时自己上网逛的兴趣分类、起点网址和搜索引擎都在这个文件里，首次启动时自动生成默认版本（模板见 `kernel/crates/pet-brain/assets/interest_sources.toml`）。
+   - 直接编辑保存即可，她下一次出门逛时就会读到新内容，**无需重新编译或重启**；文件写错时会保留上一个可用版本并在内核日志里告警，删掉文件则下次启动恢复默认。
 
 ---
 
