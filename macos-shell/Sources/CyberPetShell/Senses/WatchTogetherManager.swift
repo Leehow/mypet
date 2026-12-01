@@ -3,6 +3,7 @@ import Combine
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
+import Speech
 import Vision
 
 /// On-Demand Video & Lyrics Co-Presence Engine ("一起看视频 / 歌词听写"):
@@ -34,6 +35,8 @@ final class WatchTogetherManager {
     private var rollingFiles: [URL] = []
     private var lastEnergySample: Double = 0.0
     private var lastSubtitleText: String = ""
+    /// Small thumbnails of every captured frame over the last few minutes, for the storyboard grids.
+    private var storyboardThumbs: [(t: TimeInterval, img: CGImage)] = []
 
     init(client: StemUdsClient, audioListener: SystemAudioListener, petHome: URL) {
         self.client = client
@@ -89,13 +92,16 @@ final class WatchTogetherManager {
                     await self?.captureVideoKeyframeTick(forceEmit: false)
                 }
             }
-            whisperTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: true) { [weak self] _ in
+            Self.requestSpeechAuthorizationIfNeeded()
+            // Back-to-back 10s clips (the PCM ring holds 12s) so speech is transcribed continuously.
+            whisperTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     await self?.runLocalWhisperTick(isMusicLyrics: false)
                 }
             }
         } else if nextMode == "music" {
             wipeFramesOnDisk()
+            Self.requestSpeechAuthorizationIfNeeded()
             whisperTimer = Timer.scheduledTimer(withTimeInterval: 18.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     await self?.runLocalWhisperTick(isMusicLyrics: true)
@@ -105,6 +111,7 @@ final class WatchTogetherManager {
     }
 
     private func wipeFramesOnDisk() {
+        storyboardThumbs.removeAll()
         for u in rollingFiles {
             try? FileManager.default.removeItem(at: u)
         }
@@ -151,6 +158,11 @@ final class WatchTogetherManager {
             )
         }
 
+        if let small = Self.fitThumbnail(captured.image, width: Self.tileW, height: Self.tileH) {
+            storyboardThumbs.append((now, small))
+            storyboardThumbs.removeAll { now - $0.t > Self.storyboardSpan }
+        }
+
         let thumb = Self.grayscaleThumbnail(from: captured.image, width: 32, height: 18)
         let sceneChange = Self.computeFrameDiff(prev: prevThumb, next: thumb)
         let shouldEmit = forceEmit || prevThumb == nil || sceneChange >= 0.14 || (now - lastFrameEmitTime >= 16.0)
@@ -164,6 +176,7 @@ final class WatchTogetherManager {
         do {
             try FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
             try pngData.write(to: fileUrl, options: .atomic)
+            writeStoryboards(now: now)
             rollingFiles.append(fileUrl)
             while rollingFiles.count > 3 {
                 let oldest = rollingFiles.removeFirst()
@@ -191,11 +204,13 @@ final class WatchTogetherManager {
 
         let now = Date().timeIntervalSinceReferenceDate
         let beat = audio.sampleLiveBeat(now: now)
-        guard beat.isPlaying && beat.energy >= 0.08 else { return }
+        guard beat.isPlaying && beat.energy >= 0.03 else { return }
         if isMusicLyrics && beat.mid < 0.16 {
             return
         }
-        guard let whisperBin = Self.findLocalMlxWhisper() else { return }
+        let whisperBin = Self.findLocalMlxWhisper()
+        let speechReady = Self.appleSpeechReady()
+        guard whisperBin != nil || speechReady else { return }
         guard let wavData = audio.exportRecentWavData(seconds: 10.0) else { return }
 
         whisperInFlight = true
@@ -204,7 +219,15 @@ final class WatchTogetherManager {
         let spike = min(1.0, max(0.0, beat.energy - lastEnergySample) * 2.0)
 
         Task.detached(priority: .utility) { [weak self] in
-            let text = Self.transcribeWavWithMlxWhisper(binaryPath: whisperBin, wavData: wavData)
+            // Prefer Apple's on-device recognizer (no install needed, good Mandarin);
+            // fall back to a locally installed mlx_whisper.
+            var text: String? = nil
+            if speechReady {
+                text = await Self.transcribeWithAppleSpeech(wavData: wavData)
+            }
+            if (text ?? "").isEmpty, let bin = whisperBin {
+                text = Self.transcribeWavWithMlxWhisper(binaryPath: bin, wavData: wavData)
+            }
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
                 self.whisperInFlight = false
@@ -364,6 +387,164 @@ final class WatchTogetherManager {
             score -= 1.0
         }
         return score
+    }
+
+    // MARK: - Storyboard grids ("分镜宫格图")
+
+    /// Each grid is 3x3 tiles; two grids => up to 18 frames over the last `storyboardSpan` seconds.
+    nonisolated private static let tileW = 426
+    nonisolated private static let tileH = 240
+    nonisolated private static let gridCols = 3
+    nonisolated private static let framesPerGrid = 9
+    nonisolated private static let gridCount = 2
+    nonisolated private static let storyboardSpan: TimeInterval = 180
+
+    private func writeStoryboards(now: TimeInterval) {
+        let names = (1...Self.gridCount).map { framesDir.appendingPathComponent("storyboard_\($0).jpg") }
+        let maxFrames = Self.framesPerGrid * Self.gridCount
+        let thumbs = storyboardThumbs
+        guard thumbs.count >= 4 else {
+            names.forEach { try? FileManager.default.removeItem(at: $0) }
+            return
+        }
+        // Evenly spaced picks across the window, always including the oldest and newest.
+        var picks: [(t: TimeInterval, img: CGImage)] = []
+        if thumbs.count <= maxFrames {
+            picks = thumbs
+        } else {
+            for i in 0..<maxFrames {
+                let idx = Int((Double(i) * Double(thumbs.count - 1) / Double(maxFrames - 1)).rounded())
+                picks.append(thumbs[idx])
+            }
+        }
+        // Split into chunks of up to 9, oldest grid first; the last grid is always full when possible.
+        var grids: [[(t: TimeInterval, img: CGImage)]] = []
+        var rest = picks
+        while !rest.isEmpty {
+            let take = min(Self.framesPerGrid, rest.count)
+            grids.insert(Array(rest.suffix(take)), at: 0)
+            rest.removeLast(take)
+        }
+        grids = Array(grids.suffix(Self.gridCount))
+        for (i, url) in names.enumerated() {
+            if i < grids.count, let data = Self.renderGrid(grids[i], now: now) {
+                try? data.write(to: url, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    nonisolated private static func fitThumbnail(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let scale = min(Double(width) / Double(image.width), Double(height) / Double(image.height))
+        let w = Double(image.width) * scale, h = Double(image.height) * scale
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: (Double(width) - w) / 2, y: (Double(height) - h) / 2, width: w, height: h))
+        return ctx.makeImage()
+    }
+
+    nonisolated private static func renderGrid(_ frames: [(t: TimeInterval, img: CGImage)], now: TimeInterval) -> Data? {
+        guard !frames.isEmpty else { return nil }
+        let rows = (frames.count + gridCols - 1) / gridCols
+        let cols = min(gridCols, frames.count)
+        let gap = 4
+        let W = cols * tileW + (cols - 1) * gap
+        let H = rows * tileH + (rows - 1) * gap
+        guard let ctx = CGContext(
+            data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        let ns = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ns
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.boldSystemFont(ofSize: 20),
+            .foregroundColor: NSColor.white
+        ]
+        for (i, f) in frames.enumerated() {
+            let r = i / gridCols, c = i % gridCols
+            // CG origin is bottom-left: row 0 is the top row.
+            let x = c * (tileW + gap)
+            let y = H - (r + 1) * tileH - r * gap
+            ctx.draw(f.img, in: CGRect(x: x, y: y, width: tileW, height: tileH))
+            let ago = max(0, Int((now - f.t).rounded()))
+            let label = NSAttributedString(string: ago == 0 ? "现在" : "-\(ago)s", attributes: attrs)
+            let sz = label.size()
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.65))
+            ctx.fill(CGRect(x: Double(x), y: Double(y + tileH) - sz.height - 8, width: sz.width + 12, height: sz.height + 8))
+            label.draw(at: NSPoint(x: Double(x) + 6, y: Double(y + tileH) - sz.height - 4))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let img = ctx.makeImage() else { return nil }
+        return NSBitmapImageRep(cgImage: img).representation(using: .jpeg, properties: [.compressionFactor: 0.82])
+    }
+
+    // MARK: - Apple on-device speech recognition
+
+    nonisolated private static func requestSpeechAuthorizationIfNeeded() {
+        // Asking without the Info.plist usage string would crash (e.g. when run unbundled via dev.sh).
+        guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else { return }
+        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            SFSpeechRecognizer.requestAuthorization { _ in }
+        }
+    }
+
+    /// True when Mandarin recognition can run fully on this Mac (audio never leaves the device).
+    nonisolated private static func appleSpeechReady() -> Bool {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              let rec = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) else { return false }
+        return rec.isAvailable && rec.supportsOnDeviceRecognition
+    }
+
+    private final class OnceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
+    nonisolated private static func transcribeWithAppleSpeech(wavData: Data) async -> String? {
+        guard let rec = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")),
+              rec.isAvailable, rec.supportsOnDeviceRecognition else { return nil }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mypet-speech-\(UUID().uuidString).wav")
+        do { try wavData.write(to: url, options: .atomic) } catch { return nil }
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let req = SFSpeechURLRecognitionRequest(url: url)
+        req.requiresOnDeviceRecognition = true
+        req.shouldReportPartialResults = false
+        req.addsPunctuation = true
+        let once = OnceBox()
+        let text: String? = await withCheckedContinuation { cont in
+            let task = rec.recognitionTask(with: req) { result, error in
+                if let r = result, r.isFinal {
+                    if once.claim() { cont.resume(returning: r.bestTranscription.formattedString) }
+                } else if error != nil {
+                    if once.claim() { cont.resume(returning: nil) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
+                if once.claim() {
+                    task.cancel()
+                    cont.resume(returning: nil)
+                }
+            }
+        }
+        let clean = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.count >= 2 ? String(clean.prefix(200)) : nil
     }
 
     // MARK: - Local Vision OCR of the subtitle band

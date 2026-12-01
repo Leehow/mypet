@@ -501,7 +501,7 @@ impl BrainEngine {
                 && !self.proactive_in_flight.load(Ordering::SeqCst)
             {
                 eng.last_watch_commentary_unix = now_unix;
-                let frames = eng.latest_video_keyframes(2, now_unix);
+                let (frames, _) = eng.video_vision_inputs(now_unix);
                 let title = eng
                     .media_title
                     .clone()
@@ -510,7 +510,7 @@ impl BrainEngine {
                     .recent_transcript
                     .iter()
                     .rev()
-                    .take(10)
+                    .take(16)
                     .rev()
                     .map(|(_, s)| s.clone())
                     .collect();
@@ -2095,13 +2095,13 @@ impl BrainEngine {
         }
         // When actively co-watching video and user didn't paste their own screenshots,
         // automatically attach up to 2 recent rolling keyframes so multimodal vision sees the live video!
-        let watch_keyframes: Vec<String> = if image_paths.is_empty() {
+        let (watch_keyframes, watch_vision_desc): (Vec<String>, String) = if image_paths.is_empty() {
             self.situation_engine
                 .read()
-                .map(|eng| eng.latest_video_keyframes(2, now))
+                .map(|eng| eng.video_vision_inputs(now))
                 .unwrap_or_default()
         } else {
-            Vec::new()
+            (Vec::new(), String::new())
         };
         let effective_image_paths: Vec<String> = if !image_paths.is_empty() {
             image_paths.clone()
@@ -2135,8 +2135,7 @@ impl BrainEngine {
         } else if !watch_keyframes.is_empty() {
             tool_trace.push(format!("watch_keyframes:{}", watch_keyframes.len()));
             format!(
-                "{prompt}\n\n[系统附带了你们正在一起看的视频最近 {} 张实时画面关键帧，请直接结合画面与台词自然聊]",
-                watch_keyframes.len()
+                "{prompt}\n\n[系统附带了你们正在一起看的视频画面：{watch_vision_desc}。请结合标题、字幕/台词时间线和这些画面自然聊]"
             )
         } else {
             prompt.to_string()

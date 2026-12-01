@@ -1022,9 +1022,9 @@ impl SituationAndMediaEngine {
         if !replaced {
             self.recent_transcript.push_back((now_unix, clean.clone()));
         }
-        // Keep ~6 minutes so she can follow what the video is building up to, not just the last line.
-        let cutoff = now_unix.saturating_sub(360);
-        while self.recent_transcript.len() > 48
+        // Keep ~10 minutes so she can follow what the video is building up to, not just the last line.
+        let cutoff = now_unix.saturating_sub(600);
+        while self.recent_transcript.len() > 90
             || self
                 .recent_transcript
                 .front()
@@ -1054,6 +1054,39 @@ impl SituationAndMediaEngine {
             .into_iter()
             .rev()
             .collect()
+    }
+
+    /// Vision inputs for "watch together": the shell's storyboard grids (3x3 contact sheets of the last
+    /// few minutes, oldest first) plus the single newest full keyframe. Returns (paths, description for the prompt).
+    pub fn video_vision_inputs(&self, now_unix: u64) -> (Vec<String>, String) {
+        let latest = self.latest_video_keyframes(1, now_unix);
+        let Some(latest_path) = latest.first() else {
+            return (Vec::new(), String::new());
+        };
+        let mut paths: Vec<String> = Vec::new();
+        if let Some(dir) = Path::new(latest_path).parent() {
+            for name in ["storyboard_1.jpg", "storyboard_2.jpg"] {
+                let p = dir.join(name);
+                let fresh = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() <= 60);
+                if fresh {
+                    paths.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let boards = paths.len();
+        paths.push(latest_path.clone());
+        let desc = if boards == 0 {
+            "1 张最新视频画面".to_string()
+        } else {
+            format!(
+                "{boards} 张分镜宫格图（每张最多 3×3 格，按从左到右、从上到下的时间顺序排列，第 1 张更早、第 2 张更近，每格左上角标着距现在多少秒）+ 1 张最新画面大图"
+            )
+        };
+        (paths, desc)
     }
 
     /// Explicit host invitation or dismissal (from chat or MenuBar command).
@@ -1464,12 +1497,17 @@ impl SituationAndMediaEngine {
                 } else {
                     "你自己觉得有意思凑过来一起看的"
                 };
-                let frame_count = self.latest_video_keyframes(2, now_unix).len();
+                let (vision_paths, vision_desc) = self.video_vision_inputs(now_unix);
+                let frame_note = if vision_paths.is_empty() {
+                    "还没截到画面".to_string()
+                } else {
+                    format!("已同步：{vision_desc}")
+                };
                 let transcript_lines = self.recent_transcript_block();
                 format!(
                     "\n【你此刻正处于「一起看视频」共赏状态（{origin}）】\n\
-                     - 正在看的视频：{title}（窗口：{src} · 已同步最近 {frame_count} 张视频画面关键帧）{transcript_lines}\n\
-                     - 怎么看懂这个视频（按可信度排序）：\n                       1) 标题是主题锚点：先从标题判断这是什么类型的视频（解说/盘点/评测/攻略/vlog/剧集/MV…）、在讲什么对象；\n                       2) 字幕/台词时间线是内容主线：视频「在说什么」以它为准，把前后几句串起来理解，而不是只看最后一句；\n                       3) 关键帧只是零星几张截图：用来补充画面，不要盯着沙发、手柄、家具这类偶然入镜的道具展开；\n                       4) 分清讲述者和内容：解说/评测类视频里，对着镜头说话的真人（坐沙发、坐桌前、出镜主播）是 UP 主/主持人，穿插的游戏或影视片段才是被讲的内容，别把主持人当成游戏/剧里的角色；\n                       5) 画面上方滚动的短句多半是弹幕，是观众评论，不是视频内容本身。\n                     - 互动原则：先抓住这期视频的主题和观点，再像一起看的朋友那样聊你对内容的真实看法；拿不准是什么时就直说或问主人，不要硬编；如果画面因 DRM 保护黑屏或还没截到新画面，如实说明，绝不瞎编没看到的剧情！"
+                     - 正在看的视频：{title}（窗口：{src} · {frame_note}）{transcript_lines}\n\
+                     - 怎么看懂这个视频（按可信度排序）：\n                       1) 标题是主题锚点：先从标题判断这是什么类型的视频（解说/盘点/评测/攻略/vlog/剧集/MV…）、在讲什么对象；\n                       2) 字幕/台词时间线是内容主线：视频「在说什么」以它为准，把前后几句串起来理解，而不是只看最后一句；\n                       3) 画面靠分镜宫格图看前后变化、靠最新大图看当前细节：它们只是采样截图，用来补充理解，不要盯着偶然入镜的物品展开；\n                       4) 分清讲述者和内容：解说/评测类视频里，对着镜头说话的真人（坐沙发、坐桌前、出镜主播）是 UP 主/主持人，穿插的游戏或影视片段才是被讲的内容，别把主持人当成游戏/剧里的角色；\n                       5) 画面上方滚动的短句多半是弹幕，是观众评论，不是视频内容本身。\n                     - 互动原则：先抓住这期视频的主题和观点，再像一起看的朋友那样聊你对内容的真实看法；拿不准是什么时就直说或问主人，不要硬编；如果画面因 DRM 保护黑屏或还没截到新画面，如实说明，绝不瞎编没看到的剧情！"
                 )
             }
             MediaCompanionMode::Off => {
@@ -1505,9 +1543,9 @@ impl SituationAndMediaEngine {
         if self.recent_transcript.is_empty() {
             return String::new();
         }
-        // Newest lines first until ~1000 chars, then restore chronological order.
+        // Newest lines first until ~2000 chars, then restore chronological order.
         let mut picked: Vec<&str> = Vec::new();
-        let mut budget = 1000usize;
+        let mut budget = 2000usize;
         for (_, line) in self.recent_transcript.iter().rev() {
             let n = line.chars().count();
             if n > budget && !picked.is_empty() {
