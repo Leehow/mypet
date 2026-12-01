@@ -1279,7 +1279,7 @@ struct SettingsOnboardingView: View {
             let rawCandidates: [String?] = [
                 Bundle.main.resourceURL?.appendingPathComponent("generate-dafeiyu-sprites.sh").path,
                 FileManager.default.currentDirectoryPath + "/scripts/generate-dafeiyu-sprites.sh",
-                NSHomeDirectory() + "/leehow/code2/mypet/scripts/generate-dafeiyu-sprites.sh"
+                ProcessInfo.processInfo.environment["PET_REPO_ROOT"].map { $0 + "/scripts/generate-dafeiyu-sprites.sh" }
             ]
             let candidates: [String] = rawCandidates.compactMap { $0 }
             guard let scriptPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {

@@ -1380,9 +1380,12 @@ fn resolve_safe_read_paths_from_prompt(
                 ("papers", "Papers"),
                 ("论文", "Papers"),
                 ("zotero", "Zotero"),
-                ("mypet", "leehow/code2/mypet"),
-                ("chatcoc", "leehow/code2/chatcoc"),
-                ("cryo", "leehow/cryo-et"),
+                ("desktop", "Desktop"),
+                ("桌面", "Desktop"),
+                ("downloads", "Downloads"),
+                ("下载", "Downloads"),
+                ("documents", "Documents"),
+                ("文档", "Documents"),
             ] {
                 if l.contains(kw) {
                     let p = h.join(rel);

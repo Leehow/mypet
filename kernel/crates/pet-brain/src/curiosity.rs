@@ -339,7 +339,7 @@ impl EpistemicCuriosityEngine {
                 }
             }
 
-            // Also scan grandparent workspace folder names (e.g. `~/leehow/*`: cryo-et, fib, tifview, paper, research...)
+            // Also scan grandparent workspace folder names (e.g. `~/workspace/*`: research, papers, bio...)
             if let Some(grandparent) = parent.parent() {
                 let home_dir = std::env::var("HOME").ok().map(std::path::PathBuf::from);
                 if home_dir.as_deref() != Some(grandparent) && grandparent.parent().is_some() {
