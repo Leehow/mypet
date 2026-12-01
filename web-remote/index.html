@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1220" />
+  <meta name="referrer" content="no-referrer" />
+  <title>大肥鱼 · DeepWood 远程控制台</title>
+  <link rel="icon" type="image/png" href="/avatar.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <img class="avatar" src="/avatar.png" alt="大肥鱼" />
+        <div class="brand-text">
+          <div class="brand-row">
+            <h1>大肥鱼</h1>
+            <span id="conn-badge" class="pill pill-warn">连接中…</span>
+          </div>
+          <div id="sub-status" class="sub-status">正在同步本机状态…</div>
+        </div>
+      </div>
+      <div class="top-metrics">
+        <span id="metric-stamina" class="chip" title="体力 ATP">⚡ --</span>
+        <button id="btn-reconnect" class="icon-btn" title="刷新同步">↻</button>
+      </div>
+    </header>
+
+    <!-- Pending Sign-Off Alert Banner -->
+    <section id="signoff-bar" class="signoff-bar hidden"></section>
+
+    <!-- Main Tab Panels -->
+    <main class="panels">
+      <!-- TAB 1: Chat -->
+      <section id="panel-chat" class="panel panel-active">
+        <div id="chat-list" class="chat-list">
+          <div class="empty-hint">正在加载与大肥鱼的最近对话…</div>
+        </div>
+
+        <div id="thinking-strip" class="thinking-strip hidden">
+          <span class="pulse-dot"></span>
+          <span id="thinking-text">正在思考…</span>
+        </div>
+
+        <div class="quick-chips">
+          <button class="qchip" data-action="query_status">🐟 在干嘛</button>
+          <button class="qchip" data-chat="帮我看看我电脑屏幕上现在开着什么，正在做什么？">🖥️ 看看屏幕</button>
+          <button class="qchip" data-chat="帮我看看本机终端窗口里现在正在跑什么命令或输出？">💻 查终端窗口</button>
+          <button class="qchip" data-action="pet">✋ 摸摸头</button>
+          <button class="qchip" data-feed="rice_bowl">🍚 喂米饭</button>
+          <button class="qchip" data-cmd="surf">🌐 出去冲浪</button>
+        </div>
+
+        <form id="chat-form" class="composer">
+          <textarea
+            id="chat-input"
+            rows="1"
+            placeholder="跟大肥鱼聊聊，或让她用桌面感知 / 终端帮你查看本机状态…"
+            autocomplete="off"
+          ></textarea>
+          <button id="chat-send" type="submit" class="btn-primary">发送</button>
+        </form>
+      </section>
+
+      <!-- TAB 2: DaFeiYu Physiology & Controls -->
+      <section id="panel-status" class="panel">
+        <div class="scroll-pad">
+          <div class="card">
+            <div class="card-head">
+              <h2>🫀 大肥鱼实时生理黑板</h2>
+              <span id="phase-pill" class="pill pill-accent">--</span>
+            </div>
+            <div id="bio-grid" class="stat-grid"></div>
+            <div id="bio-tags" class="tag-row"></div>
+            <p id="bio-activity" class="muted-box"></p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>🧠 思考大脑与快捷遥控</h2>
+              <span id="llm-active-pill" class="pill">--</span>
+            </div>
+            <div class="btn-grid">
+              <button class="btn-soft" data-model="auto">自动模式</button>
+              <button class="btn-soft" data-model="openai-compat">OpenAI 兼容</button>
+              <button class="btn-soft" data-model="grok-cli">Grok 4.7</button>
+              <button class="btn-soft" data-model="opencode-go">DeepSeek Flash</button>
+            </div>
+            <div class="btn-grid mt-10">
+              <button class="btn-soft" data-cmd="surf">🌐 静默冲浪</button>
+              <button class="btn-soft" data-cmd="sleep">💤 哄去午睡</button>
+              <button class="btn-soft" data-cmd="dream">✨ REM 做梦</button>
+              <button class="btn-soft" data-cmd="wake">☀️ 叫醒她</button>
+              <button class="btn-soft" data-cmd="proactive_chat">💬 让她搭话</button>
+              <button class="btn-soft" data-feed="americano_coffee">☕ 喂冰美式</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Tab Navigation -->
+    <nav class="tabbar">
+      <button class="tab-btn active" data-tab="chat">
+        <span class="tab-ico">💬</span>
+        <span>对话</span>
+      </button>
+      <button class="tab-btn" data-tab="status">
+        <span class="tab-ico">🫀</span>
+        <span>生理与控制</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
