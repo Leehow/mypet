@@ -121,7 +121,8 @@ final class WatchTogetherManager {
         defer { frameInFlight = false }
 
         let targetHint = targetAppHint
-        guard let captured = await Self.captureBestVideoWindow(targetHint: targetHint) else {
+        let audioHint = audioListener?.currentSourceApp
+        guard let captured = await Self.captureBestVideoWindow(targetHint: targetHint, audioSourceHint: audioHint) else {
             return
         }
         let now = Date().timeIntervalSinceReferenceDate
@@ -209,12 +210,13 @@ final class WatchTogetherManager {
         let image: CGImage
     }
 
-    nonisolated private static func captureBestVideoWindow(targetHint: String?) async -> CapturedWindow? {
+    nonisolated private static func captureBestVideoWindow(targetHint: String?, audioSourceHint: String?) async -> CapturedWindow? {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
             let myPid = ProcessInfo.processInfo.processIdentifier
-            let videoApps = ["iina", "vlc", "quicktime", "mpv", "infuse", "safari", "chrome", "arc", "firefox", "edge", "bilibili", "youtube"]
             let hintLower = (targetHint ?? "").lowercased()
+            let audioHintLower = (audioSourceHint ?? "").lowercased()
+            let zOrder = frontToBackWindowOrder()
 
             let candidates = content.windows.filter { win in
                 guard let app = win.owningApplication else { return false }
@@ -228,11 +230,31 @@ final class WatchTogetherManager {
                 return true
             }
 
-            let chosen = candidates.max { a, b in
-                scoreVideoWindow(a, hintLower: hintLower, videoApps: videoApps)
-                    < scoreVideoWindow(b, hintLower: hintLower, videoApps: videoApps)
+            // Rank candidates front-to-back (CGWindowList order). Windows that macOS doesn't list
+            // (shouldn't happen for on-screen ones) go to the back.
+            let ranked = candidates.sorted { a, b in
+                (zOrder[a.windowID] ?? Int.max) < (zOrder[b.windowID] ?? Int.max)
             }
-            guard let win = chosen, let app = win.owningApplication else { return nil }
+            // How many candidate windows each app owns — lets us tell a dedicated player window
+            // apart from the same app's home/recommendation window sitting behind it.
+            var windowsPerApp: [pid_t: Int] = [:]
+            for w in ranked {
+                if let pid = w.owningApplication?.processID { windowsPerApp[pid, default: 0] += 1 }
+            }
+
+            var best: (win: SCWindow, score: Double)?
+            for (rank, win) in ranked.enumerated() {
+                let siblings = windowsPerApp[win.owningApplication?.processID ?? 0] ?? 1
+                let s = scoreVideoWindow(
+                    win,
+                    zRank: rank,
+                    siblingCount: siblings,
+                    hintLower: hintLower,
+                    audioHintLower: audioHintLower
+                )
+                if best == nil || s > best!.score { best = (win, s) }
+            }
+            guard let win = best?.win, let app = win.owningApplication else { return nil }
 
             let filter = SCContentFilter(desktopIndependentWindow: win)
             let config = SCStreamConfiguration()
@@ -252,18 +274,73 @@ final class WatchTogetherManager {
         }
     }
 
-    nonisolated private static func scoreVideoWindow(_ win: SCWindow, hintLower: String, videoApps: [String]) -> Double {
-        let appName = (win.owningApplication?.applicationName ?? "").lowercased()
-        let title = (win.title ?? "").lowercased()
-        var score = Double(win.frame.width * win.frame.height) / 1_000_000.0
-        if !hintLower.isEmpty && (appName.contains(hintLower) || title.contains(hintLower) || hintLower.contains(appName)) {
-            score += 10.0
+    /// windowID -> index in macOS's front-to-back on-screen window list (0 = frontmost).
+    nonisolated private static func frontToBackWindowOrder() -> [CGWindowID: Int] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [:] }
+        var order: [CGWindowID: Int] = [:]
+        for (i, entry) in info.enumerated() {
+            if let num = entry[kCGWindowNumber as String] as? NSNumber {
+                order[CGWindowID(num.uint32Value)] = i
+            }
         }
-        if videoApps.contains(where: { appName.contains($0) || title.contains($0) }) {
+        return order
+    }
+
+    /// Tokens matched against app name, bundle id and window title (lowercased).
+    nonisolated private static let videoAppTokens = [
+        "iina", "vlc", "quicktime", "mpv", "infuse", "movist", "elmedia", "potplayer",
+        "bilibili", "哔哩", "youtube", "netflix", "tencent.video", "qqlive", "腾讯视频",
+        "iqiyi", "爱奇艺", "youku", "优酷", "mgtv", "芒果", "douyin", "抖音", "twitch",
+        "safari", "chrome", "arc", "firefox", "edge"
+    ]
+
+    /// Titles that mean "this is the app's home / recommendation feed", not a playing video.
+    nonisolated private static let homeWindowTitles: Set<String> = [
+        "", "哔哩哔哩", "bilibili", "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", "首页", "推荐",
+        "youtube", "腾讯视频", "爱奇艺", "优酷", "芒果tv", "抖音"
+    ]
+
+    nonisolated private static func scoreVideoWindow(
+        _ win: SCWindow,
+        zRank: Int,
+        siblingCount: Int,
+        hintLower: String,
+        audioHintLower: String
+    ) -> Double {
+        let appName = (win.owningApplication?.applicationName ?? "").lowercased()
+        let bundleId = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
+        let title = (win.title ?? "").lowercased().trimmingCharacters(in: .whitespaces)
+        // Size matters a little (bigger player > tiny thumbnail), but must never outweigh stacking order:
+        // the Bilibili client's home window is often bigger than the player window in front of it.
+        var score = min(3.0, Double(win.frame.width * win.frame.height) / 1_000_000.0)
+
+        // Front-most wins: what the host is actually looking at.
+        score += 8.0 / Double(1 + zRank)
+
+        if !hintLower.isEmpty && (appName.contains(hintLower) || bundleId.contains(hintLower)
+                                  || title.contains(hintLower) || (!appName.isEmpty && hintLower.contains(appName))) {
+            score += 4.0
+        }
+        if !audioHintLower.isEmpty && (appName.contains(audioHintLower) || bundleId.contains(audioHintLower)
+                                       || (!appName.isEmpty && audioHintLower.contains(appName))) {
+            score += 4.0
+        }
+        let haystacks = [appName, bundleId, title]
+        if videoAppTokens.contains(where: { tok in haystacks.contains(where: { $0.contains(tok) }) }) {
             score += 5.0
         }
         if title.contains("bilibili") || title.contains("youtube") || title.contains("哔哩") {
-            score += 6.0
+            score += 2.0
+        }
+
+        // Same app has several windows (e.g. Bilibili client: home feed + separate player window).
+        // The home/feed window is the wrong one; the window titled with the video is the right one.
+        let looksLikeHome = homeWindowTitles.contains(title) || title == appName
+        if siblingCount > 1 {
+            score += looksLikeHome ? -6.0 : 3.0
+        } else if looksLikeHome {
+            score -= 1.0
         }
         return score
     }
