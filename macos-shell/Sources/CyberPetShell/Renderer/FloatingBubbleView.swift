@@ -8,6 +8,13 @@ import SwiftUI
 struct FloatingBubbleView: View {
     let bubble: FloatingBubbleState
     var isPinned: Bool = false
+    var isSpeaking: Bool = false
+    var isSynthesizingSpeech: Bool = false
+    var onToggleSpeak: (() -> Void)? = nil
+    var walletCoins: Int = 20
+    var isTipped: Bool = false
+    var onTip: (() -> Void)? = nil
+    var onOpenShop: (() -> Void)? = nil
     var onHoverChanged: (Bool) -> Void = { _ in }
     var onPinBubble: () -> Void = {}
     var onDismiss: () -> Void
@@ -123,6 +130,25 @@ struct FloatingBubbleView: View {
                         .font(.system(size: 8.5))
                         .foregroundStyle(Color.blue.opacity(0.65))
                 }
+                if bubble.mode == .reply, let toggleSpeak = onToggleSpeak {
+                    Button(action: toggleSpeak) {
+                        Group {
+                            if isSynthesizingSpeech {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.65)
+                            } else {
+                                Image(systemName: isSpeaking ? "speaker.wave.2.fill" : "speaker.wave.1")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(isSpeaking ? Color.blue : Color.secondary)
+                            }
+                        }
+                        .frame(width: 18, height: 18)
+                        .background((isSpeaking ? Color.blue.opacity(0.14) : Color.primary.opacity(0.06)), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(isSpeaking ? "停止大肥鱼朗读" : "让大肥鱼朗读这条回复")
+                }
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .bold))
@@ -147,6 +173,57 @@ struct FloatingBubbleView: View {
 
             if !bubble.imagePaths.isEmpty {
                 ExtractedImageStripView(imagePaths: bubble.imagePaths, compact: true)
+            }
+
+            // Bottom AI-response style Tip (`🐚 投币`) action row (`1A`: +10 Shell Coins + Dopamine!)
+            if bubble.mode == .reply, let tipAction = onTip {
+                HStack(spacing: 8) {
+                    if let openShop = onOpenShop {
+                        Button(action: openShop) {
+                            HStack(spacing: 3) {
+                                Text("🐚")
+                                    .font(.system(size: 10))
+                                Text("\(walletCoins)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(Color.primary.opacity(0.05), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开大肥鱼的小卖部与贝壳钱包")
+                    }
+                    Spacer()
+                    Button(action: tipAction) {
+                        HStack(spacing: 4) {
+                            Text(isTipped ? "✨" : "🐚")
+                                .font(.system(size: 10.5))
+                            Text(isTipped ? "已投币 +10" : "投币 +10")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            isTipped
+                                ? Color.orange.opacity(0.18)
+                                : Color(red: 0.96, green: 0.62, blue: 0.14).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    isTipped ? Color.orange.opacity(0.50) : Color.orange.opacity(0.32),
+                                    lineWidth: 0.9
+                                )
+                        )
+                        .foregroundStyle(isTipped ? Color(red: 0.80, green: 0.44, blue: 0.04) : Color(red: 0.85, green: 0.48, blue: 0.06))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isTipped)
+                    .help(isTipped ? "已给这条回复投过 10 枚贝壳币啦~" : "给大肥鱼投 10 枚贝壳币 + 多巴胺奖励，她自己攒够就会去小卖部买吃的！")
+                }
+                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 14)
@@ -179,6 +256,7 @@ struct FloatingBubbleView: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .animation(nil, value: bubble.contentText)
             }
             .frame(maxWidth: 292, maxHeight: 220)
             .fixedSize(horizontal: false, vertical: true)
@@ -225,9 +303,19 @@ struct FloatingBubbleView: View {
     }
 
     private func prettyProviderName(_ raw: String) -> String {
+        if raw == "terminal-limb" { return "本机终端操控" }
+        if raw == "grok-x-search" { return "Grok · X 实时搜索" }
+        if raw == "grok-web-search" { return "Grok · 全网实时搜索" }
+        if raw == "headless-web-search" { return "无头浏览器 · 全网搜索" }
+        if raw == "jev-filter" { return "Jev 极速筛选" }
+        if raw == "llm-filter" { return "模型筛选结果" }
+        if raw == "decision-filter" { return "智能筛选结果" }
+        if raw == "headless-cdp" { return "无头浏览器 · 精读网页" }
+        if raw == "skill-route" { return "技能路由" }
         if raw.contains("fast-thought") { return "Flash 速览" }
         if raw.contains("grok") { return "Grok 4.7 深度思考" }
         if raw.contains("opencode") || raw.contains("deepseek") { return "DeepSeek V4.1 Flash" }
+        if raw.contains("openai") { return "OpenAI 兼容" }
         if raw.contains("headless") { return "无头浏览器" }
         if raw == "proactive" { return "主动搭话" }
         return raw

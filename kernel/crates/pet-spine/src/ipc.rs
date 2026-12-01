@@ -117,6 +117,14 @@ pub enum KernelMessage {
         level: String,
         message: String,
     },
+    /// Live DeepWood remote control status pushed to macos-shell & CLI
+    RemoteStatus {
+        enabled: bool,
+        status: String,
+        pair_url: Option<String>,
+        relay: String,
+        error: Option<String>,
+    },
 }
 
 /// Complete live-state handoff bundle serialized during blue-green kernel hot-swap.

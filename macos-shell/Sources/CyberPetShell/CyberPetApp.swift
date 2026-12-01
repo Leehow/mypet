@@ -14,11 +14,30 @@ struct CyberPetShellApp: App {
             Button("💬 查看聊天历史记录…") {
                 appDelegate.openChatHistoryWindow()
             }
+            Button("🐚 小卖部与贝壳钱包…") {
+                appDelegate.openShopWindow()
+            }
+            Button("📈 查看激素 · 心跳与睡眠监测…") {
+                appDelegate.openEndocrineDashboardWindow()
+            }
             Button("🎯 重置大肥鱼位置") {
                 appDelegate.resetPetPosition()
             }
-            Button("⚙ 设置与账号登录 (Grok / OpenCode / Jev)…") {
+            Button("⚙ 设置与模型配置 (OpenAI 兼容 / 语音 / 更多)…") {
                 appDelegate.openSettingsWindow(isOnboarding: false)
+            }
+            Button(appDelegate.client.remoteStatus.enabled ? "📱 DeepWood 远程控制（\(appDelegate.client.remoteStatus.status)）…" : "📱 DeepWood 远程控制…") {
+                appDelegate.openRemoteSettingsWindow()
+            }
+            if let pairUrl = appDelegate.client.remoteStatus.pairUrl, appDelegate.client.remoteStatus.enabled {
+                Button("📋 复制 DeepWood 配对链接") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(pairUrl, forType: .string)
+                    appDelegate.client.showSideToast("📋 已复制 DeepWood 配对链接！")
+                }
+            }
+            Button(appDelegate.config.ttsEnabled ? "🔊 语音播报：已开启 (点击静音)" : "🔇 语音播报：已关闭 (点击开启)") {
+                appDelegate.toggleTtsEnabled()
             }
             Divider()
             Button("🌐 让大肥鱼无头浏览器静默冲浪") {
@@ -33,21 +52,22 @@ struct CyberPetShellApp: App {
                 }
             }
             Menu("🧠 切换思考模型") {
-                Button("自动双模 (Grok 4.7 + DeepSeek Flash)") {
+                Button("自动模式 (优先已配置模型)") {
                     appDelegate.client.sendCommand(["action": "switch_llm_provider", "provider": "auto"])
                 }
-                Button("Grok 4.7 (grok-cli · 低思考)") {
+                Button("OpenAI 兼容模型 (openai-compat)") {
+                    appDelegate.client.sendCommand(["action": "switch_llm_provider", "provider": "openai-compat"])
+                }
+                Button("本地离线模式") {
+                    appDelegate.client.sendCommand(["action": "switch_llm_provider", "provider": "offline"])
+                }
+                Divider()
+                Button("Grok 4.7 (grok-cli · 更多)") {
                     appDelegate.client.sendCommand(["action": "switch_llm_provider", "provider": "grok-cli"])
                 }
-                Button("DeepSeek V4.1 Flash (opencode-go · 极速)") {
+                Button("DeepSeek V4.1 Flash (opencode-go · 更多)") {
                     appDelegate.client.sendCommand(["action": "switch_llm_provider", "provider": "opencode-go"])
                 }
-            }
-            Menu("🍚 投喂大肥鱼") {
-                Button("🍚 盛一大碗白米饭") { appDelegate.feed("white_rice") }
-                Button("☕ 冰美式咖啡") { appDelegate.feed("americano_coffee") }
-                Button("🍫 热可可") { appDelegate.feed("hot_cocoa") }
-                Button("🩹 暖贴") { appDelegate.feed("heat_patch") }
             }
             Divider()
             Button("退出大肥鱼") {
@@ -61,6 +81,7 @@ struct CyberPetShellApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let config = ConfigManager()
     let client = StemUdsClient()
+    lazy var ttsManager = TtsVoiceManager(petHome: config.petHome)
     lazy var spriteBank = SpriteBank(
         customSpritesDir: config.customSpritesDir,
         initialSkin: PetSkin(rawValue: config.activeSkin) ?? .deepseek
@@ -70,6 +91,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: PetPanel?
     private var settingsWindow: NSWindow?
     private var chatHistoryWindow: NSWindow?
+    private var endocrineWindow: NSWindow?
+    private var shopWindow: NSWindow?
     private var perception: DesktopPerceptionManager?
     private var ghostOverlay: GhostCursorOverlayController?
     private var cancellables = Set<AnyCancellable>()
@@ -78,12 +101,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let avatarLocalState = PetAvatarLocalState()
     private let settingsLocalState = SettingsLocalState()
     private let chatHistoryLocalState = ChatHistoryLocalState()
+    private let endocrineLocalState = EndocrineDashboardLocalState()
+    private let shopLocalState = ShopWalletLocalState()
     private var pasteMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        config.syncLaunchAtLoginOnStartup()
 
         daemon.ensureDaemonRunning()
+        client.onAssistantSpeechReady = { [weak self] text, isProactiveOrInteraction in
+            guard let self = self else { return }
+            guard self.config.ttsEnabled else { return }
+            if isProactiveOrInteraction && !self.config.ttsSpeakProactive { return }
+            if !isProactiveOrInteraction && !self.config.ttsSpeakReplies { return }
+            // Never let a background proactive nudge interrupt DaFeiYu while she is still finishing a reply!
+            if isProactiveOrInteraction && (self.ttsManager.isSpeaking || self.ttsManager.isSynthesizing) {
+                return
+            }
+            self.ttsManager.speak(text: text, config: self.config, snapshot: self.client.snapshot, force: false)
+        }
         client.start()
 
         let perceptionMgr = DesktopPerceptionManager(client: client)
@@ -128,10 +165,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let contextActions = PetContextActions(
             onInspectActivity: { [weak self] in
                 self?.avatarLocalState.triggerBounce(strength: 0.95)
+                if let self = self {
+                    self.ttsManager.playCuteSfx(.pop, enabled: self.config.ttsCuteSfxEnabled, volume: self.config.ttsVolume)
+                }
                 self?.client.sendCommand(["action": "query_current_status"])
             },
             onPet: { [weak self] in
                 self?.avatarLocalState.triggerBounce(strength: 1.1)
+                if let self = self {
+                    self.ttsManager.playCuteSfx(.pet, enabled: self.config.ttsCuteSfxEnabled, volume: self.config.ttsVolume)
+                }
                 self?.spriteBank.triggerTemporaryExpression("aff_pat_enjoy", durationSecs: 4.5)
                 self?.client.sendPetted(intensity: 0.9)
             },
@@ -140,11 +183,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.toggleBubble()
             },
             onOpenChatHistory: { [weak self] in self?.openChatHistoryWindow() },
+            onOpenEndocrineDashboard: { [weak self] in self?.openEndocrineDashboardWindow() },
+            onOpenShop: { [weak self] in self?.openShopWindow() },
+            walletCoins: { [weak self] in self?.client.snapshot.shell_coins ?? 20 },
             onOpenSettings: { [weak self] in self?.openSettingsWindow(isOnboarding: false) },
+            onOpenRemoteSettings: { [weak self] in self?.openRemoteSettingsWindow() },
+            remoteStatusSummary: { [weak self] in
+                guard let rs = self?.client.remoteStatus else { return "未开启" }
+                if !rs.enabled { return "未开启" }
+                switch rs.status {
+                case "paired": return "手机在线"
+                case "ready": return "待配对"
+                case "connecting": return "连接中"
+                default: return rs.status
+                }
+            },
             onSwitchModel: { [weak self] provider in
                 self?.client.sendCommand(["action": "switch_llm_provider", "provider": provider])
             },
-            onFeed: { [weak self] item in self?.feed(item) },
+            onToggleTts: { [weak self] in self?.toggleTtsEnabled() },
+            isTtsEnabled: { [weak self] in self?.config.ttsEnabled ?? false },
             onSelectSkin: { [weak self] skin in self?.selectSkin(skin) },
             onPreviewExpression: { [weak self] exprId in
                 self?.spriteBank.triggerTemporaryExpression(exprId, durationSecs: 8.0)
@@ -156,7 +214,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.spriteBank.triggerTemporaryExpression("cur_browse_tablet", durationSecs: 10.0)
                 self?.client.sendCommand(["action": "trigger_silent_surf"])
             },
-            onSleep: { [weak self] in self?.client.sendCommand(["action": "trigger_sleep"]) },
+            onSleep: { [weak self] in
+                self?.spriteBank.temporaryOverrideId = nil
+                self?.client.sendCommand(["action": "trigger_sleep"])
+            },
+            onDream: { [weak self] in
+                self?.spriteBank.temporaryOverrideId = nil
+                self?.client.sendCommand(["action": "trigger_dream_analysis"])
+            },
             onWake: { [weak self] in self?.client.sendCommand(["action": "trigger_wake"]) },
             onOvertime: { [weak self] in self?.client.sendOvertime(hours: 1) },
             onResetPosition: { [weak self] in self?.resetPetPosition() },
@@ -179,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             client: client,
             config: config,
             spriteBank: spriteBank,
+            ttsManager: ttsManager,
             expansion: expansionStore,
             bubbleLocalState: bubbleLocalState,
             avatarLocalState: avatarLocalState,
@@ -192,6 +258,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onOpenSettings: { [weak self] in
                 self?.openSettingsWindow(isOnboarding: false)
+            },
+            onOpenShop: { [weak self] in
+                self?.openShopWindow()
+            },
+            onOpenEndocrine: { [weak self] in
+                self?.openEndocrineDashboardWindow()
+            },
+            onTipMessage: { [weak self] messageId, excerpt in
+                self?.tipMessage(messageId: messageId, excerpt: excerpt)
             }
         )
         let hosting = NSHostingView(rootView: rootView)
@@ -299,9 +374,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pasteMonitor = nil
         }
         perception?.stop()
+        ttsManager.stopSpeaking()
         ghostOverlay?.hideOverlay()
         client.stop()
         daemon.shutdownIfManaged()
+    }
+
+    func toggleTtsEnabled() {
+        config.ttsEnabled.toggle()
+        if !config.ttsEnabled {
+            ttsManager.stopSpeaking()
+        } else {
+            ttsManager.playCuteSfx(.chime, enabled: config.ttsCuteSfxEnabled, volume: config.ttsVolume)
+        }
+        config.saveAll(markOnboardingComplete: false)
     }
 
     func toggleBubble() {
@@ -338,7 +424,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default: expr = "food_rice_chomp"
         }
         spriteBank.triggerTemporaryExpression(expr, durationSecs: 6.5)
+        ttsManager.playCuteSfx(.feed, enabled: config.ttsCuteSfxEnabled, volume: config.ttsVolume)
         client.sendConsumable(item)
+    }
+
+    func tipMessage(messageId: String, excerpt: String) {
+        guard !client.tippedMessageIds.contains(messageId) else { return }
+        avatarLocalState.triggerBounce(strength: 1.2)
+        // Never interrupt DaFeiYu's active eating animation with a blush override!
+        if !client.snapshot.avatar_pose_hint.hasPrefix("eating:") {
+            spriteBank.triggerTemporaryExpression("aff_blush_shy", durationSecs: 4.5)
+        }
+        ttsManager.playCuteSfx(.chime, enabled: config.ttsCuteSfxEnabled, volume: config.ttsVolume)
+        client.sendTip(amount: 10, messageId: messageId, excerpt: excerpt)
+    }
+
+    func openShopWindow() {
+        if let existing = shopWindow {
+            existing.title = "\(config.petName) · 小卖部与贝壳钱包"
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 690),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "\(config.petName) · 小卖部与贝壳钱包"
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.contentView = NSHostingView(
+            rootView: ShopWalletView(
+                client: client,
+                config: config,
+                spriteBank: spriteBank,
+                local: shopLocalState
+            )
+        )
+        self.shopWindow = win
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
     }
 
     func openChatHistoryWindow() {
@@ -363,12 +491,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 client: client,
                 config: config,
                 spriteBank: spriteBank,
-                local: chatHistoryLocalState
+                local: chatHistoryLocalState,
+                onTipEntry: { [weak self] entry in
+                    self?.tipMessage(messageId: entry.tipKey, excerpt: entry.text)
+                }
             )
         )
         self.chatHistoryWindow = win
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+    }
+
+    func openEndocrineDashboardWindow() {
+        if let existing = endocrineWindow {
+            existing.title = "\(config.petName) · 神经内分泌 × 心跳与睡眠监测"
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 780),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "\(config.petName) · 神经内分泌 × 心跳与睡眠监测"
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.contentView = NSHostingView(
+            rootView: EndocrineDashboardView(
+                client: client,
+                config: config,
+                spriteBank: spriteBank,
+                local: endocrineLocalState
+            )
+        )
+        self.endocrineWindow = win
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    func openRemoteSettingsWindow() {
+        settingsLocalState.selectedTab = 4
+        openSettingsWindow(isOnboarding: false)
     }
 
     func openSettingsWindow(isOnboarding: Bool) {
@@ -384,6 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     config: config,
                     client: client,
                     spriteBank: spriteBank,
+                    tts: ttsManager,
                     local: settingsLocalState,
                     isOnboarding: isOnboarding,
                     onDismiss: { [weak existing] in existing?.close() }
@@ -396,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 540),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 590),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -409,6 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 config: config,
                 client: client,
                 spriteBank: spriteBank,
+                tts: ttsManager,
                 local: settingsLocalState,
                 isOnboarding: isOnboarding,
                 onDismiss: { [weak win] in win?.close() }
@@ -429,12 +597,16 @@ private struct PetFloatingStageView: View {
     @ObservedObject var client: StemUdsClient
     @ObservedObject var config: ConfigManager
     @ObservedObject var spriteBank: SpriteBank
+    @ObservedObject var ttsManager: TtsVoiceManager
     @ObservedObject var expansion: BubbleExpansionStore
     @ObservedObject var bubbleLocalState: EmotionBubbleLocalState
     @ObservedObject var avatarLocalState: PetAvatarLocalState
     let contextActions: PetContextActions
     var onMoveWindow: (CGSize) -> Void
     var onOpenSettings: () -> Void
+    var onOpenShop: () -> Void
+    var onOpenEndocrine: () -> Void
+    var onTipMessage: (String, String) -> Void
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
@@ -454,6 +626,21 @@ private struct PetFloatingStageView: View {
                 FloatingBubbleView(
                     bubble: bubble,
                     isPinned: client.isBubblePinned,
+                    isSpeaking: ttsManager.isSpeaking,
+                    isSynthesizingSpeech: ttsManager.isSynthesizing,
+                    onToggleSpeak: config.ttsReady ? {
+                        if ttsManager.isSpeaking || ttsManager.isSynthesizing {
+                            ttsManager.stopSpeaking()
+                        } else {
+                            ttsManager.speak(text: bubble.contentText, config: config, snapshot: client.snapshot, force: true)
+                        }
+                    } : nil,
+                    walletCoins: client.snapshot.shell_coins,
+                    isTipped: client.tippedMessageIds.contains(bubble.messageId),
+                    onTip: {
+                        onTipMessage(bubble.messageId, bubble.contentText)
+                    },
+                    onOpenShop: onOpenShop,
                     onHoverChanged: { hovering in
                         client.setBubbleHovered(hovering)
                     },
@@ -461,6 +648,7 @@ private struct PetFloatingStageView: View {
                         client.pinBubble()
                     },
                     onDismiss: {
+                        ttsManager.stopSpeaking()
                         withAnimation(.easeOut(duration: 0.2)) {
                             client.dismissBubble()
                         }
@@ -470,16 +658,54 @@ private struct PetFloatingStageView: View {
                 .transition(.scale(scale: 0.90, anchor: .bottomTrailing).combined(with: .opacity))
             }
 
-            // Animated DaFeiYu Sprite
-            PetAvatarView(
-                client: client,
-                config: config,
-                spriteBank: spriteBank,
-                isExpanded: $expansion.isExpanded,
-                localState: avatarLocalState,
-                onDragWindowDelta: onMoveWindow,
-                contextActions: contextActions
-            )
+            // Animated DaFeiYu Sprite + non-intrusive floating side toast (tip rewards & Agent status)!
+            ZStack(alignment: .trailing) {
+                if let toast = client.sideToastText {
+                    let isAgentNote = toast.hasPrefix("✅") || toast.hasPrefix("🚀") || toast.hasPrefix("🛑") || toast.hasPrefix("⚠️")
+                    let accentColor: Color = isAgentNote ? .blue : .orange
+                    let textColor: Color = isAgentNote
+                        ? Color(red: 0.12, green: 0.36, blue: 0.72)
+                        : Color(red: 0.72, green: 0.40, blue: 0.04)
+                    HStack(spacing: 5) {
+                        Text(toast)
+                            .font(.system(size: 11.2, weight: .semibold, design: .rounded))
+                            .foregroundStyle(textColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .animation(nil, value: toast)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: max(150, 370 - CGFloat(config.petSize)), alignment: .leading)
+                    .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [accentColor.opacity(0.55), (isAgentNote ? Color.cyan : Color.yellow).opacity(0.35)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.1
+                            )
+                    )
+                    .shadow(color: accentColor.opacity(0.20), radius: 10, y: 4)
+                    .padding(.trailing, CGFloat(config.petSize) + 8)
+                    .allowsHitTesting(false)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
+                PetAvatarView(
+                    client: client,
+                    config: config,
+                    spriteBank: spriteBank,
+                    isExpanded: $expansion.isExpanded,
+                    localState: avatarLocalState,
+                    onDragWindowDelta: onMoveWindow,
+                    contextActions: contextActions
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .animation(.spring(response: 0.28, dampingFraction: 0.80), value: client.sideToastText)
 
             // Ultra-Clean Minimal Glass Input Capsule right beneath DaFeiYu when clicked!
             if expansion.isExpanded {
@@ -489,7 +715,9 @@ private struct PetFloatingStageView: View {
                     spriteBank: spriteBank,
                     isExpanded: $expansion.isExpanded,
                     localState: bubbleLocalState,
-                    onOpenSettings: onOpenSettings
+                    onOpenSettings: onOpenSettings,
+                    onOpenShop: onOpenShop,
+                    onOpenEndocrine: onOpenEndocrine
                 )
                 .padding(.trailing, 4)
                 .transition(.move(edge: .bottom).combined(with: .opacity))

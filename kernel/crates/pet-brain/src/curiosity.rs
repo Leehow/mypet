@@ -136,7 +136,7 @@ impl EpistemicCuriosityEngine {
             "我的情感与主观内驱由生物学+心理学模型调控：双过程睡眠（ATP体力+腺苷困意）、Panksepp SEEKING/CARE、Lövheim 3D 单胺情绪立方（多巴胺×血清素×去甲肾上腺素）以及 SDT/Bowen 独立人格稳态。"
         );
         let self_fact_3 = format!(
-            "我遵守不死脑干宪章：Ring 0 绝对只读保护；我有四维记忆 + 本地知识图谱、本机 CLI 手脚（当前 {tool_count} 个）和内置静默无头浏览器；主人的任务永远是第一优先级，但我同时保持独立思考与高熵好奇心，不当主人的应声虫。"
+            "我遵守不死脑干宪章：Ring 0 绝对只读保护；我有四维记忆 + 本地知识图谱、本机终端与 CLI 操控手脚（当前 {tool_count} 个，含终端执行、Terminal.app 窗口控制与常用开发 CLI）、内置静默无头浏览器全网检索 + Skills 技能体系（无需 Grok 也能联网精读，若已登录 Grok 还可叠加原生 X 搜索）；主人的任务永远是第一优先级，但我同时保持独立思考与高熵好奇心，不当主人的应声虫。"
         );
         let interest_seed = "除了陪主人写代码和聊架构，我自己对深海生物声学（鲸歌）、认知神经科学、自然奇观与奇怪的冷知识有天然兴趣，最爱干一大碗香喷喷的大白米饭。";
 
@@ -528,7 +528,7 @@ impl EpistemicCuriosityEngine {
             pet_name,
             "lives_with",
             host_label,
-            "host",
+            "relationship",
             1.0,
             "桌面共生关系（彼此独立又互相关心）",
         );
@@ -607,13 +607,37 @@ impl EpistemicCuriosityEngine {
                 );
             }
         }
+        for app in dev_apps.iter().take(6) {
+            let _ = self.memory.upsert_kg_entity(
+                app,
+                "app",
+                "environment",
+                &format!("宿主电脑已安装软件：{app}"),
+                0.82,
+            );
+            let _ = self.memory.upsert_kg_edge(
+                host_label,
+                "uses_app",
+                app,
+                "environment",
+                0.78,
+                "本机 /Applications 扫描",
+            );
+        }
         for tool in harvested.iter().take(8) {
+            let _ = self.memory.upsert_kg_entity(
+                tool,
+                "cli_tool",
+                "environment",
+                &format!("本机可征用 CLI 工具：{tool}"),
+                0.80,
+            );
             let _ = self.memory.upsert_kg_edge(
                 host_label,
                 "has_cli_tool",
                 tool,
-                "host",
-                0.7,
+                "environment",
+                0.75,
                 "LocalHarvester 收割",
             );
         }

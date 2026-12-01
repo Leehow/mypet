@@ -6,14 +6,21 @@ struct PetContextActions {
     var onPet: () -> Void
     var onToggleInput: () -> Void
     var onOpenChatHistory: () -> Void
+    var onOpenEndocrineDashboard: () -> Void
+    var onOpenShop: () -> Void
+    var walletCoins: () -> Int
     var onOpenSettings: () -> Void
+    var onOpenRemoteSettings: () -> Void
+    var remoteStatusSummary: () -> String
     var onSwitchModel: (String) -> Void
-    var onFeed: (String) -> Void
+    var onToggleTts: () -> Void
+    var isTtsEnabled: () -> Bool
     var onSelectSkin: (PetSkin) -> Void
     var onPreviewExpression: (String) -> Void
     var onRandomExpression: () -> Void
     var onSurfNow: () -> Void
     var onSleep: () -> Void
+    var onDream: () -> Void
     var onWake: () -> Void
     var onOvertime: () -> Void
     var onResetPosition: () -> Void
@@ -190,33 +197,29 @@ struct RightClickMenuBridge: NSViewRepresentable {
             let menu = NSMenu(title: "大肥鱼")
             menu.delegate = self
 
-            menu.addItem(makeItem("⚙ 设置与账号登录 (Grok / OpenCode / Jev)…", action: #selector(openSettings)))
+            menu.addItem(makeItem("⚙ 设置与模型配置 (OpenAI 兼容 / 语音 / 更多)…", action: #selector(openSettings)))
+            menu.addItem(makeItem("📱 DeepWood 远程控制（\(actions.remoteStatusSummary())）…", action: #selector(openRemoteSettings)))
             menu.addItem(makeItem("💬 查看聊天历史记录…", action: #selector(openChatHistory)))
+            menu.addItem(makeItem("🐚 小卖部与贝壳钱包（当前 \(actions.walletCoins()) 🐚）…", action: #selector(openShop)))
+            menu.addItem(makeItem("📈 查看激素 · 心跳与睡眠监测…", action: #selector(openEndocrineDashboard)))
             menu.addItem(makeItem("🔍 看看大肥鱼现在在做什么", action: #selector(inspectActivity)))
             menu.addItem(makeItem("✋ 摸摸大肥鱼", action: #selector(petPet)))
             menu.addItem(makeItem("⌨️ 打开/收起输入框 (双击)", action: #selector(toggleInput)))
+            let ttsOn = actions.isTtsEnabled()
+            menu.addItem(makeItem(ttsOn ? "🔊 语音播报：已开启 (点击静音)" : "🔇 语音播报：已关闭 (点击开启)", action: #selector(toggleTts)))
             menu.addItem(.separator())
 
             // Model switcher submenu
             let modelMenu = NSMenu(title: "切换思考模型")
-            modelMenu.addItem(makeItem("自动双模 (Grok 4.7 + DeepSeek Flash)", action: #selector(switchModel(_:)), rep: "auto"))
-            modelMenu.addItem(makeItem("Grok 4.7 (grok-cli · 低思考)", action: #selector(switchModel(_:)), rep: "grok-cli"))
-            modelMenu.addItem(makeItem("DeepSeek V4.1 Flash (opencode-go · 极速)", action: #selector(switchModel(_:)), rep: "opencode-go"))
+            modelMenu.addItem(makeItem("自动模式 (优先已配置模型)", action: #selector(switchModel(_:)), rep: "auto"))
+            modelMenu.addItem(makeItem("OpenAI 兼容模型 (openai-compat)", action: #selector(switchModel(_:)), rep: "openai-compat"))
             modelMenu.addItem(makeItem("本地离线模式", action: #selector(switchModel(_:)), rep: "offline"))
+            modelMenu.addItem(.separator())
+            modelMenu.addItem(makeItem("Grok 4.7 (grok-cli · 更多)", action: #selector(switchModel(_:)), rep: "grok-cli"))
+            modelMenu.addItem(makeItem("DeepSeek V4.1 Flash (opencode-go · 更多)", action: #selector(switchModel(_:)), rep: "opencode-go"))
             let modelRoot = NSMenuItem(title: "🧠 切换思考模型", action: nil, keyEquivalent: "")
             modelRoot.submenu = modelMenu
             menu.addItem(modelRoot)
-
-            // Feed submenu
-            let feedMenu = NSMenu(title: "投喂大肥鱼")
-            feedMenu.addItem(makeItem("🍚 盛一大碗白米饭 (吃饱喵!)", action: #selector(feedItem(_:)), rep: "white_rice"))
-            feedMenu.addItem(makeItem("☕ 冰美式咖啡 (提神醒脑)", action: #selector(feedItem(_:)), rep: "americano_coffee"))
-            feedMenu.addItem(makeItem("🍫 热可可 (安抚情绪)", action: #selector(feedItem(_:)), rep: "hot_cocoa"))
-            feedMenu.addItem(makeItem("🩹 暖贴 (经期/加班安抚)", action: #selector(feedItem(_:)), rep: "heat_patch"))
-            feedMenu.addItem(makeItem("🍪 小饼干零食", action: #selector(feedItem(_:)), rep: "snack"))
-            let feedRoot = NSMenuItem(title: "🍚 投喂大肥鱼", action: nil, keyEquivalent: "")
-            feedRoot.submenu = feedMenu
-            menu.addItem(feedRoot)
 
             // Multi-Skin Character Switcher submenu
             let skinMenu = NSMenu(title: "切换桌宠外观形象")
@@ -249,6 +252,7 @@ struct RightClickMenuBridge: NSViewRepresentable {
 
             menu.addItem(makeItem("🌐 让大肥鱼出去逛逛看世界", action: #selector(surfNow)))
             menu.addItem(makeItem("💤 哄大肥鱼去午睡", action: #selector(triggerSleep)))
+            menu.addItem(makeItem("✨ 让大肥鱼做个梦 (REM 梦境动画)", action: #selector(triggerDream)))
             menu.addItem(makeItem("☀️ 叫醒大肥鱼", action: #selector(triggerWake)))
             menu.addItem(.separator())
 
@@ -278,13 +282,14 @@ struct RightClickMenuBridge: NSViewRepresentable {
         @objc private func inspectActivity() { actions.onInspectActivity() }
         @objc private func petPet() { actions.onPet() }
         @objc private func openChatHistory() { actions.onOpenChatHistory() }
+        @objc private func openEndocrineDashboard() { actions.onOpenEndocrineDashboard() }
+        @objc private func openShop() { actions.onOpenShop() }
         @objc private func openSettings() { actions.onOpenSettings() }
+        @objc private func openRemoteSettings() { actions.onOpenRemoteSettings() }
         @objc private func toggleInput() { actions.onToggleInput() }
+        @objc private func toggleTts() { actions.onToggleTts() }
         @objc private func switchModel(_ sender: NSMenuItem) {
             if let p = sender.representedObject as? String { actions.onSwitchModel(p) }
-        }
-        @objc private func feedItem(_ sender: NSMenuItem) {
-            if let item = sender.representedObject as? String { actions.onFeed(item) }
         }
         @objc private func selectSkin(_ sender: NSMenuItem) {
             if let raw = sender.representedObject as? String, let skin = PetSkin(rawValue: raw) {
@@ -299,6 +304,7 @@ struct RightClickMenuBridge: NSViewRepresentable {
         @objc private func randomExpression() { actions.onRandomExpression() }
         @objc private func surfNow() { actions.onSurfNow() }
         @objc private func triggerSleep() { actions.onSleep() }
+        @objc private func triggerDream() { actions.onDream() }
         @objc private func triggerWake() { actions.onWake() }
         @objc private func resetPos() { actions.onResetPosition() }
         @objc private func quitApp() { actions.onQuit() }

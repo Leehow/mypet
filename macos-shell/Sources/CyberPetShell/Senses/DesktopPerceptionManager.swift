@@ -16,6 +16,7 @@ final class DesktopPerceptionManager {
     private var workspaceObserver: NSObjectProtocol?
     private var lastDigestSignature: String = ""
     private var lastL1ProbeTime: Date = .distantPast
+    private var lastDigestSentTime: Date = .distantPast
     private var lastOcrSummary: String = ""
     private var ocrInFlight: Bool = false
 
@@ -157,8 +158,9 @@ final class DesktopPerceptionManager {
         // L1 Multi-Window Local Apple Neural Engine Vision OCR (zh-Hans + en-US):
         // Runs every 9s (or on app switch) when Screen Recording is granted — reads BOTH active window
         // AND the largest side-by-side visible workspace window (e.g. PowerPoint slides)!
+        // Skip heavy Vision OCR once host has been idle >= 45s (saves battery & CPU while away!)
         let ocrIntervalElapsed = Date().timeIntervalSince(lastL1ProbeTime) > 9.0
-        let shouldRunL1Ocr = screenGranted && !ocrInFlight && (forceL1 || ocrIntervalElapsed)
+        let shouldRunL1Ocr = screenGranted && !ocrInFlight && idleSecs < 45 && (forceL1 || ocrIntervalElapsed)
 
         if shouldRunL1Ocr {
             lastL1ProbeTime = Date()
@@ -214,10 +216,13 @@ final class DesktopPerceptionManager {
 
     private func emitIfSubstantive(appName: String, bundleId: String, title: String, text: String, idleSecs: UInt64) {
         let sig = "\(bundleId)|\(title)|\(text.prefix(400))"
-        // Push immediately when window/OCR changes, or every ~10s for idle telemetry
-        if sig != lastDigestSignature || idleSecs % 10 == 0 {
+        let now = Date()
+        // Push immediately on window/OCR change, OR reliably every >= 8s (monotonic wall-clock)
+        // so host Mac inactivity (`idleSecs`) always reaches `pet-endocrine` for autonomous idle sleep!
+        if sig != lastDigestSignature || now.timeIntervalSince(lastDigestSentTime) >= 8.0 {
             let diff = String(text.prefix(1400))
             lastDigestSignature = sig
+            lastDigestSentTime = now
             client?.sendDesktopDigest(
                 app: appName,
                 bundleId: bundleId,

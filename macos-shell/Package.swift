@@ -18,11 +18,13 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Vision"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("CoreGraphics")
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ServiceManagement")
             ]
         )
     ]

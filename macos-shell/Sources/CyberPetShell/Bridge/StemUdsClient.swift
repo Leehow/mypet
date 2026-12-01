@@ -9,7 +9,17 @@ import Darwin
 final class StemUdsClient: ObservableObject {
     @Published var connected: Bool = false
     @Published var snapshot: ModulatorSnapshot = .initial
+    @Published var endocrineHistory: [ModulatorSnapshot] = []
+    /// Real recorded past sleep-stage & energy history (loaded from `~/.pet/live/sleep_history.json` + live updated!)
+    @Published var sleepHistory: [SleepEnergySample] = []
+    /// Timestamp when the current eating animation started (drives multi-stage bowl -> chomp -> full belly!)
+    var eatingStartRefTime: TimeInterval = 0
+    var activeEatingItemId: String? = nil
     @Published var messages: [ChatLogEntry] = []
+    /// Message IDs / tipKeys already tipped (`1A`: once per message, synced between floating bubble & chat history)
+    @Published var tippedMessageIds: Set<String> = []
+    /// Non-intrusive side toast shown beside DaFeiYu on tip rewards so her reply bubble is NEVER overwritten!
+    @Published var sideToastText: String? = nil
     @Published var activeBubble: FloatingBubbleState? = FloatingBubbleState(
         messageId: "welcome",
         mode: .activity,
@@ -22,6 +32,7 @@ final class StemUdsClient: ObservableObject {
     @Published var pendingSignOff: PendingSignOff?
     @Published var ghostCursor: GhostCursorState = GhostCursorState()
     @Published var lastNotice: String?
+    @Published var remoteStatus: RemoteStatusState = RemoteStatusState()
     /// Live conversational facial expression pushed by BrainEngine / Jev (e.g., grumpy_tired when teased!)
     @Published var liveReactionMood: String?
     /// True when the user clicked the floating bubble to pin it open past the auto-hide timer
@@ -35,9 +46,12 @@ final class StemUdsClient: ObservableObject {
     var bubbleAutoHideSecs: Double = 10.0
 
     var onWindowSnapshotRequested: ((String, String?, String) -> Void)?
+    /// Fires when DaFeiYu finishes speaking a chat reply or proactive/consumable message: `(text, isProactiveOrInteraction)`.
+    var onAssistantSpeechReady: ((String, Bool) -> Void)?
 
     private let socketPath: String
     private let chatHistoryPath: String
+    private let sleepHistoryPath: String
     private nonisolated(unsafe) var fd: Int32 = -1
     private let readQueue = DispatchQueue(label: "cyberpet.uds.read", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "cyberpet.uds.write", qos: .userInitiated)
@@ -45,11 +59,15 @@ final class StemUdsClient: ObservableObject {
     private nonisolated(unsafe) var running = false
     private var activityAutoHideWork: DispatchWorkItem?
     private var reactionMoodResetWork: DispatchWorkItem?
+    private var sideToastHideWork: DispatchWorkItem?
+    private var lastSideToastText: String?
+    private var lastSideToastAt: Date = .distantPast
 
     init(socketPath: String? = nil) {
         let home = ProcessInfo.processInfo.environment["PET_HOME"]
             ?? (NSHomeDirectory() + "/.pet")
         self.chatHistoryPath = home + "/live/chat-history.json"
+        self.sleepHistoryPath = home + "/live/sleep_history.json"
         if let custom = socketPath {
             self.socketPath = custom
         } else if let env = ProcessInfo.processInfo.environment["PET_STEM_SOCKET"], !env.isEmpty {
@@ -58,6 +76,7 @@ final class StemUdsClient: ObservableObject {
             self.socketPath = home + "/run/stem.sock"
         }
         loadChatHistory()
+        loadSleepHistory()
         isBubbleCountdownArmed = true
         scheduleBubbleAutoHide(after: bubbleAutoHideSecs, expectedMessageId: "welcome")
     }
@@ -136,6 +155,9 @@ final class StemUdsClient: ObservableObject {
         dec.dateDecodingStrategy = .iso8601
         if let loaded = try? dec.decode([ChatLogEntry].self, from: data) {
             self.messages = loaded
+            for entry in loaded where entry.tippedCoins > 0 {
+                self.tippedMessageIds.insert(entry.tipKey)
+            }
         }
     }
 
@@ -145,6 +167,38 @@ final class StemUdsClient: ObservableObject {
         if let data = try? enc.encode(messages) {
             try? data.write(to: URL(fileURLWithPath: chatHistoryPath))
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: chatHistoryPath)
+        }
+    }
+
+    func loadSleepHistory() {
+        guard let data = FileManager.default.contents(atPath: sleepHistoryPath),
+              let loaded = try? JSONDecoder().decode([SleepEnergySample].self, from: data) else {
+            return
+        }
+        let cutoff = UInt64(max(0, Date().timeIntervalSince1970 - 24 * 3600))
+        self.sleepHistory = loaded.filter { $0.ts_unix >= cutoff }
+    }
+
+    private func recordLiveSleepHistory(from snap: ModulatorSnapshot) {
+        let ts = snap.timestamp_unix > 0 ? snap.timestamp_unix : UInt64(max(0, Date().timeIntervalSince1970))
+        let last = sleepHistory.last
+        let stageChanged = last != nil && last?.sleep_stage != snap.sleep_stage
+        let due = last == nil || ts >= (last!.ts_unix + 60)
+        guard stageChanged || due else { return }
+        let pct = snap.stamina_cap > 0 ? min(100.0, max(0.0, (snap.stamina / snap.stamina_cap) * 100.0)) : 0.0
+        sleepHistory.append(SleepEnergySample(
+            ts_unix: ts,
+            sleep_stage: snap.sleep_stage,
+            stamina_pct: (pct * 10.0).rounded() / 10.0,
+            heart_rate_bpm: snap.heart_rate_bpm.rounded(),
+            sleep_debt_pct: ((snap.sleep_debt * 100.0) * 10.0).rounded() / 10.0
+        ))
+        let cutoff = ts > 24 * 3600 ? ts - 24 * 3600 : 0
+        if sleepHistory.count > 1600 || (sleepHistory.first?.ts_unix ?? ts) < cutoff {
+            sleepHistory = sleepHistory.filter { $0.ts_unix >= cutoff }
+            if sleepHistory.count > 1600 {
+                sleepHistory.removeFirst(sleepHistory.count - 1600)
+            }
         }
     }
 
@@ -245,6 +299,48 @@ final class StemUdsClient: ObservableObject {
         ])
     }
 
+    /// Host clicks `🐚 投币` under DaFeiYu's message (`1A`: +10 Shell Coins + Dopamine/Oxytocin boost, once per message).
+    func sendTip(amount: Int = 10, messageId: String, excerpt: String) {
+        let key = messageId.isEmpty ? "tip-\(UUID().uuidString)" : messageId
+        guard !tippedMessageIds.contains(key) else { return }
+        tippedMessageIds.insert(key)
+        for idx in messages.indices where messages[idx].tipKey == key || messages[idx].id.uuidString == key {
+            messages[idx].tippedCoins = amount
+        }
+        saveChatHistory()
+        // Optimistic UI balance bump + side toast beside DaFeiYu (never overwrites her speech reply!)
+        snapshot.shell_coins += amount
+        snapshot.total_coins_earned += amount
+        snapshot.total_tips_received += 1
+        showSideToast("🐚 +\(amount) 贝壳币！多巴胺拉满 ✨（钱包 \(snapshot.shell_coins) 🐚）")
+        sendEnvelope(message: [
+            "type": "organism_event",
+            "event": [
+                "event_type": "user_tipped",
+                "amount": amount,
+                "message_id": key,
+                "excerpt": String(excerpt.prefix(80))
+            ]
+        ])
+    }
+
+    /// Buys a food/care item or wishlist keepsake strictly spending DaFeiYu's own Shell Coins (`2A`).
+    func buyShopItem(_ itemId: String) {
+        sendCommand([
+            "action": "buy_shop_item",
+            "item_id": itemId,
+            "autonomous": false
+        ])
+    }
+
+    /// Deterministic preview helper for testing Kaduk 2026 hunger & autonomous shopping / coin-asking.
+    func simulateHunger(_ hunger: Double) {
+        sendCommand([
+            "action": "simulate_hunger",
+            "hunger": hunger
+        ])
+    }
+
     func sendPetted(intensity: Double = 0.8) {
         sendEnvelope(message: [
             "type": "organism_event",
@@ -325,6 +421,25 @@ final class StemUdsClient: ObservableObject {
         ])
     }
 
+    func setRemoteControl(enabled: Bool, relayOrigin: String? = nil) {
+        var payload: [String: Any] = [
+            "action": "set_remote_control",
+            "enabled": enabled
+        ]
+        if let origin = relayOrigin, !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["relay_origin"] = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        sendCommand(payload)
+    }
+
+    func rotateRemoteRoom() {
+        sendCommand(["action": "rotate_remote_room"])
+    }
+
+    func queryRemoteStatus() {
+        sendCommand(["action": "query_remote_status"])
+    }
+
     // MARK: - Low-level Full-Duplex Framed UDS Loop
 
     private func sendEnvelope(message: [String: Any]) {
@@ -388,6 +503,20 @@ final class StemUdsClient: ObservableObject {
                    let snapData = try? JSONSerialization.data(withJSONObject: snapDict),
                    let parsed = try? JSONDecoder().decode(ModulatorSnapshot.self, from: snapData) {
                     self.snapshot = parsed
+                    if parsed.avatar_pose_hint.hasPrefix("eating:") {
+                        let item = String(parsed.avatar_pose_hint.dropFirst("eating:".count))
+                        if self.activeEatingItemId != item {
+                            self.activeEatingItemId = item
+                            self.eatingStartRefTime = Date().timeIntervalSinceReferenceDate
+                        }
+                    } else {
+                        self.activeEatingItemId = nil
+                    }
+                    self.recordLiveSleepHistory(from: parsed)
+                    self.endocrineHistory.append(parsed)
+                    if self.endocrineHistory.count > 180 {
+                        self.endocrineHistory.removeFirst(self.endocrineHistory.count - 180)
+                    }
                 }
 
             case "stream_event":
@@ -414,6 +543,7 @@ final class StemUdsClient: ObservableObject {
                         || t.hasPrefix("consumable:")
                 })
                 if !text.isEmpty {
+                    let bubbleTipKey = self.activeBubble?.messageId ?? "msg-\(UUID().uuidString)"
                     if !isSelfActivityOrSystem {
                         self.appendUserChatEntry(ChatLogEntry(
                             isUser: false,
@@ -422,7 +552,9 @@ final class StemUdsClient: ObservableObject {
                             surfUrl: surfUrl,
                             toolTrace: trace,
                             timestamp: Date(),
-                            imagePaths: imagePaths
+                            imagePaths: imagePaths,
+                            tipKey: bubbleTipKey,
+                            tippedCoins: self.tippedMessageIds.contains(bubbleTipKey) ? 10 : 0
                         ))
                     }
                     // Never let a background surf/proactive event overwrite an active user conversation!
@@ -430,10 +562,21 @@ final class StemUdsClient: ObservableObject {
                     if isBackgroundMsg && userTurnActive {
                         return
                     }
-                    self.applyReactionMood(mood, durationSecs: 14.0)
+                    self.applyReactionMood(mood, durationSecs: 32.0, isActivityHint: false)
+                    let isSilentSystem = trace.contains(where: { t in
+                        t == "autonomous_headless_surf"
+                            || t == "rem_dream_study"
+                            || t == "config.reload"
+                            || t.hasPrefix("llm.switch")
+                    })
+                    if !isSilentSystem {
+                        let isProactiveOrInteraction = trace.contains("proactive_companion")
+                            || trace.contains(where: { $0.hasPrefix("consumable:") || $0.hasPrefix("shop.") })
+                        self.onAssistantSpeechReady?(text, isProactiveOrInteraction)
+                    }
                     // Ensure bubble shows final text AND any extracted image thumbnails even if text already streamed!
                     if self.activeBubble == nil || self.activeBubble?.mode == .thinking {
-                        let mid = "msg-\(UUID().uuidString)"
+                        let mid = bubbleTipKey
                         let isHostReply = !isBackgroundMsg && !isSelfActivityOrSystem
                         self.isBubblePinned = false
                         self.activityAutoHideWork?.cancel()
@@ -502,14 +645,51 @@ final class StemUdsClient: ObservableObject {
                     self.handleStreamEvent(messageId: "notice-\(UUID().uuidString)", kind: "activity", delta: text, mood: nil, provider: nil)
                 }
 
+            case "remote_status":
+                self.remoteStatus = RemoteStatusState(
+                    enabled: msg["enabled"] as? Bool ?? false,
+                    status: msg["status"] as? String ?? "off",
+                    pairUrl: msg["pair_url"] as? String,
+                    relay: msg["relay"] as? String ?? "https://remote.deepwood.cn",
+                    error: msg["error"] as? String
+                )
+
             default:
                 break
             }
         }
     }
 
-    private func applyReactionMood(_ rawMood: String?, durationSecs: Double = 10.0) {
+    private func isGenericIdleOrSurfMood(_ m: String) -> Bool {
+        switch m {
+        case "active_happy", "surfing_idle", "idle_daydream", "idle_curious", "joy_wave", "cur_magnify", "cur_browse_tablet":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func isPhysiologicallyLowEnergy(_ snap: ModulatorSnapshot) -> Bool {
+        let staminaRatio = snap.stamina_cap > 0 ? (snap.stamina / snap.stamina_cap) : 0.8
+        return snap.sleep_stage == "Drowsy"
+            || snap.sleep_drive >= 0.62
+            || snap.mental_fatigue >= 0.65
+            || snap.sleep_debt >= 0.45
+            || snap.discomfort >= 0.30
+            || staminaRatio < 0.25
+            || snap.mindset_state.contains("疲惫")
+            || snap.mindset_state.contains("用脑过度")
+            || snap.mindset_state.contains("低电量")
+            || snap.mindset_state.contains("犯困")
+    }
+
+    private func applyReactionMood(_ rawMood: String?, durationSecs: Double = 24.0, isActivityHint: Bool = false) {
         guard let m = rawMood, !m.isEmpty else { return }
+        // Never let a generic background activity/status hint (e.g. `active_happy`, `surfing_idle`, `cur_magnify`)
+        // overwrite DaFeiYu's genuine tired / drowsy / fatigued / discomfort face!
+        if isActivityHint && isGenericIdleOrSurfMood(m) && isPhysiologicallyLowEnergy(snapshot) {
+            return
+        }
         reactionMoodResetWork?.cancel()
         liveReactionMood = m
         let work = DispatchWorkItem { [weak self] in
@@ -531,7 +711,7 @@ final class StemUdsClient: ObservableObject {
 
         switch kind {
         case "thinking_start":
-            applyReactionMood(mood, durationSecs: 18.0)
+            applyReactionMood(mood, durationSecs: 24.0)
             isBubblePinned = false
             isBubbleCountdownArmed = false
             activityAutoHideWork?.cancel()
@@ -546,7 +726,7 @@ final class StemUdsClient: ObservableObject {
             )
 
         case "thinking_summary":
-            applyReactionMood(mood, durationSecs: 18.0)
+            applyReactionMood(mood, durationSecs: 24.0)
             if var cur = activeBubble, cur.messageId == messageId, cur.mode == .thinking {
                 cur.thoughtText = delta
                 if let p = provider { cur.providerLabel = p }
@@ -568,7 +748,7 @@ final class StemUdsClient: ObservableObject {
             }
 
         case "text_delta":
-            applyReactionMood(mood, durationSecs: 16.0)
+            applyReactionMood(mood, durationSecs: 26.0)
             activityAutoHideWork?.cancel()
             if var cur = activeBubble, cur.messageId == messageId {
                 cur.mode = .streaming
@@ -590,7 +770,7 @@ final class StemUdsClient: ObservableObject {
             }
 
         case "done":
-            applyReactionMood(mood, durationSecs: 14.0)
+            applyReactionMood(mood, durationSecs: 30.0)
             if var cur = activeBubble, cur.messageId == messageId {
                 cur.mode = .reply
                 cur.updatedAt = Date()
@@ -607,11 +787,28 @@ final class StemUdsClient: ObservableObject {
             }
 
         case "activity":
-            // Never interrupt an active user thinking/streaming reply with background whispers!
-            if let cur = activeBubble, (cur.mode == .thinking || cur.mode == .streaming) {
+            // Tip, scheduled-sleep, and generic agent toast notifications
+            // ALWAYS pop up as a non-intrusive side toast beside DaFeiYu and NEVER replace chat bubbles!
+            if provider == "agent_toast" {
+                showSideToast(delta, duration: 4.5, dedupeSecs: 25.0)
                 return
             }
-            applyReactionMood(mood, durationSecs: max(8.0, bubbleAutoHideSecs))
+            if provider == "tip_toast" || provider == "sleep_toast" || delta.contains("贝壳币投币") {
+                applyReactionMood(mood, durationSecs: provider == "sleep_toast" ? 18.0 : 12.0, isActivityHint: true)
+                showSideToast(delta, duration: provider == "sleep_toast" ? 4.8 : 3.6)
+                return
+            }
+            // Never interrupt an active user thinking/streaming reply OR a host-initiated chat reply!
+            if let cur = activeBubble {
+                if cur.mode == .thinking || cur.mode == .streaming {
+                    return
+                }
+                if cur.mode == .reply && cur.stayUntilUserLeaves {
+                    showSideToast(delta, duration: 3.6, dedupeSecs: 15.0)
+                    return
+                }
+            }
+            applyReactionMood(mood, durationSecs: max(14.0, bubbleAutoHideSecs), isActivityHint: true)
             isBubblePinned = false
             isBubbleCountdownArmed = true
             activeBubble = FloatingBubbleState(
@@ -628,6 +825,24 @@ final class StemUdsClient: ObservableObject {
         default:
             break
         }
+    }
+
+    func showSideToast(_ text: String, duration: Double = 3.6, dedupeSecs: Double = 0) {
+        let now = Date()
+        if dedupeSecs > 0, lastSideToastText == text, now.timeIntervalSince(lastSideToastAt) < dedupeSecs {
+            return
+        }
+        lastSideToastText = text
+        lastSideToastAt = now
+        sideToastHideWork?.cancel()
+        sideToastText = text
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.sideToastText = nil
+            }
+        }
+        sideToastHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     private func scheduleBubbleAutoHide(after seconds: Double, expectedMessageId: String) {

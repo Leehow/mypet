@@ -267,12 +267,41 @@ impl ExpressionPicker {
             return self.choose_fresh(specific, &p);
         }
 
-        // 2. Physiology overrides when severely sleepy / stressed / starving
+        // 2. Physiology, Cardiac, Sleep & Hormone overrides when strongly active
         if snap.sleep_inertia_secs > 0 {
             return self.choose_fresh(&["sleep_grumpy_wake", "sleep_wakeup_messy"], &p);
         }
         if snap.stamina < 22.0 && jev_category == "joy" {
             return self.choose_fresh(&["food_empty_bowl", "sleep_yawn", "stress_melted"], &p);
+        }
+        if (snap.sleep_drive >= 0.70 || snap.sleep_debt >= 0.55)
+            && matches!(jev_category, "joy" | "curiosity")
+        {
+            return self.choose_fresh(&["sleep_yawn", "sleep_droopy", "sleep_stargaze"], &p);
+        }
+        if snap.cortisol_stress >= 0.55
+            && snap.heart_rate_bpm >= snap.resting_hr_bpm + 14.0
+            && jev_category == "joy"
+        {
+            return self.choose_fresh(&["stress_overtime", "stress_sigh", "stress_panic"], &p);
+        }
+        if snap.hormone_phase == "menstrual"
+            && snap.somatic_tags.iter().any(|t| t.contains("小腹坠胀"))
+            && jev_category == "joy"
+        {
+            return self.choose_fresh(&["stress_heatpatch", "food_cocoa", "aff_hug_whale"], &p);
+        }
+        if snap.heart_rate_bpm >= snap.resting_hr_bpm + 5.0
+            && snap.oxytocin_bond >= 0.65
+            && jev_category == "affection"
+        {
+            return self.choose_fresh(&["aff_blush_smile", "shy_flustered", "aff_heart_hands"], &p);
+        }
+        if snap.hormone_phase == "ovulatory"
+            && snap.cognitive_entropy >= 0.66
+            && jev_category == "joy"
+        {
+            return self.choose_fresh(&["joy_sparkle", "joy_twirl", "cur_lightbulb", "joy_cheer"], &p);
         }
 
         // 3. Map Jev System-1 category (or legacy pose hint) into a rich non-repeating variation
@@ -479,8 +508,8 @@ impl ExpressionPicker {
                 }
             }
             "web_surf" => self.choose_fresh(&["cur_browse_tablet", "cur_magnify", "sci_whale_book"], &c),
-            "rem_dream" => self.choose_fresh(&["sleep_dream_float", "sci_star_chart"], &c),
-            "nrem_sleep" => self.choose_fresh(&["sleep_curled", "sleep_blanket", "sleep_pillow"], &c),
+            "rem_dream" => self.record_and_return("sleep_dream_float"),
+            "nrem_sleep" => self.choose_fresh(&["sleep_curled", "sleep_pillow"], &c),
             "tidy_kg" => self.choose_fresh(&["sci_star_chart", "cur_notes", "cur_detective"], &c),
             "daydream" => self.choose_fresh(&["sleep_stargaze", "cur_chin_rest", "play_headphones", "aff_hug_whale"], &c),
             "explore_host" => self.choose_fresh(&["cur_magnify", "cur_detective", "cur_notes"], &c),

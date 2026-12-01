@@ -17,6 +17,8 @@ struct EmotionBubbleView: View {
     @Binding var isExpanded: Bool
     @ObservedObject var localState: EmotionBubbleLocalState
     var onOpenSettings: () -> Void
+    var onOpenShop: () -> Void = {}
+    var onOpenEndocrine: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
@@ -128,17 +130,20 @@ struct EmotionBubbleView: View {
 
     private var compactExtrasDrawer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(client.connected ? Color.green : Color.orange)
                     .frame(width: 7, height: 7)
                 Text("ATP \(Int(client.snapshot.stamina))/\(Int(client.snapshot.stamina_cap))")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                Text("· 独立度 \(Int(client.snapshot.autonomy_drive * 100))%")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Text("· \(client.snapshot.hormone_phase)")
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                Text("❤️ \(Int(client.snapshot.heart_rate_bpm.rounded()))")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.pink)
+                Text("🐚 \(client.snapshot.shell_coins)")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.orange)
+                Text("· \(client.snapshot.sleep_stage)")
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
@@ -160,11 +165,10 @@ struct EmotionBubbleView: View {
                 .help("设置与账号")
             }
 
-            // Compact quick actions
+            // Compact quick actions (pure allowance shop — no free feeding!)
             HStack(spacing: 6) {
-                miniActionPill("🍚 白米饭") { feed("white_rice") }
-                miniActionPill("☕ 美式") { feed("americano_coffee") }
-                miniActionPill("🍫 热可可") { feed("hot_cocoa") }
+                miniActionPill("🐚 小卖部 (\(client.snapshot.shell_coins))") { onOpenShop() }
+                miniActionPill("📈 激素心跳") { onOpenEndocrine() }
                 miniActionPill("🌐 冲浪") {
                     spriteBank.triggerTemporaryEmotion(.surfing_idle, durationSecs: 8.0)
                     client.sendCommand(["action": "trigger_silent_surf"])

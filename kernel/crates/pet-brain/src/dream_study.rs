@@ -62,6 +62,8 @@ pub struct DreamStudyEngine {
     bus: NeuralBus,
     llm: Arc<LlmClient>,
     repo_root: Option<PathBuf>,
+    exploration_allow_dirs: Vec<String>,
+    exploration_private_dirs: Vec<String>,
 }
 
 impl DreamStudyEngine {
@@ -73,6 +75,7 @@ impl DreamStudyEngine {
         llm: Arc<LlmClient>,
         repo_root: Option<PathBuf>,
     ) -> Self {
+        let defaults = pet_spine::OrganismConfig::default();
         Self {
             memory,
             limbs,
@@ -80,7 +83,37 @@ impl DreamStudyEngine {
             bus,
             llm,
             repo_root,
+            exploration_allow_dirs: defaults.exploration_allow_dirs,
+            exploration_private_dirs: defaults.exploration_private_dirs,
         }
+    }
+
+    /// Configures tiered file-exploration boundaries:
+    /// - `allow_dirs`: public bookshelves DaFeiYu can actively read out of curiosity
+    /// - `private_dirs`: private drawers DaFeiYu NEVER scans without explicit host grant
+    pub fn with_exploration_zones(
+        mut self,
+        allow_dirs: Vec<String>,
+        private_dirs: Vec<String>,
+    ) -> Self {
+        if !allow_dirs.is_empty() {
+            self.exploration_allow_dirs = allow_dirs;
+        }
+        if !private_dirs.is_empty() {
+            self.exploration_private_dirs = private_dirs;
+        }
+        self
+    }
+
+    pub fn is_private_drawer(&self, path_str: &str) -> bool {
+        if is_sensitive_path(path_str) {
+            return true;
+        }
+        let lower = path_str.to_lowercase();
+        self.exploration_private_dirs
+            .iter()
+            .filter(|d| !d.trim().is_empty())
+            .any(|d| lower.contains(&d.to_lowercase()))
     }
 
     /// Computes subjective curiosity weight for a host artifact based on:
@@ -131,6 +164,21 @@ impl DreamStudyEngine {
         {
             subjective_bias += 0.14;
         }
+        // Dynamic evolved interest resonance from `interests_values` (self & shared interests!)
+        if let Ok(evolved) = self.memory.list_interests_values(Some("self"), Some("interest"), 12) {
+            for iv in evolved {
+                if iv.affinity > 0.20 {
+                    let t_low = iv.topic.to_lowercase();
+                    if text_l.contains(&t_low)
+                        || t_low
+                            .split(|c: char| !c.is_alphanumeric() && !('\u{4E00}'..='\u{9FFF}').contains(&c))
+                            .any(|tok| tok.chars().count() >= 2 && text_l.contains(tok))
+                    {
+                        subjective_bias += (iv.affinity as f32 * 0.18).clamp(0.0, 0.22);
+                    }
+                }
+            }
+        }
         // Modulate subjective pull by live Panksepp SEEKING dopamine
         subjective_bias *= 0.75 + snap.dopamine_seeking * 0.50;
 
@@ -176,11 +224,14 @@ impl DreamStudyEngine {
         let best = scored.into_iter().next()?;
 
         // Compare against outside-world anti-mirroring entropy pull:
-        // Host curiosity starts higher (~1.5..1.9), while outside-world pull climbs when external_entropy < 0.25 and autonomy is high
+        // Host curiosity starts higher (~1.5..1.9), while outside-world pull climbs when external_entropy < 0.25,
+        // autonomy is high, and physiological cognitive_entropy is elevated (high E2/HRV exploration mode)!
         let ext_ratio = self.memory.external_entropy_ratio().unwrap_or(0.0);
+        let entropy_pull = ((snap.cognitive_entropy - 0.50) * 0.45).clamp(-0.22, 0.24);
         let outside_pull = 0.85
-            + snap.autonomy_drive * 0.65
-            + (0.35 - ext_ratio).max(0.0) * 1.10;
+            + snap.autonomy_drive * 0.60
+            + (0.35 - ext_ratio).max(0.0) * 1.10
+            + entropy_pull;
 
         if best.total_weight >= outside_pull {
             Some(best)
@@ -200,9 +251,13 @@ impl DreamStudyEngine {
         let mut scan_roots: Vec<(PathBuf, usize)> = Vec::new();
 
         if let Some(ref h) = home {
-            for dir in ["Papers", "Zotero", "Calibre Library", "MinerU"] {
-                let p = h.join(dir);
-                if p.is_dir() {
+            for dir in &self.exploration_allow_dirs {
+                let p = if Path::new(dir).is_absolute() {
+                    PathBuf::from(dir)
+                } else {
+                    h.join(dir)
+                };
+                if p.is_dir() && !self.is_private_drawer(&p.to_string_lossy()) {
                     scan_roots.push((p, 3));
                 }
             }
@@ -261,7 +316,7 @@ impl DreamStudyEngine {
                         if discovered.len() >= 150 {
                             break;
                         }
-                        if is_ignored_system_path(line) || is_sensitive_path(line) {
+                        if is_ignored_system_path(line) || self.is_private_drawer(line) {
                             continue;
                         }
                         let p = Path::new(line);
@@ -373,10 +428,10 @@ impl DreamStudyEngine {
                 .await?;
         }
 
-        // Publish metabolic bill -> rewards Oudeyer Learning Progress dopamine!
+        // Publish realistic metabolic bill for deep literature reading & sandbox tool execution!
         self.bus.publish(OrganismEvent::MetabolicBill {
             source_limb: format!("dream_forge:{tool_name}"),
-            stamina_spent: res.stamina_cost.min(2.5),
+            stamina_spent: (res.stamina_cost + 1.8).clamp(2.4, 4.0),
             tokens_used: 0,
             success: res.success,
             duration_ms: res.duration_ms,
@@ -645,12 +700,13 @@ impl DreamStudyEngine {
         for a in &batch {
             let _ = self.memory.update_host_artifact_analysis(&a.path, "", "", 2);
         }
-        let _ = self.memory.upsert_semantic_fact(
+        let _ = self.memory.upsert_semantic_fact_in_realm(
             "dream_insight",
             "最近一次梦境深度分析笔记",
             &insight,
             0.96,
             None,
+            pet_memory::REALM_DREAM_REFLECTION,
         );
         let dream_node = format!("梦境洞察({})", chrono::Local::now().format("%m-%d %H:%M"));
         let _ = self
@@ -674,10 +730,11 @@ impl DreamStudyEngine {
                 "REM 梦境跨界分析",
             );
         }
-        let _ = self.memory.record_episode(
+        let _ = self.memory.record_episode_in_realm(
             &format!("REM梦境深析了 {} 份主人材料，升级 {} 个工具", batch.len(), upgraded_tools.len()),
             &insight,
             0.94,
+            pet_memory::REALM_DREAM_REFLECTION,
         );
 
         let bubble = if !upgraded_tools.is_empty() {
@@ -692,7 +749,7 @@ impl DreamStudyEngine {
                 batch.len()
             )
         };
-        self.emit_activity(&bubble, "sci_star_chart").await;
+        self.emit_activity(&bubble, "sleep_dream_float").await;
 
         Ok(RemDreamOutcome {
             tools_upgraded: upgraded_tools,

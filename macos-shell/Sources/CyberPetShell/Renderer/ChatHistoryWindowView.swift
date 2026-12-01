@@ -14,6 +14,7 @@ struct ChatHistoryWindowView: View {
     @ObservedObject var config: ConfigManager
     @ObservedObject var spriteBank: SpriteBank
     @ObservedObject var local: ChatHistoryLocalState
+    var onTipEntry: ((ChatLogEntry) -> Void)? = nil
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -234,9 +235,36 @@ struct ChatHistoryWindowView: View {
                         ExtractedImageStripView(imagePaths: entry.imagePaths, compact: false)
                             .frame(maxWidth: 360, alignment: .leading)
                     }
-                    Text(Self.timeFormatter.string(from: entry.timestamp))
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text(Self.timeFormatter.string(from: entry.timestamp))
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                        let alreadyTipped = entry.tippedCoins > 0 || client.tippedMessageIds.contains(entry.tipKey)
+                        Button {
+                            if let cb = onTipEntry {
+                                cb(entry)
+                            } else {
+                                client.sendTip(amount: 10, messageId: entry.tipKey, excerpt: entry.text)
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(alreadyTipped ? "✨" : "🐚")
+                                    .font(.system(size: 9.5))
+                                Text(alreadyTipped ? "已投币 +10" : "投币")
+                                    .font(.system(size: 9.8, weight: .semibold, design: .rounded))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                alreadyTipped ? Color.orange.opacity(0.18) : Color.orange.opacity(0.10),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(Color(red: 0.82, green: 0.46, blue: 0.05))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(alreadyTipped)
+                        .help(alreadyTipped ? "已给这条回复投过 10 枚贝壳币啦~" : "点一下给大肥鱼投 10 枚贝壳币 + 多巴胺奖励！")
+                    }
                 }
                 Spacer(minLength: 48)
             }

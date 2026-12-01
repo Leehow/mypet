@@ -20,7 +20,7 @@ Live Control Commands (via ~/.pet/run/stem.sock):
   status                                  Fetch live ModulatorSnapshot (ATP, cortisol, phase, tags)
   chat <prompt> [--attach <path>]         Send prompt (optionally with Drag-to-Grant file ticket)
   surf [url]                              Trigger built-in silent Headless Browser surfing
-  model <auto|grok-cli|opencode-go|...>   Live-switch LLM engine (Grok 4.7 / OpenCode DeepSeek V4.1 Flash)
+  model <auto|openai-compat|offline|...>  Live-switch LLM engine (OpenAI-compat / Auto / Grok / DeepSeek)
         [--model <id>] [--reasoning <lvl>]
   feed <americano_coffee|hot_cocoa|heat_patch|snack>
   pet [intensity]                         Pet the organism (default 1.0)
@@ -29,6 +29,7 @@ Live Control Commands (via ~/.pet/run/stem.sock):
   overtime <hours>                        Set temporary duty overtime window
   evolve <target_crate> <description>     Trigger Crucible self-evolution surgery
   signoff <request_id> <approve|reject>   Approve or reject a pending Sign-Off Slip
+  remote <on|off|status|rotate> [origin]  Toggle/inspect DeepWood Host API v2 remote control
   watch                                   Stream live KernelMessage NDJSON events from stem.sock
 
 Offline / Direct SQLite Inspection (~/.pet/live/memory.db):
@@ -154,6 +155,99 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            Some("goals") => {
+                let goals = store.list_autonomous_goals(None, 20)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&goals)?);
+                } else {
+                    for g in goals {
+                        println!(
+                            "[{} | {} | {:.0}%] {} — next: {}",
+                            g.status,
+                            g.motivation_source,
+                            g.progress * 100.0,
+                            g.title,
+                            g.next_step
+                        );
+                    }
+                }
+            }
+            Some("diary") => {
+                let entries = store.recent_diary_entries(15)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    for d in entries {
+                        println!(
+                            "[{} | {} | {}] 《{}》 {}",
+                            d.entry_date,
+                            d.entry_kind,
+                            d.memory_realm,
+                            d.title,
+                            d.content.chars().take(100).collect::<String>()
+                        );
+                    }
+                }
+            }
+            Some("opinions") => {
+                let ivs = store.list_interests_values(None, None, 30)?;
+                let shifts = store.recent_opinion_shifts(10)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "interests_values": ivs,
+                            "opinion_shifts": shifts,
+                        }))?
+                    );
+                } else {
+                    for iv in ivs {
+                        println!(
+                            "[{} | {} | aff={:+.2}] {} — {}",
+                            iv.owner_scope, iv.kind, iv.affinity, iv.topic, iv.stance_summary
+                        );
+                    }
+                    if !shifts.is_empty() {
+                        println!("Recent Opinion Shifts:");
+                        for s in shifts {
+                            println!(
+                                "  {} : '{}' -> '{}' ({})",
+                                s.topic, s.previous_view, s.new_view, s.trigger_reason
+                            );
+                        }
+                    }
+                }
+            }
+            Some("kg5") => {
+                let st = store.kg_stats_five_models()?;
+                let trust = store.relationship_trust_score()?;
+                let ms = store.recent_relationship_milestones(10)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "five_models": st,
+                            "relationship_trust": trust,
+                            "milestones": ms,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "5-Model KG: Self={} | User={} | World={} | Environment={} | Relationship={} (Milestones={}, Trust={:.0}%) | TotalEdges={}",
+                        st.self_entities,
+                        st.user_entities,
+                        st.world_entities,
+                        st.environment_entities,
+                        st.relationship_entities,
+                        st.milestone_count,
+                        trust * 100.0,
+                        st.total_edges
+                    );
+                    for m in ms {
+                        println!("  [{}] {} — {}", m.kind, m.title, m.summary);
+                    }
+                }
+            }
             Some("cases") => {
                 let cases = store.list_evolution_cases(20)?;
                 if json_mode {
@@ -202,24 +296,80 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&snapshot)?);
                 } else {
                     println!(
-                        "Phase: {:?} | Pose: {} | OnDuty: {}\nActivity: {}\nLövheim: {} | DA:{:.0}% 5-HT:{:.0}% NA:{:.0}% OXT:{:.0}% Autonomy:{:.0}%\nATP: {:.1}/{:.1} | SleepDrive: {:.0}% | Cortisol: {:.0}% | Irritability: {:.0}% | Curiosity: {:.0}%\nHormone: {} | ReactBudget: {} steps | Somatic: {:?}",
+                        "Phase: {:?} | SleepStage: {} (Depth {:.0}% · Eff {:.0}% · Debt {:.0}% · Spindles {:.0}% · Frag {:.0}%) | Pose: {} | OnDuty: {}\nActivity: {}\nCardiac: {:.0} bpm (RHR {:.0} · HRV {:.0} ms · Vagal {:.0}% · Resp {:.1}/m · {}) | AgentLoad: {:.0}% ({} tasks · {})\nLövheim: {} | Mindset: {} ({:.0}%) | DA:{:.0}% 5-HT:{:.0}% NA:{:.0}% OXT:{:.0}% Autonomy:{:.0}%\nInteroception: Endorphin:{:.0}% Adrenaline:{:.0}% MentalFatigue:{:.0}% Discomfort:{:.0}% SocialSat:{:.0}% Safety:{:.0}% ExprDrive:{:.0}% | Motivation: {}\nGenome: {} | Personality: {}\nATP: {:.1}/{:.1} (Burn {:.2}x) | SleepDrive: {:.0}% | CogEntropy: {:.0}% | MotionEnergy: {:.2}x | Voice: {:.2}x spd / {:.2}x pitch\nGutBrain: Glucose {:.0} mg/dL · Ghrelin {:.0} pg/mL · GLP-1 {:.0} ng/L · Hunger {:+.2} ({}) | GABA-A Mismatch: {:.0}%\nWallet: {} 🐚 (Earned {} · Tips {}) | Keepsakes: {:?} | Begging: {} | Craving: {}\nCortisol: {:.1} ug/dL ({:.0}%) | Melatonin: {:.1} pg/mL | Testosterone: {:.1} ng/dL | LocalHour: {:04.1}h\nHPG Cycle: Day {:.1}/{} ({}) | E2:{:.0} pg/mL P4:{:.1} ng/mL LH:{:.1} FSH:{:.1} ALLO:{:.2} nM BBT:{:.2}°C\nSpeechStyle: {}\nBehavior: {}\nReactBudget: {} steps | Somatic: {:?}",
                         snapshot.lifecycle_phase,
+                        snapshot.sleep_stage,
+                        snapshot.sleep_depth * 100.0,
+                        snapshot.sleep_efficiency * 100.0,
+                        snapshot.sleep_debt * 100.0,
+                        snapshot.sleep_spindle_index * 100.0,
+                        snapshot.sleep_fragmentation * 100.0,
                         snapshot.avatar_pose_hint,
                         snapshot.on_duty,
                         snapshot.current_activity,
+                        snapshot.heart_rate_bpm,
+                        snapshot.resting_hr_bpm,
+                        snapshot.hrv_rmssd_ms,
+                        snapshot.vagal_tone * 100.0,
+                        snapshot.respiratory_rate_bpm,
+                        snapshot.cardiac_state_label,
+                        snapshot.agent_workload * 100.0,
+                        snapshot.active_agent_tasks,
+                        snapshot.agent_workload_label,
                         snapshot.lovheim_affect,
+                        snapshot.mindset_state,
+                        snapshot.mindset_resilience * 100.0,
                         snapshot.dopamine_seeking * 100.0,
                         snapshot.serotonin_serenity * 100.0,
                         snapshot.noradrenaline_arousal * 100.0,
                         snapshot.oxytocin_bond * 100.0,
                         snapshot.autonomy_drive * 100.0,
+                        snapshot.endorphin * 100.0,
+                        snapshot.adrenaline * 100.0,
+                        snapshot.mental_fatigue * 100.0,
+                        snapshot.discomfort * 100.0,
+                        snapshot.social_saturation * 100.0,
+                        snapshot.felt_safety * 100.0,
+                        snapshot.expression_drive * 100.0,
+                        snapshot.dominant_motivation,
+                        snapshot.genome_summary,
+                        snapshot.personality_summary,
                         snapshot.stamina,
                         snapshot.stamina_cap,
+                        snapshot.metabolic_burn_mult,
                         snapshot.sleep_drive * 100.0,
+                        snapshot.cognitive_entropy * 100.0,
+                        snapshot.motion_energy,
+                        snapshot.voice_speed_mult,
+                        snapshot.voice_pitch_mult,
+                        snapshot.blood_glucose_mg_dl,
+                        snapshot.ghrelin_pg_ml,
+                        snapshot.glp1_ng_l,
+                        snapshot.interoceptive_hunger,
+                        snapshot.metabolic_state_label,
+                        snapshot.gaba_a_receptor_mismatch * 100.0,
+                        snapshot.shell_coins,
+                        snapshot.total_coins_earned,
+                        snapshot.total_tips_received,
+                        snapshot.owned_keepsakes,
+                        snapshot.hungry_begging_active,
+                        snapshot.current_craving_reason,
+                        snapshot.cortisol_ug_dl,
                         snapshot.cortisol_stress * 100.0,
-                        snapshot.irritability * 100.0,
-                        snapshot.curiosity_drive * 100.0,
+                        snapshot.melatonin_pg_ml,
+                        snapshot.testosterone_ng_dl,
+                        snapshot.circadian_local_hour,
+                        snapshot.cycle_day,
+                        snapshot.cycle_length_days,
                         snapshot.hormone_phase,
+                        snapshot.estradiol_pg_ml,
+                        snapshot.progesterone_ng_ml,
+                        snapshot.lh_miu_ml,
+                        snapshot.fsh_miu_ml,
+                        snapshot.allopregnanolone_nm,
+                        snapshot.basal_body_temp_c,
+                        snapshot.speech_style_cue,
+                        snapshot.endocrine_behavior_summary,
                         snapshot.max_react_steps,
                         snapshot.somatic_tags
                     );
@@ -367,6 +517,53 @@ async fn main() -> Result<()> {
             println!("{{\"ok\":true,\"event\":\"user_petted\",\"intensity\":{intensity}}}");
         }
 
+        "tip" => {
+            let amount: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let message_id = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| format!("cli-tip-{}", Uuid::new_v4()));
+            send_event(
+                &mut stream,
+                OrganismEvent::UserTipped {
+                    amount,
+                    message_id: message_id.clone(),
+                    excerpt: "CLI 投币打赏".to_string(),
+                },
+            )
+            .await?;
+            println!("{{\"ok\":true,\"event\":\"user_tipped\",\"amount\":{amount},\"message_id\":\"{message_id}\"}}");
+        }
+
+        "buy" => {
+            let item_id = args
+                .get(1)
+                .cloned()
+                .context("usage: petctl buy <white_rice|salmon_bowl|ramen_egg|hot_cocoa|dark_chocolate|warm_milk|heat_patch|americano_coffee|strawberry_cake|warm_blanket|coffee_corner|abyssal_crystal>")?;
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::BuyShopItem {
+                    item_id: item_id.clone(),
+                    autonomous: false,
+                }),
+            )
+            .await?;
+            println!("{{\"ok\":true,\"action\":\"buy_shop_item\",\"item_id\":\"{item_id}\"}}");
+        }
+
+        "hunger" => {
+            let hunger: f32 = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .context("usage: petctl hunger <0.0..1.0>")?;
+            send_event(
+                &mut stream,
+                OrganismEvent::Command(CommandAction::SimulateHunger { hunger }),
+            )
+            .await?;
+            println!("{{\"ok\":true,\"action\":\"simulate_hunger\",\"hunger\":{hunger}}}");
+        }
+
         "sleep" => {
             send_event(&mut stream, OrganismEvent::Command(CommandAction::TriggerSleep)).await?;
             println!("{{\"ok\":true,\"action\":\"trigger_sleep\"}}");
@@ -476,6 +673,95 @@ async fn main() -> Result<()> {
             println!("{{\"ok\":true,\"request_id\":\"{request_id}\",\"approved\":{approved}}}");
         }
 
+        "remote" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("status");
+            match sub {
+                "on" | "enable" => {
+                    let origin = args.get(2).cloned();
+                    send_event(
+                        &mut stream,
+                        OrganismEvent::Command(CommandAction::SetRemoteControl {
+                            enabled: true,
+                            relay_origin: origin,
+                        }),
+                    )
+                    .await?;
+                    // Wait for ready/paired or connecting update
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                    let mut last: Option<KernelMessage> = None;
+                    while tokio::time::Instant::now() < deadline {
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match wait_for_message(&mut stream, rem, |m| {
+                            matches!(m, KernelMessage::RemoteStatus { .. })
+                        })
+                        .await?
+                        {
+                            Some(m) => {
+                                let settled = matches!(
+                                    &m,
+                                    KernelMessage::RemoteStatus { status, .. }
+                                        if status == "ready" || status == "paired" || status == "error"
+                                );
+                                last = Some(m);
+                                if settled {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    if let Some(m) = last {
+                        print_kernel_msg(&m, json_mode)?;
+                    }
+                }
+                "off" | "disable" => {
+                    send_event(
+                        &mut stream,
+                        OrganismEvent::Command(CommandAction::SetRemoteControl {
+                            enabled: false,
+                            relay_origin: None,
+                        }),
+                    )
+                    .await?;
+                    if let Some(m) = wait_for_message(&mut stream, Duration::from_secs(4), |m| {
+                        matches!(m, KernelMessage::RemoteStatus { enabled: false, .. })
+                    })
+                    .await?
+                    {
+                        print_kernel_msg(&m, json_mode)?;
+                    }
+                }
+                "rotate" => {
+                    send_event(
+                        &mut stream,
+                        OrganismEvent::Command(CommandAction::RotateRemoteRoom),
+                    )
+                    .await?;
+                    if let Some(m) = wait_for_message(&mut stream, Duration::from_secs(5), |m| {
+                        matches!(m, KernelMessage::RemoteStatus { .. })
+                    })
+                    .await?
+                    {
+                        print_kernel_msg(&m, json_mode)?;
+                    }
+                }
+                _ => {
+                    send_event(
+                        &mut stream,
+                        OrganismEvent::Command(CommandAction::QueryRemoteStatus),
+                    )
+                    .await?;
+                    if let Some(m) = wait_for_message(&mut stream, Duration::from_secs(4), |m| {
+                        matches!(m, KernelMessage::RemoteStatus { .. })
+                    })
+                    .await?
+                    {
+                        print_kernel_msg(&m, json_mode)?;
+                    }
+                }
+            }
+        }
+
         "watch" => {
             while let Some(env) = read_frame::<_, IpcEnvelope<KernelMessage>>(&mut stream).await? {
                 if json_mode {
@@ -580,6 +866,21 @@ fn print_kernel_msg(msg: &KernelMessage, json_mode: bool) -> Result<()> {
         }
         KernelMessage::StemNotice { level, message } => {
             println!("[stem:{level}] {message}");
+        }
+        KernelMessage::RemoteStatus {
+            enabled,
+            status,
+            pair_url,
+            relay,
+            error,
+        } => {
+            println!("[remote enabled={enabled} status={status}] relay={relay}");
+            if let Some(u) = pair_url {
+                println!("  pair_url: {u}");
+            }
+            if let Some(e) = error {
+                println!("  error: {e}");
+            }
         }
         other => {
             println!("{}", serde_json::to_string(other)?);

@@ -132,9 +132,9 @@ enum PetEmotion: String, CaseIterable, Identifiable {
         case "sleeping_nrem": return .sleeping_nrem
         case "dreaming_rem": return .dreaming_rem
         case "surfing_idle": return .surfing_idle
-        case "stressed_overtime": return .stressed_overtime
-        case "grumpy_tired": return .grumpy_tired
-        case "drowsy_blinking": return .drowsy_blinking
+        case "stressed_overtime", "fatigued_low_battery": return .stressed_overtime
+        case "grumpy_tired", "hungry_craving": return .grumpy_tired
+        case "drowsy_blinking", "discomfort_cozy": return .drowsy_blinking
         case "eating_happy": return .eating_happy
         default: return .active_happy
         }
@@ -524,12 +524,12 @@ final class SpriteBank: ObservableObject {
 
     private func defaultMotionProfile(for id: String) -> String {
         if id.hasPrefix("aff_") { return "heart" }
-        if id.hasPrefix("grump_") || id == "grumpy_tired" { return "puff" }
+        if id.hasPrefix("grump_") || id == "grumpy_tired" || id == "hungry_craving" { return "puff" }
         if id.hasPrefix("sci_") { return "glow" }
         if id.hasPrefix("cur_") || id == "surfing_idle" { return "idea" }
         if id.hasPrefix("sleep_dream") || id == "dreaming_rem" { return "float" }
         if id.hasPrefix("sleep_yawn") || id.hasPrefix("sleep_droopy") || id == "drowsy_blinking" { return "nod" }
-        if id.hasPrefix("sleep_") || id == "sleeping_nrem" { return "sleep" }
+        if id.hasPrefix("sleep_") || id == "sleeping_nrem" || id == "fatigued_low_battery" || id == "discomfort_cozy" { return "sleep" }
         if id.hasPrefix("shy_") || id.hasPrefix("stress_") || id == "stressed_overtime" { return "shiver" }
         if id.hasPrefix("play_") { return "sparkle" }
         return "bounce"

@@ -37,6 +37,10 @@ impl PetPaths {
         self.live_dir().join("config.toml")
     }
 
+    pub fn remote_state_file(&self) -> PathBuf {
+        self.live_dir().join("remote.json")
+    }
+
     pub fn active_kernel_symlink(&self) -> PathBuf {
         self.live_dir().join("pet-kernel-active")
     }
@@ -78,6 +82,10 @@ impl PetPaths {
         self.workbench_dir().join("tools")
     }
 
+    pub fn workbench_skills_dir(&self) -> PathBuf {
+        self.workbench_dir().join("skills")
+    }
+
     pub fn workbench_browser_profile_dir(&self) -> PathBuf {
         self.workbench_dir().join("browser-profile")
     }
@@ -100,6 +108,7 @@ impl PetPaths {
             self.run_dir(),
             self.workbench_runs_dir(),
             self.workbench_tools_dir(),
+            self.workbench_skills_dir(),
             self.workbench_browser_profile_dir(),
             self.crucible_cases_dir(),
             self.crucible_logs_dir(),

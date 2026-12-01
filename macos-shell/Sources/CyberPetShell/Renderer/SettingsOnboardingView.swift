@@ -1,4 +1,6 @@
 import AppKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 @MainActor
@@ -11,15 +13,23 @@ final class SettingsLocalState: ObservableObject {
     @Published var customMoodPrompt: String = ""
     @Published var isGeneratingSprites: Bool = false
     @Published var genLog: String = ""
+    @Published var isTestingOpenAi: Bool = false
+    @Published var openaiTestResult: String?
+    @Published var openaiTestOk: Bool = false
+    @Published var ttsPreviewText: String = "哇塞主人回来啦！大肥鱼今天元气满满，快摸摸我的头喵~"
+    @Published var showMoreProviders: Bool = false
+    @Published var showJevAdvanced: Bool = false
+    @Published var showGrokSpriteGenerator: Bool = false
 }
 
 /// First-Launch Onboarding & Right-Click Settings Window:
-/// Lets the user log in to Grok CLI (`grok login`), configure OpenCode Go (`OPENCODE_GO_API_KEY`),
-/// preview all 8 DaFeiYu emotion animations, generate new animations with Grok CLI, and tune schedule/hormones.
+/// Lets the user configure Grok CLI, OpenCode Go, OpenAI-compatible gateways, JellyToken cute TTS,
+/// preview all 100 DaFeiYu emotion animations, and tune companionship/permissions.
 struct SettingsOnboardingView: View {
     @ObservedObject var config: ConfigManager
     @ObservedObject var client: StemUdsClient
     @ObservedObject var spriteBank: SpriteBank
+    @ObservedObject var tts: TtsVoiceManager
     @ObservedObject var local: SettingsLocalState
     let isOnboarding: Bool
     var onDismiss: () -> Void
@@ -43,10 +53,11 @@ struct SettingsOnboardingView: View {
                     Text(isOnboarding ? "欢迎领养「大肥鱼」桌面数字生命体！" : "大肥鱼 · 系统设置与账号中心")
                         .font(.system(size: 17, weight: .bold, design: .rounded))
                     Text(isOnboarding
-                         ? "首次启动请配置 Grok CLI 登录或 OpenCode Go API Key（也可先体验离线模式，随时右键大肥鱼再修改）。"
+                         ? "首次启动只需配置任意 OpenAI 兼容模型（OpenAI / DeepSeek / 通义千问 / OpenRouter / 本地 Ollama 等）即可完整运行；Grok CLI、OpenCode Go 与可选 Jev 加速均可在下方「更多选项」展开。"
                          : "修改后立即热重载到 Rust 内核，无需重启大肥鱼。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
             }
@@ -56,9 +67,11 @@ struct SettingsOnboardingView: View {
 
             // Section Switcher
             Picker("", selection: $local.selectedTab) {
-                Text("模型与账号登录").tag(0)
-                Text("形象与情绪动画").tag(1)
-                Text("陪伴与自主设置").tag(2)
+                Text("模型与账号").tag(0)
+                Text("语音与音效").tag(1)
+                Text("形象与表情").tag(2)
+                Text("陪伴与权限").tag(3)
+                Text("远程控制").tag(4)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 18)
@@ -71,9 +84,13 @@ struct SettingsOnboardingView: View {
                     if local.selectedTab == 0 {
                         modelAccountsTab
                     } else if local.selectedTab == 1 {
+                        ttsVoiceTab
+                    } else if local.selectedTab == 2 {
                         spritesWorkshopTab
-                    } else {
+                    } else if local.selectedTab == 3 {
                         physiologyAndBrowserTab
+                    } else {
+                        remoteControlTab
                     }
                 }
                 .padding(18)
@@ -106,103 +123,420 @@ struct SettingsOnboardingView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 560, height: 540)
+        .frame(width: 640, height: 610)
         .onAppear {
             config.refreshCredentialStatus()
+            client.queryRemoteStatus()
         }
     }
 
-    // MARK: - Tab 0: Grok CLI & OpenCode Go Key Setup
+    // MARK: - Tab 0: OpenAI-Compatible-First Model & Search/Decision Setup
 
     private var modelAccountsTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Active Default Provider
+            // 1. Active Default Provider
             VStack(alignment: .leading, spacing: 6) {
                 Text("默认大脑引擎").font(.headline)
                 Picker("默认思考引擎", selection: $config.llmProvider) {
-                    Text("自动双模（推荐：疲惫用 Flash，清醒用 Grok）").tag("auto")
-                    Text("Grok 4.7 (grok-cli)").tag("grok-cli")
-                    Text("DeepSeek V4.1 Flash (opencode-go)").tag("opencode-go")
+                    Text("自动模式（优先已配置的 OpenAI 兼容，兼容更多引擎）").tag("auto")
+                    Text("OpenAI 兼容接口（推荐 · openai-compat）").tag("openai-compat")
                     Text("本地离线仿生模式").tag("offline")
+                    Text("Grok 4.7 (grok-cli · 进阶)").tag("grok-cli")
+                    Text("DeepSeek V4.1 Flash (opencode-go · 进阶)").tag("opencode-go")
                 }
                 .labelsHidden()
             }
             .padding(12)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
 
-            // Grok CLI Login Card
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Grok 4.7 (`grok-cli`)", systemImage: "sparkles")
-                        .font(.system(size: 13.5, weight: .bold))
+            // 2. Primary Card (Always Expanded): OpenAI-Compatible Gateway
+            openaiCompatCard
+
+            // 3. Collapsible Card (Folded by Default): More Providers (Grok CLI & OpenCode Go)
+            moreProvidersCard
+
+            // 4. Decoupled Web Search & System-1 Decision/Screening Card (with Nested Jev Advanced)
+            searchAndDecisionCard
+        }
+    }
+
+    private var openaiCompatCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("OpenAI 兼容模型 (`openai-compat`)", systemImage: "network")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                statusBadge(
+                    ok: config.openaiCompatReady,
+                    okText: config.openaiEnvPresent && config.openaiApiKey.isEmpty ? "已从环境变量读取" : "已配置",
+                    badText: "未填写 Key"
+                )
+            }
+            Text("支持任意标准 `/v1/chat/completions` 接口（OpenAI、DeepSeek、通义千问、OpenRouter、JellyToken、本地 Ollama/vLLM 等）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Quick provider preset pills (horizontal scroll so pills never overflow 640px window)
+            HStack(spacing: 6) {
+                Text("快捷预设:").font(.caption2).foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        presetPill("OpenAI") {
+                            config.openaiBaseUrl = "https://api.openai.com/v1"
+                            config.openaiModel = "gpt-4o-mini"
+                            config.openaiReasoning = ""
+                        }
+                        presetPill("DeepSeek") {
+                            config.openaiBaseUrl = "https://api.deepseek.com/v1"
+                            config.openaiModel = "deepseek-chat"
+                            config.openaiReasoning = ""
+                        }
+                        presetPill("通义千问") {
+                            config.openaiBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                            config.openaiModel = "qwen-plus"
+                            config.openaiReasoning = ""
+                        }
+                        presetPill("OpenRouter") {
+                            config.openaiBaseUrl = "https://openrouter.ai/api/v1"
+                            config.openaiModel = "openai/gpt-4o-mini"
+                            config.openaiReasoning = ""
+                        }
+                        presetPill("JellyToken") {
+                            config.openaiBaseUrl = "https://aiservice.jellytoken.com/v1"
+                            config.openaiModel = "qwen-plus"
+                            config.openaiReasoning = ""
+                            if config.openaiApiKey.isEmpty && !config.ttsApiKey.isEmpty {
+                                config.openaiApiKey = config.ttsApiKey
+                            }
+                        }
+                        presetPill("Ollama 本地") {
+                            config.openaiBaseUrl = "http://127.0.0.1:11434/v1"
+                            config.openaiModel = "qwen2.5:7b"
+                            config.openaiReasoning = ""
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Base URL").font(.caption2).foregroundStyle(.secondary)
+                TextField("https://api.openai.com/v1", text: $config.openaiBaseUrl)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack(spacing: 6) {
+                if local.showApiKey {
+                    TextField("粘贴 API Key (本地 Ollama 可留空)...", text: $config.openaiApiKey)
+                        .textFieldStyle(.roundedBorder)
+                } else {
+                    SecureField("粘贴 API Key (本地 Ollama 可留空)...", text: $config.openaiApiKey)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Button(local.showApiKey ? "隐藏" : "显示") {
+                    local.showApiKey.toggle()
+                }
+                .buttonStyle(.bordered)
+                Button(local.isTestingOpenAi ? "测试中…" : "测试连通") {
+                    runOpenAiCompatTest()
+                }
+                .buttonStyle(.bordered)
+                .disabled(local.isTestingOpenAi)
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("模型 ID").font(.caption2).foregroundStyle(.secondary)
+                    TextField("gpt-4o-mini / qwen-plus / deepseek-chat", text: $config.openaiModel)
+                        .textFieldStyle(.roundedBorder)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("reasoning_effort").font(.caption2).foregroundStyle(.secondary)
+                    Picker("", selection: $config.openaiReasoning) {
+                        Text("默认不传 (最兼容)").tag("")
+                        Text("none").tag("none")
+                        Text("low").tag("low")
+                        Text("medium").tag("medium")
+                        Text("high").tag("high")
+                    }
+                    .labelsHidden()
+                    .frame(width: 145)
+                }
+            }
+
+            if let testMsg = local.openaiTestResult {
+                Text(local.openaiTestOk ? "✅ \(testMsg)" : "⚠️ \(testMsg)")
+                    .font(.caption2)
+                    .foregroundStyle(local.openaiTestOk ? .green : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .background(Color.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.green.opacity(0.22), lineWidth: 1))
+    }
+
+    private var moreProvidersCard: some View {
+        let opencodeReady = !config.opencodeApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.opencodeEnvPresent
+        return DisclosureGroup(isExpanded: $local.showMoreProviders) {
+            VStack(alignment: .leading, spacing: 12) {
+                grokProviderCard
+                opencodeProviderCard
+            }
+            .padding(.top, 10)
+        } label: {
+            HStack(spacing: 6) {
+                Label("更多模型选项（Grok CLI · OpenCode Go）", systemImage: "ellipsis.circle")
+                    .font(.system(size: 13, weight: .bold))
+                Spacer()
+                compactProviderPill(name: "Grok", ready: config.grokLoggedIn)
+                compactProviderPill(name: "OpenCode", ready: opencodeReady)
+            }
+        }
+        .padding(12)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+    }
+
+    private var grokProviderCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Grok 4.7 (`grok-cli`)", systemImage: "sparkles")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                statusBadge(
+                    ok: config.grokLoggedIn,
+                    okText: "已登录 (~/.grok/auth.json)",
+                    badText: config.grokCliFound ? "未登录" : "未检测到 grok CLI"
+                )
+            }
+            Text("复用本机 `grok login` 登录态，直连 `cli-chat-proxy.grok.com`，同时可用于生成大肥鱼新情绪动画图。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button("打开终端运行 grok login") {
+                    config.launchGrokLoginInTerminal()
+                }
+                .buttonStyle(.bordered)
+
+                Button("刷新登录状态") {
+                    config.refreshCredentialStatus()
+                }
+                .buttonStyle(.bordered)
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("模型 ID").font(.caption2).foregroundStyle(.secondary)
+                    TextField("grok-4.7-build-fast", text: $config.grokModel)
+                        .textFieldStyle(.roundedBorder)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("思考强度").font(.caption2).foregroundStyle(.secondary)
+                    Picker("", selection: $config.grokReasoning) {
+                        Text("low (最快)").tag("low")
+                        Text("medium").tag("medium")
+                        Text("high").tag("high")
+                    }
+                    .labelsHidden()
+                    .frame(width: 120)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.18), lineWidth: 1))
+    }
+
+    private var opencodeProviderCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("OpenCode Go · DeepSeek V4.1 Flash", systemImage: "bolt.fill")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                let ready = !config.opencodeApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.opencodeEnvPresent
+                statusBadge(
+                    ok: ready,
+                    okText: config.opencodeEnvPresent && config.opencodeApiKey.isEmpty ? "已从环境变量读取" : "Key 已配置",
+                    badText: "未填写 Key"
+                )
+            }
+            Text("直连 `https://opencode.ai/inference/go/v1`，默认 `deepseek-v4.1-flash`（不思考极速首字 ~3s），最适合日常拌嘴与快速总结。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                if local.showApiKey {
+                    TextField("粘贴 OPENCODE_GO_API_KEY...", text: $config.opencodeApiKey)
+                        .textFieldStyle(.roundedBorder)
+                } else {
+                    SecureField("粘贴 OPENCODE_GO_API_KEY...", text: $config.opencodeApiKey)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Button(local.showApiKey ? "隐藏" : "显示") {
+                    local.showApiKey.toggle()
+                }
+                .buttonStyle(.bordered)
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("模型 ID").font(.caption2).foregroundStyle(.secondary)
+                    TextField("deepseek-v4.1-flash", text: $config.opencodeModel)
+                        .textFieldStyle(.roundedBorder)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("思考模式").font(.caption2).foregroundStyle(.secondary)
+                    Picker("", selection: $config.opencodeReasoning) {
+                        Text("none (极速不思考)").tag("none")
+                        Text("low").tag("low")
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.cyan.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.22), lineWidth: 1))
+    }
+
+    private var searchAndDecisionCard: some View {
+        let jevReady = !config.jevApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.jevEnvPresent
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("联网搜索与 System-1 筛选（已解耦，无需 Grok/Jev）", systemImage: "globe")
+                .font(.system(size: 13.5, weight: .bold))
+            Text("没有 Grok 会自动用内置无头浏览器检索 + Skills 路由；没有 Jev 会自动用你配置的大模型做结构化筛选（略慢 1~2 秒，零额外账号）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("联网搜索方式").font(.caption2).foregroundStyle(.secondary)
+                Picker("联网搜索方式", selection: $config.webSearchMode) {
+                    Text("自动（当前用 Grok 时走原生搜索，其余走内置无头浏览器）").tag("auto")
+                    Text("始终用内置无头浏览器 + Skills（不依赖 Grok）").tag("headless")
+                    Text("优先 Grok 原生搜索（无 Grok 自动退回无头浏览器）").tag("grok")
+                    Text("关闭自动联网搜索").tag("off")
+                }
+                .labelsHidden()
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("决策与筛选引擎").font(.caption2).foregroundStyle(.secondary)
+                Picker("决策与筛选引擎", selection: $config.decisionBackend) {
+                    Text("自动（有 Jev 用 Jev ~0.3s，否则用当前大模型替代）").tag("auto")
+                    Text("用当前大模型替代（无需 Jev，稍慢）").tag("llm")
+                    Text("仅用 TypeSafe Jev（未配则退回本地规则）").tag("jev")
+                    Text("仅本地规则（0ms，零额外调用）").tag("heuristic")
+                }
+                .labelsHidden()
+            }
+
+            Divider()
+
+            DisclosureGroup(isExpanded: $local.showJevAdvanced) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("约 0.3 秒超快并行反射分类与搜索结果筛选（负责秒切情绪、搜索结果提纯、防附和检测与自主闲逛决策，约 $0.042/MTok）；未填写时自动用你当前配置的大模型替代。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        if local.showApiKey {
+                            TextField("粘贴 JEV_API_KEY (可选)...", text: $config.jevApiKey)
+                                .textFieldStyle(.roundedBorder)
+                        } else {
+                            SecureField("粘贴 JEV_API_KEY (可选)...", text: $config.jevApiKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Button(local.showApiKey ? "隐藏" : "显示") {
+                            local.showApiKey.toggle()
+                        }
+                        .buttonStyle(.bordered)
+                        TextField("jev-1.13.0", text: $config.jevModel)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 6) {
+                    Label("可选极速加速：TypeSafe Jev Key (`jev-1.13.0`, ~0.3s)", systemImage: "brain.head.profile")
+                        .font(.system(size: 12.5, weight: .semibold))
                     Spacer()
                     statusBadge(
-                        ok: config.grokLoggedIn,
-                        okText: "已登录 (~/.grok/auth.json)",
-                        badText: config.grokCliFound ? "未登录" : "未检测到 grok CLI"
+                        ok: jevReady,
+                        okText: "已配置 ~0.3s",
+                        badText: "可选，未填用大模型替代"
                     )
                 }
-                Text("复用本机 `grok login` 登录态，直连 `cli-chat-proxy.grok.com`，同时可用于生成大肥鱼新情绪动画图。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(Color.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.20), lineWidth: 1))
+    }
 
-                HStack(spacing: 10) {
-                    Button("打开终端运行 grok login") {
-                        config.launchGrokLoginInTerminal()
-                    }
-                    .buttonStyle(.bordered)
+    // MARK: - Tab 1: JellyToken Cute TTS (`qwen-audio-3.1-tts-flash`) & Sound Effects
 
-                    Button("刷新登录状态") {
-                        config.refreshCredentialStatus()
-                    }
-                    .buttonStyle(.bordered)
+    private var ttsVoiceTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Master Switch & Playback Modes
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("大肥鱼语音播报与可爱音效", systemImage: "waveform.circle.fill")
+                        .font(.headline)
+                    Spacer()
+                    statusBadge(
+                        ok: config.ttsEnabled && config.ttsReady,
+                        okText: config.ttsVoiceRef.isEmpty ? "已开启 (将自动生成萌音)" : "萌音就绪",
+                        badText: config.ttsEnabled ? "需填 Key" : "已静音"
+                    )
                 }
 
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("模型 ID").font(.caption2).foregroundStyle(.secondary)
-                        TextField("grok-4.7-build-fast", text: $config.grokModel)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("思考强度").font(.caption2).foregroundStyle(.secondary)
-                        Picker("", selection: $config.grokReasoning) {
-                            Text("low (最快)").tag("low")
-                            Text("medium").tag("medium")
-                            Text("high").tag("high")
-                        }
-                        .labelsHidden()
-                        .frame(width: 120)
-                    }
+                Toggle("开启 JellyToken 语音合成朗读 (`qwen-audio-3.1-tts-flash`)", isOn: $config.ttsEnabled)
+                HStack(spacing: 16) {
+                    Toggle("聊天回复自动朗读", isOn: $config.ttsSpeakReplies)
+                        .disabled(!config.ttsEnabled)
+                    Toggle("主动搭话 / 投喂也发声", isOn: $config.ttsSpeakProactive)
+                        .disabled(!config.ttsEnabled)
+                }
+                .font(.caption)
+
+                Divider()
+
+                Toggle("互动可爱提示音效（摸头 / 投喂 / 冒泡轻柔泡泡音）", isOn: $config.ttsCuteSfxEnabled)
+                HStack(spacing: 8) {
+                    Text("试听互动音效:").font(.caption2).foregroundStyle(.secondary)
+                    presetPill("🫧 冒泡音") { tts.playCuteSfx(.pop, enabled: true, volume: config.ttsVolume) }
+                    presetPill("🤚 摸头音") { tts.playCuteSfx(.pet, enabled: true, volume: config.ttsVolume) }
+                    presetPill("🍚 投喂音") { tts.playCuteSfx(.feed, enabled: true, volume: config.ttsVolume) }
+                    presetPill("🔔 叮咚音") { tts.playCuteSfx(.chime, enabled: true, volume: config.ttsVolume) }
                 }
             }
             .padding(12)
-            .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.18), lineWidth: 1))
+            .background(Color.pink.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.pink.opacity(0.20), lineWidth: 1))
 
-            // OpenCode Go Key Card
+            // JellyToken API & Model Configuration
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("OpenCode Go · DeepSeek V4.1 Flash", systemImage: "bolt.fill")
-                        .font(.system(size: 13.5, weight: .bold))
-                    Spacer()
-                    let ready = !config.opencodeApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.opencodeEnvPresent
-                    statusBadge(
-                        ok: ready,
-                        okText: config.opencodeEnvPresent && config.opencodeApiKey.isEmpty ? "已从环境变量读取" : "Key 已配置",
-                        badText: "未填写 Key"
-                    )
-                }
-                Text("直连 `https://opencode.ai/inference/go/v1`，默认 `deepseek-v4.1-flash`（不思考极速首字 ~3s），最适合日常拌嘴与快速总结。")
+                Label("JellyToken 音频接口配置", systemImage: "key.fill")
+                    .font(.system(size: 13.5, weight: .bold))
+                Text("通过 JellyToken 异步音频接口（`POST /api/ai/tasks` + 轮询，约 1.6~2.8 秒出声）合成，并自动本地缓存常用萌句实现 0ms 秒播。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 6) {
                     if local.showApiKey {
-                        TextField("粘贴 OPENCODE_GO_API_KEY...", text: $config.opencodeApiKey)
+                        TextField("粘贴 JellyToken API Key (uas_...)...", text: $config.ttsApiKey)
                             .textFieldStyle(.roundedBorder)
                     } else {
-                        SecureField("粘贴 OPENCODE_GO_API_KEY...", text: $config.opencodeApiKey)
+                        SecureField("粘贴 JellyToken API Key (uas_...)...", text: $config.ttsApiKey)
                             .textFieldStyle(.roundedBorder)
                     }
                     Button(local.showApiKey ? "隐藏" : "显示") {
@@ -213,62 +547,176 @@ struct SettingsOnboardingView: View {
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("模型 ID").font(.caption2).foregroundStyle(.secondary)
-                        TextField("deepseek-v4.1-flash", text: $config.opencodeModel)
+                        Text("Base URL").font(.caption2).foregroundStyle(.secondary)
+                        TextField("https://aiservice.jellytoken.com", text: $config.ttsBaseUrl)
                             .textFieldStyle(.roundedBorder)
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("思考模式").font(.caption2).foregroundStyle(.secondary)
-                        Picker("", selection: $config.opencodeReasoning) {
-                            Text("none (极速不思考)").tag("none")
-                            Text("low").tag("low")
+                        Text("TTS 模型").font(.caption2).foregroundStyle(.secondary)
+                        Picker("", selection: $config.ttsModelKey) {
+                            Text("qwen-audio-3.1-tts-flash (推荐)").tag("qwen-audio-3.1-tts-flash")
+                            Text("qwen-audio-3.1-tts-plus").tag("qwen-audio-3.1-tts-plus")
+                            Text("cosyvoice-v3.5-flash").tag("cosyvoice-v3.5-flash")
                         }
                         .labelsHidden()
-                        .frame(width: 140)
+                        .frame(width: 210)
                     }
                 }
             }
             .padding(12)
-            .background(Color.cyan.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.22), lineWidth: 1))
+            .background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.18), lineWidth: 1))
 
-            // TypeSafe Jev System-1 Reflex Card
-            VStack(alignment: .leading, spacing: 8) {
+            // Cute Voice Design & Selector (Required by qwen-audio-3.1-tts-flash!)
+            VStack(alignment: .leading, spacing: 9) {
                 HStack {
-                    Label("TypeSafe Jev System-1 (`jev-1.13.0`)", systemImage: "brain.head.profile")
+                    Label("大肥鱼专属可爱音色 (`voice://...`)", systemImage: "sparkles")
                         .font(.system(size: 13.5, weight: .bold))
                     Spacer()
-                    let ready = !config.jevApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.jevEnvPresent
-                    statusBadge(
-                        ok: ready,
-                        okText: config.jevEnvPresent && config.jevApiKey.isEmpty ? "已从环境变量读取" : "Key 已配置 (~0.3s 反射)",
-                        badText: "可选（未填则用本地启发式）"
-                    )
+                    Button("📋 查询已有音色") {
+                        Task { await tts.fetchVoices(config: config) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                Text("约 0.3 秒超快并行反射分类：负责秒切情绪表情、区分闲聊(Flash)/深思考(Grok)、检测防附和风险及自主闲逛决策（约 $0.042/MTok）。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
 
-                HStack(spacing: 6) {
-                    if local.showApiKey {
-                        TextField("粘贴 JEV_API_KEY (可选)...", text: $config.jevApiKey)
-                            .textFieldStyle(.roundedBorder)
-                    } else {
-                        SecureField("粘贴 JEV_API_KEY (可选)...", text: $config.jevApiKey)
+                Text("注：`qwen-audio-3.1-tts-flash` 需使用通过「文字描述生成音色」创建的专属 `voice://` 引用（百炼无解锁费，一次生成永久复用）。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                // Active Voice Ref input
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("当前音色引用 (voiceRef)").font(.caption2).foregroundStyle(.secondary)
+                        TextField("voice://v_...（留空点下方按钮一键生成）", text: $config.ttsVoiceRef)
                             .textFieldStyle(.roundedBorder)
                     }
-                    TextField("jev-1.13.0", text: $config.jevModel)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("音色名称").font(.caption2).foregroundStyle(.secondary)
+                        TextField("大肥鱼-软糯萌音", text: $config.ttsVoiceName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 150)
+                    }
+                }
+
+                // Existing active voices picker chips (if queried)
+                if !tts.availableVoices.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(tts.availableVoices) { v in
+                                let selected = config.ttsVoiceRef == v.voiceRef
+                                Button {
+                                    config.ttsVoiceRef = v.voiceRef
+                                    config.ttsVoiceName = v.displayName
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 10))
+                                        }
+                                        Text("\(v.displayName)")
+                                            .font(.system(size: 11, weight: selected ? .bold : .medium))
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? Color.pink.opacity(0.85) : Color.primary.opacity(0.07), in: Capsule())
+                                    .foregroundStyle(selected ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("\(v.voiceRef) · \(v.modelScope ?? "dashscope")")
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                // 4 Cute Voice Style Presets
+                HStack(spacing: 6) {
+                    Text("萌音风格:").font(.caption2).foregroundStyle(.secondary)
+                    ForEach(CuteVoicePreset.all) { preset in
+                        presetPill(preset.label) {
+                            config.ttsVoiceName = preset.voiceName
+                            config.ttsVoiceDesignPrompt = preset.prompt
+                            config.ttsSpeed = preset.speed
+                            config.ttsPitch = preset.pitch
+                            local.ttsPreviewText = preset.previewText
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("音色设计描述 (designPrompt)").font(.caption2).foregroundStyle(.secondary)
+                    TextField("描述大肥鱼的声音特征…", text: $config.ttsVoiceDesignPrompt)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 110)
+                }
+
+                // Speed / Pitch / Volume Sliders
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("语速 \(String(format: "%.2fx", config.ttsSpeed))").font(.caption2).foregroundStyle(.secondary)
+                        Slider(value: $config.ttsSpeed, in: 0.8...1.35, step: 0.01)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("音调 \(String(format: "%.2fx", config.ttsPitch))").font(.caption2).foregroundStyle(.secondary)
+                        Slider(value: $config.ttsPitch, in: 0.85...1.25, step: 0.01)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("音量 \(Int(config.ttsVolume * 100))%").font(.caption2).foregroundStyle(.secondary)
+                        Slider(value: $config.ttsVolume, in: 0.1...1.0, step: 0.05)
+                    }
+                }
+
+                // Test & Design Action Row
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("输入试听台词…", text: $local.ttsPreviewText)
+                        .textFieldStyle(.roundedBorder)
+
+                    HStack(spacing: 10) {
+                        Button(tts.isDesigningVoice ? "正在生成萌音…" : "✨ 一键生成可爱音色并试听") {
+                            Task {
+                                await tts.designAndPreviewCuteVoice(config: config, previewText: local.ttsPreviewText)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(tts.isDesigningVoice || !config.ttsReady)
+
+                        Button(tts.isSpeaking || tts.isSynthesizing ? "⏹ 停止" : "🔊 试听当前音色说话") {
+                            if tts.isSpeaking || tts.isSynthesizing {
+                                tts.stopSpeaking()
+                            } else {
+                                tts.speak(text: local.ttsPreviewText, config: config, force: true)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!config.ttsReady)
+
+                        if tts.isDesigningVoice || tts.isSynthesizing {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+
+                if let msg = tts.voiceStatusMessage {
+                    Text(msg)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let err = tts.lastError {
+                    Text("⚠️ \(err)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(12)
-            .background(Color.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.20), lineWidth: 1))
+            .background(Color.purple.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.18), lineWidth: 1))
         }
     }
 
-    // MARK: - Tab 1: Multi-Skin Switcher + 100-Expression Gallery & Grok Generator
+    // MARK: - Tab 2: Multi-Skin Switcher + 100-Expression Gallery & Grok Generator
 
     private var spritesWorkshopTab: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -414,45 +862,50 @@ struct SettingsOnboardingView: View {
             }
             .frame(height: 250)
 
-            // Grok CLI Sprite Re-generator
-            VStack(alignment: .leading, spacing: 8) {
-                Label("用 Grok Build CLI 重绘/微调任意表情槽位", systemImage: "wand.and.stars")
-                    .font(.system(size: 13, weight: .bold))
-                HStack {
-                    Picker("目标表情槽位", selection: $local.customMoodId) {
-                        ForEach(spriteBank.catalog) { expr in
-                            Text("\(expr.display_name) (\(expr.id))").tag(expr.id)
+            // Grok CLI Sprite Re-generator (Collapsed by default so non-Grok users aren't confused)
+            DisclosureGroup(isExpanded: $local.showGrokSpriteGenerator) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Picker("目标表情槽位", selection: $local.customMoodId) {
+                            ForEach(spriteBank.catalog) { expr in
+                                Text("\(expr.display_name) (\(expr.id))").tag(expr.id)
+                            }
+                        }
+                        .frame(width: 240)
+                        Button("重载本地素材") {
+                            spriteBank.reloadSprites()
+                            local.savedToast = "已重新加载 100 组精灵图素材"
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    TextField("输入想让大肥鱼表演的新动作描述（如：戴着墨镜敲代码炫耀）", text: $local.customMoodPrompt)
+                        .textFieldStyle(.roundedBorder)
+                    HStack {
+                        Button(local.isGeneratingSprites ? "Grok 正在绘制 4 帧精灵图..." : "调用 grok CLI 生成并抠图替换") {
+                            runGrokSpriteGeneration()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(local.isGeneratingSprites || local.customMoodPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                        if local.isGeneratingSprites {
+                            ProgressView().controlSize(.small)
                         }
                     }
-                    .frame(width: 240)
-                    Button("重载本地素材") {
-                        spriteBank.reloadSprites()
-                        local.savedToast = "已重新加载 100 组精灵图素材"
-                    }
-                    .buttonStyle(.bordered)
-                }
-                TextField("输入想让大肥鱼表演的新动作描述（如：戴着墨镜敲代码炫耀）", text: $local.customMoodPrompt)
-                    .textFieldStyle(.roundedBorder)
-                HStack {
-                    Button(local.isGeneratingSprites ? "Grok 正在绘制 4 帧精灵图..." : "调用 grok CLI 生成并抠图替换") {
-                        runGrokSpriteGeneration()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(local.isGeneratingSprites || local.customMoodPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
-
-                    if local.isGeneratingSprites {
-                        ProgressView().controlSize(.small)
+                    if !local.genLog.isEmpty {
+                        Text(local.genLog)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
                     }
                 }
-                if !local.genLog.isEmpty {
-                    Text(local.genLog)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                }
+                .padding(.top, 8)
+            } label: {
+                Label("进阶：用 Grok Build CLI 重绘/微调表情槽位（可选，需本机已登录 grok）", systemImage: "wand.and.stars")
+                    .font(.system(size: 12.5, weight: .bold))
             }
             .padding(12)
             .background(Color.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.purple.opacity(0.18), lineWidth: 1))
         }
     }
 
@@ -460,6 +913,36 @@ struct SettingsOnboardingView: View {
 
     private var physiologyAndBrowserTab: some View {
         VStack(alignment: .leading, spacing: 14) {
+            // Launch at Login Card (Default ON)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("开机自动启动", systemImage: "power.circle.fill")
+                        .font(.headline)
+                    Spacer()
+                    statusBadge(
+                        ok: config.launchAtLogin && config.launchAtLoginActive,
+                        okText: "已开启",
+                        badText: config.launchAtLogin ? "待生效" : "已关闭"
+                    )
+                    Button("系统登录项") {
+                        config.openLoginItemsSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                Toggle("登录 macOS 时自动打开大肥鱼（默认开启）", isOn: $config.launchAtLogin)
+                    .onChange(of: config.launchAtLogin) { _, next in
+                        config.setLaunchAtLogin(next)
+                    }
+                Text(config.launchAtLoginHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange.opacity(0.20), lineWidth: 1))
+
             VStack(alignment: .leading, spacing: 10) {
                 Label("陪伴与主动搭话", systemImage: "bubble.left.and.bubble.right.fill")
                     .font(.headline)
@@ -563,6 +1046,179 @@ struct SettingsOnboardingView: View {
         }
     }
 
+    private func presetPill(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.07), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func runOpenAiCompatTest() {
+        local.isTestingOpenAi = true
+        local.openaiTestResult = nil
+        let base = config.openaiBaseUrl
+        let key = config.openaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (ProcessInfo.processInfo.environment["PET_LLM_API_KEY"]
+                ?? ProcessInfo.processInfo.environment["OPENAI_API_KEY"]
+                ?? ProcessInfo.processInfo.environment["YUNWU_API_KEY"]
+                ?? "")
+            : config.openaiApiKey
+        let model = config.openaiModel
+        Task {
+            let (ok, msg) = await TtsVoiceManager.testOpenAiCompatConnection(baseUrl: base, apiKey: key, model: model)
+            await MainActor.run {
+                local.isTestingOpenAi = false
+                local.openaiTestOk = ok
+                local.openaiTestResult = msg
+            }
+        }
+    }
+
+    // MARK: - Tab 4: DeepWood Remote Control
+
+    private var remoteControlTab: some View {
+        let rs = client.remoteStatus
+        return VStack(alignment: .leading, spacing: 14) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("📱 DeepWood 远程控制 (remote.deepwood.cn)")
+                                .font(.system(size: 13.5, weight: .bold))
+                            Text("应用主动拨出 WSS 中继，无需公网 IP 或开端口；手机扫码即可随时与本机大肥鱼对话、查看状态、审批签字单，并让她通过桌面感知 (CUA) 或终端协助查看本机应用与任务。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        remoteStatusBadge(rs)
+                    }
+
+                    HStack(spacing: 10) {
+                        Toggle(isOn: Binding(
+                            get: { rs.enabled },
+                            set: { nextOn in
+                                client.setRemoteControl(enabled: nextOn, relayOrigin: config.remoteRelayOrigin)
+                            }
+                        )) {
+                            Text(rs.enabled ? "远程控制已开启（关闭后立即作废旧链接）" : "开启 DeepWood 远程控制")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .toggleStyle(.switch)
+                    }
+
+                    if let err = rs.error, !err.isEmpty {
+                        Text("⚠️ \(err)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if rs.enabled, let pairUrl = rs.pairUrl, !pairUrl.isEmpty {
+                        Divider()
+                        HStack(alignment: .top, spacing: 14) {
+                            if let qrImg = generateQrImage(from: pairUrl) {
+                                Image(nsImage: qrImg)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .frame(width: 124, height: 124)
+                                    .padding(6)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("手机配对链接（切勿公开分享，含会话密钥）")
+                                    .font(.caption.bold())
+                                Text(pairUrl)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .lineLimit(3)
+                                    .padding(7)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+
+                                HStack(spacing: 8) {
+                                    Button("📋 复制链接") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(pairUrl, forType: .string)
+                                        local.savedToast = "已复制 DeepWood 配对链接！"
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    Button("🌐 浏览器打开") {
+                                        if let url = URL(string: pairUrl) {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                    }
+                                    .controlSize(.small)
+
+                                    Button("🔄 更换新链接") {
+                                        client.rotateRemoteRoom()
+                                        local.savedToast = "已重置房间并生成新链接，旧链接已作废"
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 10) {
+                        Text("中继地址")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 68, alignment: .leading)
+                        TextField("https://remote.deepwood.cn", text: $config.remoteRelayOrigin)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                }
+                .padding(6)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Label("通过桌面感知 (CUA) 与终端通用协作", systemImage: "macwindow.and.cursorarrow")
+                    .font(.subheadline).bold()
+                Text("大肥鱼无需绑定任何外部 Agent 插件或安装全局 Hooks。无论在电脑还是手机远程对话中，直接告诉她想查看什么软件、窗口或命令行进程，她都会按需调用本机桌面感知 (CUA) 或终端为你查看与协助（高危命令会自动弹签字单确认）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.15), lineWidth: 1))
+        }
+    }
+
+    private func remoteStatusBadge(_ rs: RemoteStatusState) -> some View {
+        let (ok, label): (Bool, String) = {
+            switch rs.status {
+            case "paired": return (true, "手机已在线")
+            case "ready": return (true, "待扫码配对")
+            case "connecting": return (false, "连接中…")
+            case "error": return (false, "连接异常")
+            default: return (false, "已关闭")
+            }
+        }()
+        return statusBadge(ok: ok, okText: label, badText: label)
+    }
+
+    private func generateQrImage(from text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let ctx = CIContext()
+        guard let cgImg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImg, size: NSSize(width: 124, height: 124))
+    }
+
     private func categoryFilterPill(id: String, label: String) -> some View {
         let selected = local.selectedExprCategory == id
         return Button {
@@ -588,6 +1244,15 @@ struct SettingsOnboardingView: View {
             .padding(.vertical, 3)
             .background((ok ? Color.green : Color.orange).opacity(0.18), in: Capsule())
             .foregroundStyle(ok ? .green : .orange)
+    }
+
+    private func compactProviderPill(name: String, ready: Bool) -> some View {
+        Text(ready ? "● \(name)" : "○ \(name)")
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background((ready ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
+            .foregroundStyle(ready ? Color.green : Color.secondary)
     }
 
     private func saveAndApply() {

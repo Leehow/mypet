@@ -47,6 +47,8 @@ pub enum CommandAction {
     TriggerDreamForge,
     TriggerEvolution { target_crate: String, description: String },
     SetHormoneDay { day: u32 },
+    /// Override circadian local hour (0.0..24.0) for interactive daytime/nocturnal testing; None restores live wall clock
+    SetCircadianHour { hour: Option<f32> },
     SetEvolutionMode { autonomous: bool },
     SwitchLlmProvider {
         provider: String,
@@ -60,6 +62,44 @@ pub enum CommandAction {
     TriggerProactiveChat,
     /// Trigger a full REM Dream cycle (upgrade hot sandbox tools + slow deep synthesis of host artifacts)
     TriggerDreamAnalysis,
+    /// Purchase a food/care item or wishlist keepsake strictly using DaFeiYu's own Shell Coin wallet
+    BuyShopItem {
+        item_id: String,
+        #[serde(default)]
+        autonomous: bool,
+    },
+    /// Deterministic test/preview override for gut-brain hunger state (0.0..=1.0 -> lowers glucose & raises ghrelin)
+    SimulateHunger {
+        hunger: f32,
+    },
+    /// Embodied sleep & daily sleep-window sync triggered when DaFeiYu agrees to sleep with host in chat.
+    /// Keeps her peacefully looping NREM <-> REM dream cycles until `wake_at_unix` (unless woken by host).
+    ScheduleSleep {
+        #[serde(default = "default_true_flag")]
+        sleep_now: bool,
+        #[serde(default)]
+        wake_at_unix: Option<u64>,
+        /// Optional recurring daily sleep window `(start_minute_of_day, end_minute_of_day)`
+        #[serde(default)]
+        daily_sleep_window: Option<(u16, u16)>,
+        /// When host asks her to dream more ("多做做梦"), bias ultradian cycles toward richer REM dream bouts
+        #[serde(default)]
+        dream_focus: bool,
+    },
+    /// Enable or disable DeepWood Host API v2 remote control bridge
+    SetRemoteControl {
+        enabled: bool,
+        #[serde(default)]
+        relay_origin: Option<String>,
+    },
+    /// Rotate room_id / pair_secret so previously shared DeepWood pairing links are invalidated
+    RotateRemoteRoom,
+    /// Request immediate broadcast of `KernelMessage::RemoteStatus`
+    QueryRemoteStatus,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 /// Neural Event Bus payload routed across three priorities.
@@ -92,12 +132,30 @@ pub enum OrganismEvent {
     UserPetted {
         intensity: f32,
     },
+    /// Host clicked the `🐚 投币` button under DaFeiYu's message -> credits Shell Coins + Dopamine/Oxytocin boost!
+    UserTipped {
+        amount: u32,
+        #[serde(default)]
+        message_id: String,
+        #[serde(default)]
+        excerpt: String,
+    },
+    /// Emitted when DaFeiYu acquires a permanent wishlist keepsake (`warm_blanket` / `coffee_corner` / `abyssal_crystal`)
+    KeepsakeUnlocked {
+        item_id: String,
+    },
     MetabolicBill {
         source_limb: String,
         stamina_spent: f32,
         tokens_used: u64,
         success: bool,
         duration_ms: u64,
+    },
+    /// Real-time agent execution workload sample (0.0 idle ..= 1.0 peak multi-task / CUA / evolution exertion)
+    AgentWorkloadSample {
+        load: f32,
+        active_tasks: u32,
+        label: String,
     },
     PainSignal {
         kind: PainKind,
@@ -116,10 +174,13 @@ impl OrganismEvent {
         match self {
             OrganismEvent::UserPrompt { .. }
             | OrganismEvent::UserPetted { .. }
+            | OrganismEvent::UserTipped { .. }
+            | OrganismEvent::KeepsakeUnlocked { .. }
             | OrganismEvent::ConsumableFed { .. }
             | OrganismEvent::Command(_) => EventPriority::UrgentUser,
             OrganismEvent::ScheduleUpdated { .. }
             | OrganismEvent::MetabolicBill { .. }
+            | OrganismEvent::AgentWorkloadSample { .. }
             | OrganismEvent::PainSignal { .. } => EventPriority::NormalTask,
             OrganismEvent::DesktopDigestChanged { .. } | OrganismEvent::SystemNotice { .. } => {
                 EventPriority::BackgroundIdle

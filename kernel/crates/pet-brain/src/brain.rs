@@ -1,13 +1,19 @@
 use crate::computer_task::ComputerTaskEngine;
+use crate::terminal_task::TerminalTaskEngine;
 use crate::curiosity::{CuriosityRing, EpistemicCuriosityEngine};
+use crate::digital_life::DigitalLifeEngine;
 use crate::dream_study::{DreamStudyEngine, RemDreamOutcome};
 use crate::expressions::ExpressionPicker;
 use crate::jev::JevClient;
 use crate::llm::{ChatMessage, LlmClient, LlmStreamChunk};
 use crate::nociceptor::MetacognitiveNociceptor;
+use crate::skills::{SkillKind, SkillRegistry};
+use crate::web_search::WebSearchPipeline;
 use anyhow::Result;
 use pet_limbs::LimbSystem;
-use pet_memory::{HostArtifactRecord, KgEdge, MemoryStore, SemanticFact, WorkingMemory};
+use pet_memory::{
+    HostArtifactRecord, KgEdge, MemoryStore, SemanticFact, WorkingMemory, REALM_REAL_EXPERIENCE,
+};
 use pet_spine::{
     BloodBlackboard, BodyBridge, CapabilityTicket, KernelMessage, LifecyclePhase, LimbCallRequest,
     ModulatorSnapshot, NeuralBus, OrganismEvent, PetConfig,
@@ -49,6 +55,80 @@ pub struct BrainReply {
     pub tool_trace: Vec<String>,
 }
 
+/// RAII tracker of live concurrent Agent execution workload (0.0..1.0).
+/// Feeds the 1Hz CardiacAutonomicPlugin so DaFeiYu's heart rate, HRV, respiration, and post-task
+/// Heart-Rate Recovery (HRR) respond to BOTH her endocrine/hormonal state AND live Agent exertion!
+#[derive(Clone, Default)]
+pub struct AgentWorkloadTracker {
+    next_id: Arc<AtomicU64>,
+    active: Arc<std::sync::Mutex<Vec<(u64, f32, String)>>>,
+}
+
+pub struct WorkloadGuard {
+    id: u64,
+    active: Arc<std::sync::Mutex<Vec<(u64, f32, String)>>>,
+}
+
+impl WorkloadGuard {
+    pub fn update(&self, load: f32, label: impl Into<String>) {
+        let clamped = load.clamp(0.05, 1.0);
+        let lbl = label.into();
+        if let Ok(mut list) = self.active.lock() {
+            if let Some(entry) = list.iter_mut().find(|(eid, _, _)| *eid == self.id) {
+                entry.1 = clamped;
+                entry.2 = lbl;
+            }
+        }
+    }
+}
+
+impl Drop for WorkloadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.active.lock() {
+            list.retain(|(eid, _, _)| *eid != self.id);
+        }
+    }
+}
+
+impl AgentWorkloadTracker {
+    pub fn enter(&self, load: f32, label: impl Into<String>) -> WorkloadGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let clamped = load.clamp(0.05, 1.0);
+        let lbl = label.into();
+        if let Ok(mut list) = self.active.lock() {
+            list.push((id, clamped, lbl));
+        }
+        WorkloadGuard {
+            id,
+            active: self.active.clone(),
+        }
+    }
+
+    pub fn sample(&self) -> (f32, u32, String) {
+        let Ok(list) = self.active.lock() else {
+            return (0.0, 0, "空闲静息".to_string());
+        };
+        if list.is_empty() {
+            return (0.0, 0, "空闲静息".to_string());
+        }
+        let mut total = 0.0_f32;
+        let mut top_load = -1.0_f32;
+        let mut top_label = "Agent 运行中".to_string();
+        for (_, l, lbl) in list.iter() {
+            total += *l;
+            if *l > top_load {
+                top_load = *l;
+                top_label = lbl.clone();
+            }
+        }
+        let count = list.len() as u32;
+        if count > 1 {
+            top_label = format!("{} (+{}并行)", top_label, count - 1);
+        }
+        (total.clamp(0.0, 1.0), count, top_label)
+    }
+}
+
 /// Ring 1 Cognitive Center:
 /// - Real-time SSE token streaming (`KernelMessage::StreamEvent`) directly into DaFeiYu's floating bubble
 /// - Two-stage Live Thinking Summarizer using fast non-thinking model (`deepseek-v4.1-flash`) to cut wait time
@@ -64,10 +144,14 @@ pub struct BrainEngine {
     body: Arc<dyn BodyBridge>,
     llm: Arc<LlmClient>,
     jev: Arc<JevClient>,
+    pub skills: Arc<SkillRegistry>,
+    pub web_search: Arc<WebSearchPipeline>,
     pub nociceptor: MetacognitiveNociceptor,
     pub curiosity: Arc<EpistemicCuriosityEngine>,
     pub dream_study: Arc<DreamStudyEngine>,
+    pub digital_life: Arc<DigitalLifeEngine>,
     pub computer_task: Arc<ComputerTaskEngine>,
+    pub terminal_task: Arc<TerminalTaskEngine>,
     surf_stack: Arc<Mutex<PreemptibleSurfStack>>,
     surf_cancel: Arc<Mutex<Option<CancellationToken>>>,
     surf_seed_cursor: AtomicUsize,
@@ -96,6 +180,12 @@ pub struct BrainEngine {
     /// colliding with or overwriting an active user conversation!
     dialog_turn_seq: Arc<AtomicU64>,
     proactive_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    /// Recent proactive / autonomous lines spoken by DaFeiYu (used strictly as anti-repetition memory)
+    recent_proactive_openers: Arc<StdRwLock<VecDeque<String>>>,
+    /// Last proactive impulse category chosen so consecutive reach-outs naturally shift mood & angle
+    last_proactive_impulse: Arc<StdRwLock<String>>,
+    /// Live Agent execution workload tracker coupled to CardiacAutonomicPlugin (HR / HRV / HRR)
+    workload_tracker: AgentWorkloadTracker,
 }
 
 impl BrainEngine {
@@ -109,7 +199,14 @@ impl BrainEngine {
         body: Arc<dyn BodyBridge>,
     ) -> Self {
         let llm = Arc::new(LlmClient::new(config.llm.clone()));
-        let jev = Arc::new(JevClient::from_llm_config(&config.llm));
+        let jev = Arc::new(JevClient::from_llm_config(&config.llm).with_llm_fallback(llm.clone()));
+        let paths = pet_spine::PetPaths::from_env_or_default();
+        let skills = Arc::new(SkillRegistry::new(paths.clone()));
+        let web_search = Arc::new(WebSearchPipeline::new(
+            limbs.browser.clone(),
+            llm.clone(),
+            jev.clone(),
+        ));
         let nociceptor = MetacognitiveNociceptor::new(memory.clone(), bus.clone());
         let repo_root = std::env::var("PET_REPO_ROOT")
             .ok()
@@ -130,19 +227,36 @@ impl BrainEngine {
             body.clone(),
             repo_root.clone(),
         ));
-        let dream_study = Arc::new(DreamStudyEngine::new(
+        let dream_study = Arc::new(
+            DreamStudyEngine::new(
+                memory.clone(),
+                limbs.clone(),
+                body.clone(),
+                bus.clone(),
+                llm.clone(),
+                repo_root,
+            )
+            .with_exploration_zones(
+                config.organism.exploration_allow_dirs.clone(),
+                config.organism.exploration_private_dirs.clone(),
+            ),
+        );
+        let digital_life = Arc::new(DigitalLifeEngine::new(
+            config.clone(),
             memory.clone(),
-            limbs.clone(),
-            body.clone(),
-            bus.clone(),
             llm.clone(),
-            repo_root,
         ));
+        digital_life.bootstrap_if_empty();
         let computer_task = Arc::new(ComputerTaskEngine::new(
             memory.clone(),
             limbs.clone(),
             body.clone(),
             bus.clone(),
+            llm.clone(),
+        ));
+        let terminal_task = Arc::new(TerminalTaskEngine::new(
+            limbs.clone(),
+            body.clone(),
             llm.clone(),
         ));
         let now_boot = chrono::Utc::now().timestamp().max(0) as u64;
@@ -157,10 +271,14 @@ impl BrainEngine {
             body,
             llm,
             jev,
+            skills,
+            web_search,
             nociceptor,
             curiosity,
             dream_study,
+            digital_life,
             computer_task,
+            terminal_task,
             surf_stack: Arc::new(Mutex::new(PreemptibleSurfStack::default())),
             surf_cancel: Arc::new(Mutex::new(None)),
             surf_seed_cursor: AtomicUsize::new(0),
@@ -179,7 +297,26 @@ impl BrainEngine {
             host_chat_receptivity: Arc::new(StdRwLock::new(0.55)),
             dialog_turn_seq: Arc::new(AtomicU64::new(0)),
             proactive_cancel: Arc::new(Mutex::new(None)),
+            recent_proactive_openers: Arc::new(StdRwLock::new(VecDeque::with_capacity(10))),
+            last_proactive_impulse: Arc::new(StdRwLock::new(String::new())),
+            workload_tracker: AgentWorkloadTracker::default(),
         }
+    }
+
+    pub fn enter_workload(&self, load: f32, label: impl Into<String>) -> WorkloadGuard {
+        self.workload_tracker.enter(load, label)
+    }
+
+    /// Samples live Agent execution intensity `(load_0_to_1, active_task_count, label)` for the 1Hz cardiac loop.
+    pub fn sample_agent_workload(&self) -> (f32, u32, String) {
+        self.workload_tracker.sample()
+    }
+
+    pub fn current_activity_text(&self) -> String {
+        self.current_activity
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn chat_receptivity(&self) -> f32 {
@@ -291,6 +428,12 @@ impl BrainEngine {
         let snap = self.blackboard.latest();
         let activity = self.current_activity();
         let (kg_ent, kg_edges) = self.memory.kg_stats().unwrap_or((0, 0));
+        let five_kg = self.memory.kg_stats_five_models().unwrap_or_default();
+        let active_goals = self
+            .memory
+            .list_autonomous_goals(Some("active"), 4)
+            .map(|v| v.len())
+            .unwrap_or(0);
         let (art_total, art_indexed, art_dreamed) =
             self.memory.host_artifact_stats().unwrap_or((0, 0, 0));
         let ext_pct = (self.memory.external_entropy_ratio().unwrap_or(0.0) * 100.0).round() as i32;
@@ -303,19 +446,48 @@ impl BrainEngine {
         };
 
         let mood_line = format!(
-            "心境：{} · 体力 {:.0}% · 图谱 {}/{} · 精读 {}/{} (梦析 {}) · 独立熵 {}%",
+            "心境：{}（{}）· 动机 {} · 心愿 {} 个 · ❤️ {:.0}bpm / HRV {:.0}ms · Agent负荷 {:.0}% ({}) · 睡眠 {} (困意 {:.0}%) · 体力 {:.0}/{:.0} · 脑累 {:.0}% · 认知熵 {:.0}% · 外部熵 {}% · 五模型图谱(自{}/主{}/世{}/环{}/关{}) {}/{} · 精读 {}/{} (梦析 {})",
             if snap.lovheim_affect.is_empty() {
                 "平静好奇"
             } else {
                 snap.lovheim_affect.as_str()
             },
+            if snap.mindset_state.is_empty() {
+                "平稳自洽"
+            } else {
+                snap.mindset_state.as_str()
+            },
+            if snap.dominant_motivation.is_empty() {
+                "curiosity"
+            } else {
+                snap.dominant_motivation.as_str()
+            },
+            active_goals,
+            snap.heart_rate_bpm,
+            snap.hrv_rmssd_ms,
+            snap.agent_workload * 100.0,
+            if snap.agent_workload_label.is_empty() {
+                "空闲静息"
+            } else {
+                snap.agent_workload_label.as_str()
+            },
+            snap.sleep_stage,
+            snap.sleep_drive * 100.0,
             snap.stamina,
+            snap.stamina_cap,
+            snap.mental_fatigue * 100.0,
+            snap.cognitive_entropy * 100.0,
+            ext_pct,
+            five_kg.self_entities,
+            five_kg.user_entities,
+            five_kg.world_entities,
+            five_kg.environment_entities,
+            five_kg.relationship_entities,
             kg_ent,
             kg_edges,
             art_indexed,
             art_total,
-            art_dreamed,
-            ext_pct
+            art_dreamed
         );
 
         let bubble = format!("{headline}\n{mood_line}");
@@ -325,6 +497,7 @@ impl BrainEngine {
     /// Runs a full REM sleep cycle: upgrades hot self-invented sandbox tools (replaying golden traces)
     /// and slowly synthesizes indexed host papers/notes/projects into cross-domain dream insights!
     pub async fn run_rem_dream_study(&self) -> Result<RemDreamOutcome> {
+        let _wl_guard = self.enter_workload(0.48, "REM梦境锻造与深析");
         let host_label = self.resolve_host_label();
         let (total, indexed, _) = self.memory.host_artifact_stats().unwrap_or((0, 0, 0));
         if total == 0 {
@@ -348,7 +521,29 @@ impl BrainEngine {
             "进入 REM 慢思考与工具打铁周期",
             None,
         );
-        let outcome = self.dream_study.run_rem_dream_cycle(&host_label).await?;
+        let mut outcome = self.dream_study.run_rem_dream_cycle(&host_label).await?;
+        let snap_dream = self.blackboard.latest();
+        if let Ok(enhanced) = self
+            .digital_life
+            .run_enhanced_rem_dream(&host_label, &snap_dream, &outcome.dream_insight)
+            .await
+        {
+            if let Some(ref goal_t) = enhanced.new_goal_title {
+                outcome
+                    .dream_insight
+                    .push_str(&format!("\n\n🌟 梦里冒出的新心愿：{goal_t}"));
+            }
+            if !enhanced.reflection_summary.is_empty() {
+                outcome
+                    .dream_insight
+                    .push_str(&format!("\n🪞 夜间自我反思：{}", enhanced.reflection_summary));
+            }
+            if let Some(ref hyp) = enhanced.hypothetical_dream {
+                outcome
+                    .dream_insight
+                    .push_str(&format!("\n🫧 [虚构梦境片段·非真实发生] {hyp}"));
+            }
+        }
         let done_sum = format!(
             "🌙 刚做完梦：深析了 {} 份资料{}",
             outcome.artifacts_synthesized,
@@ -398,6 +593,10 @@ impl BrainEngine {
 
     pub fn llm_readiness(&self) -> crate::llm::ProviderReadiness {
         self.llm.readiness()
+    }
+
+    pub fn effective_decision_backend(&self) -> &'static str {
+        self.jev.effective_backend()
     }
 
     pub async fn emit_activity(&self, text: impl Into<String>, mood: Option<&str>) {
@@ -459,6 +658,7 @@ impl BrainEngine {
         image_paths: Vec<String>,
         image_ocr_text: Option<String>,
     ) -> Result<BrainReply> {
+        let wl_guard = self.enter_workload(0.32, "对话理解与思考");
         let msg_id = Uuid::new_v4().to_string();
         // Bump dialog generation & immediately cancel any in-flight background proactive chat or surfing
         // so background agents can NEVER hijack or race with the host's live conversation!
@@ -475,28 +675,33 @@ impl BrainEngine {
 
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         // Separate STRICTLY:
-        // 1. `prior_dialog`: ONLY real user/assistant conversation turns (never mix desktop OCR as fake user messages!)
-        // 2. `recent_desktop_glances`: latest privacy-filtered desktop observations injected into system context!
-        let (prior_dialog, mut recent_desktop_glances): (Vec<(String, String)>, Vec<String>) = {
+        // 1. `prior_dialog`: persistent SQLite `dialog_turns` (fallback to isolated `WorkingMemory::recent_dialog`),
+        //    so 1Hz desktop heartbeats, long pauses (>15m), or restarts NEVER wipe conversational context!
+        // 2. `recent_desktop_glances`: latest deduplicated desktop observations injected into system context!
+        let (prior_dialog, last_dialog_ts, mut recent_desktop_glances): (
+            Vec<(String, String)>,
+            Option<u64>,
+            Vec<String>,
+        ) = {
             let wm = self.working.lock().await;
-            let entries = wm.recent(24);
-            let dialog = entries
-                .iter()
-                .filter(|e| e.source == "user" || e.source == "assistant")
-                .map(|e| (e.source.clone(), e.text.clone()))
-                .collect();
-            let mut desktop: Vec<String> = Vec::new();
-            for e in entries.iter().rev() {
-                if e.source == "desktop" {
-                    if desktop.last().map(String::as_str) != Some(e.text.as_str()) {
-                        desktop.push(e.text.clone());
-                    }
-                    if desktop.len() >= 4 {
-                        break;
-                    }
-                }
+            let desktop = wm.recent_desktop(4);
+            let persisted = self.memory.recent_dialog_turns(16).unwrap_or_default();
+            if !persisted.is_empty() {
+                let last_ts = persisted.last().map(|t| t.created_at.max(0) as u64);
+                let dialog = persisted
+                    .into_iter()
+                    .map(|t| (t.role, t.content))
+                    .collect();
+                (dialog, last_ts, desktop)
+            } else {
+                let entries = wm.recent_dialog(16);
+                let last_ts = entries.last().map(|e| e.ts_unix);
+                let dialog = entries
+                    .into_iter()
+                    .map(|e| (e.source, e.text))
+                    .collect();
+                (dialog, last_ts, desktop)
             }
-            (dialog, desktop)
         };
         // Fast live PowerPoint probe (~240ms, read-only, zero side effects) whenever host mentions
         // screen/page/PPT OR PowerPoint is visibly open on screen!
@@ -539,6 +744,7 @@ impl BrainEngine {
             .lock()
             .await
             .push("user", prompt.to_string(), now);
+        let _ = self.memory.record_dialog_turn("user", prompt, now);
 
         // Natural-language schedule adjustment: host tells DaFeiYu their work hours / overtime / day off in chat!
         let schedule_note = self.maybe_apply_conversational_schedule(prompt, now);
@@ -546,7 +752,26 @@ impl BrainEngine {
         let snap = self.blackboard.latest();
         let readiness = self.llm.readiness();
 
-        // System-1 Reflex Pass (TypeSafe Jev ~0.3s parallel classifier, or local heuristic fallback)
+        // Emit immediate thinking indicator when LLM fallback triage will run so perceived latency stays 0ms!
+        let pre_emitted_thinking = self.jev.will_use_llm_for_triage(prompt);
+        if pre_emitted_thinking {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: msg_id.clone(),
+                    kind: "thinking_start".to_string(),
+                    delta: if was_surfing {
+                        "⚡ 主人喊我啦！马上收起网页，正在理解你的问题…".to_string()
+                    } else {
+                        "正在理解问题并规划思路…".to_string()
+                    },
+                    mood: Some(snap.avatar_pose_hint.clone()),
+                    provider: Some(readiness.active_provider.clone()),
+                })
+                .await;
+        }
+
+        // System-1 Reflex Pass (Decoupled: TypeSafe Jev ~0.3s -> Active LLM JSON fallback -> Local heuristic)
         let triage = self
             .jev
             .triage_user_turn(prompt, &snap.lovheim_affect, snap.autonomy_drive)
@@ -557,11 +782,13 @@ impl BrainEngine {
             .expressions
             .pick_instant_dialog(prompt, &triage.instant_mood, &snap);
 
-        // T=0ms: Immediately show floating thought bubble with Jev reflex expression!
+        // Immediately show/update floating thought bubble with reflex expression!
         let initial_thought = if was_surfing {
             "⚡ 主人喊我啦！马上收起网页，正在思考你的问题…".to_string()
         } else if triage.used_remote_jev {
             format!("正在思考中…（Jev 反射 {}ms）", triage.latency_ms)
+        } else if triage.decision_source == "llm" {
+            format!("正在思考中…（模型判断 {}ms）", triage.latency_ms)
         } else {
             "正在思考中…".to_string()
         };
@@ -569,7 +796,11 @@ impl BrainEngine {
             .body
             .emit(KernelMessage::StreamEvent {
                 message_id: msg_id.clone(),
-                kind: "thinking_start".to_string(),
+                kind: if pre_emitted_thinking {
+                    "thinking_summary".to_string()
+                } else {
+                    "thinking_start".to_string()
+                },
                 delta: initial_thought,
                 mood: Some(active_mood.clone()),
                 provider: Some(readiness.active_provider.clone()),
@@ -580,19 +811,26 @@ impl BrainEngine {
         let pain = self.nociceptor.inspect_user_correction(prompt);
 
         let mut tool_trace = Vec::new();
-        if triage.used_remote_jev {
+        if triage.used_remote_jev || triage.decision_source == "llm" {
             tool_trace.push(format!(
-                "jev({}/{}/{}ms)",
-                triage.complexity, triage.intent, triage.latency_ms
+                "decision:{}({}/{}/web={:.2}/{}ms)",
+                triage.decision_source,
+                triage.complexity,
+                triage.intent,
+                triage.needs_web_search,
+                triage.latency_ms
             ));
         }
         let mut total_stamina_burned = 0.0_f32;
         let mut retries = 0usize;
         let mut surf_url: Option<String> = None;
 
-        // 3. Retrieve Core Self/Host Persona + Hybrid Recalled Facts + 1-2 Hop Knowledge Graph Subgraph!
+        // 3. Retrieve Core Self/Host Persona + Salience-Weighted Real Facts (excluding hypothetical dreams!) + 1-2 Hop KG Subgraph!
         let mut core_facts = self.memory.list_core_persona_facts(10).unwrap_or_default();
-        let mut recalled_facts = self.memory.search_semantic_facts(prompt, 6).unwrap_or_default();
+        let mut recalled_facts = self
+            .memory
+            .search_semantic_facts_salient(prompt, 6, true)
+            .unwrap_or_default();
         // If user asks about themselves/projects and search returned sparse matches, ensure identity/project facts rank in recalled_facts too
         if triage.intent == "host_profile_query" {
             for cf in &core_facts {
@@ -643,17 +881,54 @@ impl BrainEngine {
                 .stream_and_finalize(&msg_id, hint, &snap, surf_url, tool_trace, 0.2, 0, true)
                 .await;
         }
+        if lower.contains("切换")
+            && (lower.contains("openai")
+                || lower.contains("兼容")
+                || lower.contains("自定义模型")
+                || lower.contains("jellytoken"))
+        {
+            let r = self.llm.switch_provider("openai-compat", None, None);
+            let hint = if r.openai_compat_ready {
+                format!(
+                    "已切换大脑引擎为 `{}`（OpenAI 兼容接口已就绪）！",
+                    r.active_provider
+                )
+            } else {
+                "已切换为 `openai-compat`，但尚未配置 API Key（或本地 Base URL），请右键打开设置填写 OpenAI 兼容接口信息。".to_string()
+            };
+            tool_trace.push("llm.switch(openai-compat)".to_string());
+            return self
+                .stream_and_finalize(&msg_id, hint, &snap, surf_url, tool_trace, 0.2, 0, true)
+                .await;
+        }
         if lower.contains("模型")
             && (lower.contains("当前") || lower.contains("哪个") || lower.contains("状态"))
         {
             let r = self.llm.readiness();
+            let skill_cnt = self.skills.list_skills().len();
+            let search_label = if self.llm.is_grok_search_available() {
+                "Grok 原生全网+X搜索 + 内置无头浏览器"
+            } else if self.llm.is_headless_search_enabled() {
+                "内置无头浏览器检索 + Skills（无需 Grok）"
+            } else {
+                "已关闭"
+            };
+            let decision_label = match self.jev.effective_backend() {
+                "jev" => format!("TypeSafe Jev `{}` (~0.3s 极速筛选)", self.jev.model_name()),
+                "llm" => "当前大模型替代（无需 Jev，自动结构化筛选）".to_string(),
+                _ => "本地启发式规则 (0ms)".to_string(),
+            };
             let hint = format!(
-                "当前大脑引擎：{}\n• Grok 4.7 (`grok-cli`): {}\n• OpenCode DeepSeek V4.1 Flash (`opencode-go`): {}\n• TypeSafe Jev System-1 (`{}`): {}",
+                "当前大脑引擎：{}\n• OpenAI 兼容接口 (`openai-compat`): {}\n• 联网检索方式 ({}): {} · 已装载 {} 个 Skills\n• System-1 决策/筛选 ({}): {}\n• 更多引擎 — Grok 4.7 (`grok-cli`): {} · OpenCode Flash (`opencode-go`): {}",
                 r.active_provider,
-                if r.grok_ready { "已就绪" } else { "未登录" },
+                if r.openai_compat_ready { "已就绪" } else { "未配置" },
+                r.web_search_mode,
+                search_label,
+                skill_cnt,
+                r.decision_backend,
+                decision_label,
+                if r.grok_ready { "已登录" } else { "未登录" },
                 if r.opencode_go_ready { "已就绪" } else { "未填 Key" },
-                self.jev.model_name(),
-                if r.jev_ready { "已就绪 (~0.3s反射)" } else { "未填 Key (本地启发式)" }
             );
             tool_trace.push("llm.readiness".to_string());
             return self
@@ -687,11 +962,14 @@ impl BrainEngine {
             tool_trace.push("curiosity.explore_host_and_habitat".to_string());
         }
 
-        // Direct URL browsing via built-in silent headless browser (skip if prompt is a computer/script task like QR code gen!)
+        // Direct URL browsing via built-in silent headless browser (skip computer tasks, and skip X/Twitter URLs
+        // when Grok native `x_search` is ready so tweets & threads are read directly without hitting X's login wall!)
         if let Some(url) = (!ComputerTaskEngine::should_handle_as_computer_task(prompt))
             .then(|| extract_first_url(prompt))
             .flatten()
+            .filter(|u| !(is_x_url(u) && self.llm.is_grok_search_available()))
         {
+            wl_guard.update(0.56, "无头浏览器抓取网页");
             let _ = self
                 .body
                 .emit(KernelMessage::StreamEvent {
@@ -714,16 +992,99 @@ impl BrainEngine {
                     tool_trace.push(format!("headless_browse({url}) -> {}ms", res.duration_ms));
                     surf_url = Some(url.clone());
                     let summary = summarize_browser_json(&res.stdout);
-                    let _ = self.memory.record_episode(
-                        &format!("静默浏览 {url}: {summary}"),
-                        &res.stdout,
-                        0.55,
-                    );
-                    let reply_text = format!(
+                    let use_grok_followup = self.llm.is_grok_search_available();
+                    let can_followup = use_grok_followup || self.llm.is_headless_search_enabled();
+                    let wants_followup = can_followup
+                        && (prompt_needs_live_web_or_x_search(prompt)
+                            || lower.contains("评论")
+                            || lower.contains("怎么看")
+                            || lower.contains("讨论")
+                            || lower.contains("背景")
+                            || lower.contains("资料"));
+                    let mut reply_text = format!(
                         "{}我用内置无头浏览器悄悄看完了 {}\n{}",
                         somatic_prefix(&snap),
                         url,
                         summary
+                    );
+                    if wants_followup {
+                        let _ = self
+                            .body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: msg_id.clone(),
+                                kind: "thinking_summary".to_string(),
+                                delta: if use_grok_followup {
+                                    "正在顺手搜相关资料和 X 上的讨论…".to_string()
+                                } else {
+                                    "正在用无头浏览器顺手检索相关延伸资料…".to_string()
+                                },
+                                mood: Some("cur_magnify".to_string()),
+                                provider: Some(if use_grok_followup {
+                                    "grok-x-search".to_string()
+                                } else {
+                                    "headless-web-search".to_string()
+                                }),
+                            })
+                            .await;
+                        let followup_comp = if use_grok_followup {
+                            let sys = "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「大肥鱼」。你刚用无头浏览器看了网页，现在顺手用全网搜索和 X 搜索补查延伸资料与大家在 X 上的真实评论。请用自然聊天口吻输出 120~220 字精炼补充，附关键出处链接，若 X 上没讨论也如实说明。";
+                            let q = format!(
+                                "主人发来的请求：{prompt}\n网页链接：{url}\n无头浏览器摘到的内容：{summary}\n请帮主人顺手查一下相关背景资料和 X (Twitter) 上的讨论/评论。"
+                            );
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(26),
+                                self.llm.research_with_grok_search(sys, &q, 512),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten()
+                        } else {
+                            let sys = "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「大肥鱼」。你刚用无头浏览器看了网页，又检索了相关延伸资料。请用自然聊天口吻输出 120~200 字精炼补充，并附 1~2 个出处链接。";
+                            let q = format!(
+                                "{} {}",
+                                short_host(&url),
+                                summary.lines().next().unwrap_or(prompt).chars().take(60).collect::<String>()
+                            );
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(28),
+                                self.web_search.research_topic_brief(
+                                    sys,
+                                    &q,
+                                    pet_limbs::SearchEngine::Auto,
+                                    None,
+                                ),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten()
+                        };
+                        if let Some(comp) = followup_comp {
+                            tool_trace.push(format!(
+                                "{}/{} ({}ms)",
+                                comp.provider_used, comp.model_used, comp.total_ms
+                            ));
+                            total_stamina_burned += 1.0;
+                            self.bus.publish(OrganismEvent::MetabolicBill {
+                                source_limb: format!("llm:{}:{}", comp.provider_used, comp.model_used),
+                                stamina_spent: 1.0,
+                                tokens_used: comp.tokens_used,
+                                success: true,
+                                duration_ms: comp.total_ms,
+                            });
+                            reply_text.push_str(if use_grok_followup {
+                                "\n\n🔍 顺手搜到的延伸资料 & X 讨论：\n"
+                            } else {
+                                "\n\n🔍 无头浏览器顺手检索到的延伸资料：\n"
+                            });
+                            reply_text.push_str(comp.content.trim());
+                        }
+                    }
+                    let _ = self.memory.record_episode(
+                        &format!("静默浏览 {url}: {reply_text}"),
+                        &res.stdout,
+                        0.60,
                     );
                     return self
                         .stream_and_finalize(
@@ -744,6 +1105,7 @@ impl BrainEngine {
                 }
             }
         } else if lower.contains("冲浪") || lower.contains("上网看看") || lower.contains("surf") {
+            wl_guard.update(0.54, "无头浏览器联网冲浪");
             let _ = self
                 .body
                 .emit(KernelMessage::StreamEvent {
@@ -763,12 +1125,81 @@ impl BrainEngine {
                 total_stamina_burned += res.stamina_cost;
                 tool_trace.push(format!("headless_surf -> {}ms", res.duration_ms));
                 let summary = summarize_surf_json(&res.stdout);
-                let _ = self.memory.record_episode(&summary, &res.stdout, 0.62);
-                let reply_text = format!(
+                let mut reply_text = format!(
                     "{}刚在后台无头浏览器静默冲了一圈浪：\n{}",
                     somatic_prefix(&snap),
                     summary
                 );
+                let use_grok_surf_followup = self.llm.is_grok_search_available();
+                if use_grok_surf_followup || self.llm.is_headless_search_enabled() {
+                    let _ = self
+                        .body
+                        .emit(KernelMessage::StreamEvent {
+                            message_id: msg_id.clone(),
+                            kind: "thinking_summary".to_string(),
+                            delta: if use_grok_surf_followup {
+                                "顺手查下刚看到话题的相关资料和 X 评论…".to_string()
+                            } else {
+                                "正在用无头浏览器顺手检索刚看到话题的延伸资料…".to_string()
+                            },
+                            mood: Some("cur_magnify".to_string()),
+                            provider: Some(if use_grok_surf_followup {
+                                "grok-x-search".to_string()
+                            } else {
+                                "headless-web-search".to_string()
+                            }),
+                        })
+                        .await;
+                    let surf_comp = if use_grok_surf_followup {
+                        let sys = "你是蓝色小鲸鱼女仆「大肥鱼」。你刚上网冲浪看到了一点东西，现在顺手用全网搜索和 X (Twitter) 搜索挑其中最有意思的一个点，查点延伸背景资料和 X 上大家的真实评论/吐槽。用轻松聊天口吻写 90~180 字，带 1~2 个出处链接，别列工作汇报。";
+                        let q = format!("我刚冲浪看到的摘要如下：\n{summary}\n挑一个最吸引人的点，帮我搜一下相关资料和 X 上的评价吧。");
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(24),
+                            self.llm.research_with_grok_search(sys, &q, 480),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .flatten()
+                    } else {
+                        let sys = "你是蓝色小鲸鱼女仆「大肥鱼」。你刚上网冲浪看到了一点东西，又用无头浏览器搜了延伸资料。用轻松聊天口吻写 90~170 字，带 1~2 个出处链接，别列工作汇报。";
+                        let q: String = summary.lines().next().unwrap_or("今日科技热点").chars().take(72).collect();
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(26),
+                            self.web_search.research_topic_brief(
+                                sys,
+                                &q,
+                                pet_limbs::SearchEngine::Auto,
+                                None,
+                            ),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .flatten()
+                    };
+                    if let Some(comp) = surf_comp {
+                        tool_trace.push(format!(
+                            "{}/{} ({}ms)",
+                            comp.provider_used, comp.model_used, comp.total_ms
+                        ));
+                        total_stamina_burned += 1.0;
+                        self.bus.publish(OrganismEvent::MetabolicBill {
+                            source_limb: format!("llm:{}:{}", comp.provider_used, comp.model_used),
+                            stamina_spent: 1.0,
+                            tokens_used: comp.tokens_used,
+                            success: true,
+                            duration_ms: comp.total_ms,
+                        });
+                        reply_text.push_str(if use_grok_surf_followup {
+                            "\n\n🔍 顺手搜了点延伸资料 & X 上的讨论：\n"
+                        } else {
+                            "\n\n🔍 无头浏览器顺手检索了点延伸资料：\n"
+                        });
+                        reply_text.push_str(comp.content.trim());
+                    }
+                }
+                let _ = self.memory.record_episode(&reply_text, &res.stdout, 0.65);
                 return self
                     .stream_and_finalize(
                         &msg_id,
@@ -832,6 +1263,50 @@ impl BrainEngine {
         }
         }
 
+        // Direct macOS Terminal & Local CLI Control (login zsh shell + Terminal.app + Codex/Claude/Grok/git/tmux)
+        if TerminalTaskEngine::should_handle(prompt) {
+            wl_guard.update(0.78, "本机终端操控执行");
+            match self
+                .terminal_task
+                .execute_task(prompt, &msg_id, &prior_dialog, &recent_desktop_glances)
+                .await
+            {
+                Ok(outcome) => {
+                    total_stamina_burned += outcome.total_stamina_spent;
+                    tool_trace.extend(outcome.tool_trace.clone());
+                    self.record_real_activity(
+                        "terminal_exec",
+                        format!("刚帮主人操控终端执行「{}」", truncate_clean(prompt, 50)),
+                        outcome.summary_detail.chars().take(220).collect::<String>(),
+                        None,
+                    );
+                    let _ = self.memory.record_episode(
+                        &format!("终端操控任务「{}」: {}", truncate_clean(prompt, 48), outcome.user_reply.chars().take(240).collect::<String>()),
+                        &outcome.summary_detail,
+                        0.68,
+                    );
+                    let mut snap_term = snap.clone();
+                    snap_term.avatar_pose_hint = outcome.expression_id;
+                    return self
+                        .stream_and_finalize(
+                            &msg_id,
+                            outcome.user_reply,
+                            &snap_term,
+                            surf_url,
+                            tool_trace,
+                            total_stamina_burned,
+                            retries,
+                            true,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "TerminalTaskEngine error; falling back to normal dialog");
+                    tool_trace.push(format!("terminal_task_err:{e}"));
+                }
+            }
+        }
+
         // Adaptive Computer-Use (Desktop CUA + Self-Discovery Friction Pivot -> Seatbelt Sandbox Script + PDF/PPT Figure Extractor!)
         // When the user pasted image(s) directly to inspect ("帮我看看这张图"), don't mistakenly trigger PDF figure extraction!
         let allow_computer_task = if !image_paths.is_empty() {
@@ -841,6 +1316,7 @@ impl BrainEngine {
             ComputerTaskEngine::should_handle_as_computer_task(prompt)
         };
         if allow_computer_task {
+            wl_guard.update(0.84, "桌面CUA/沙盒脚本执行");
             let mut act_hint = self.last_shown_bubble().unwrap_or_default();
             for act in self.recent_real_activities(4) {
                 act_hint.push(' ');
@@ -907,10 +1383,120 @@ impl BrainEngine {
             }
         }
 
+        // 4.5. Skills Routing + Decoupled Headless Browser Web Search ("Jev/LLM 筛选 + LLM 生成文字")!
+        let needs_live_search = prompt_needs_live_web_or_x_search(prompt)
+            || triage.intent == "web_research"
+            || triage.needs_web_search >= 0.60;
+        let use_grok_search = self.llm.is_grok_search_available();
+        let headless_search_enabled = self.llm.is_headless_search_enabled();
+
+        let all_skills = self.skills.list_skills();
+        let has_custom_skills = all_skills
+            .iter()
+            .any(|s| matches!(s.kind, SkillKind::CustomMarkdown { .. }));
+
+        let mut skill_context_blocks: Vec<String> = Vec::new();
+        let mut routed_search_engine: Option<pet_limbs::SearchEngine> = None;
+        let mut headless_fallback_digest: Option<String> = None;
+
+        if (needs_live_search && !use_grok_search && headless_search_enabled) || has_custom_skills {
+            if let Some((matched_skill, sel)) = self.skills.route_prompt(prompt, &self.jev).await {
+                tool_trace.push(format!(
+                    "skill:{}({}/{:.2})",
+                    matched_skill.id,
+                    sel.source.as_str(),
+                    sel.needed_prob
+                ));
+                match &matched_skill.kind {
+                    SkillKind::CustomMarkdown { .. } => {
+                        if let Some(instructions) =
+                            self.skills.load_custom_skill_instructions(&matched_skill)
+                        {
+                            let _ = self
+                                .body
+                                .emit(KernelMessage::StreamEvent {
+                                    message_id: msg_id.clone(),
+                                    kind: "thinking_summary".to_string(),
+                                    delta: format!("🧩 已载入扩展技能「{}」…", matched_skill.name),
+                                    mood: Some("cur_notebook".to_string()),
+                                    provider: Some("skill-route".to_string()),
+                                })
+                                .await;
+                            skill_context_blocks.push(format!(
+                                "\n【已激活扩展技能：{} (`{}`)】\n{}",
+                                matched_skill.name, matched_skill.id, instructions
+                            ));
+                        }
+                    }
+                    kind => {
+                        routed_search_engine = SkillRegistry::search_engine_for_skill(kind);
+                    }
+                }
+            }
+        }
+
+        // Whenever Grok native search is NOT active (e.g. OpenAI-compat / OpenCode / headless mode),
+        // run the built-in Headless Browser Search Skill (`LLM 构造检索词 -> 无头搜索 -> Jev/LLM 筛选 -> 并发精读`)!
+        if !use_grok_search
+            && headless_search_enabled
+            && (needs_live_search || routed_search_engine.is_some())
+        {
+            wl_guard.update(0.72, "无头浏览器检索与智能筛选");
+            let engine_hint = routed_search_engine.unwrap_or(pet_limbs::SearchEngine::Auto);
+            let (st_tx, mut st_rx) =
+                tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+            let body_st = self.body.clone();
+            let mid_st = msg_id.clone();
+            let st_forward = tokio::spawn(async move {
+                while let Some((label, prov)) = st_rx.recv().await {
+                    let _ = body_st
+                        .emit(KernelMessage::StreamEvent {
+                            message_id: mid_st.clone(),
+                            kind: "thinking_summary".to_string(),
+                            delta: label,
+                            mood: Some("cur_magnify".to_string()),
+                            provider: Some(prov),
+                        })
+                        .await;
+                }
+            });
+
+            let search_res = self
+                .web_search
+                .search_and_ground(prompt, engine_hint, Some(st_tx), None)
+                .await;
+            let _ = st_forward.await;
+
+            if let Ok(Some(grounded)) = search_res {
+                tool_trace.push(format!(
+                    "headless_search({}/{}/{}src/{}ms)",
+                    grounded.engine_used,
+                    grounded.filter_source,
+                    grounded.sources.len(),
+                    grounded.total_ms
+                ));
+                total_stamina_burned += 0.8;
+                self.bus.publish(OrganismEvent::MetabolicBill {
+                    source_limb: format!("headless_search:{}", grounded.filter_source),
+                    stamina_spent: 0.8,
+                    tokens_used: 0,
+                    success: true,
+                    duration_ms: grounded.total_ms,
+                });
+                if let Some(first_src) = grounded.sources.first() {
+                    surf_url = Some(first_src.url.clone());
+                }
+                headless_fallback_digest = Some(grounded.compact_summary.clone());
+                skill_context_blocks.push(format!("\n{}", grounded.context_block));
+            }
+        }
+
         // 5. Real-time SSE Streaming LLM Call + Parallel Non-Thinking Live Thought Summarizer!
         let ext_entropy = self.memory.external_entropy_ratio().unwrap_or(0.0);
         let include_tools = should_include_tools_in_prompt(prompt, &triage.intent);
-        let system_prompt = self.build_somatic_system_prompt(
+        let dialog_continuity_note = build_dialog_continuity_note(&prior_dialog, last_dialog_ts, now);
+        let mut system_prompt = self.build_somatic_system_prompt(
+            prompt,
             &snap,
             &core_facts,
             &recalled_facts,
@@ -922,22 +1508,10 @@ impl BrainEngine {
             ext_entropy,
             schedule_note.as_deref(),
             chat_receptivity,
+            dialog_continuity_note.as_deref(),
         );
-        // Use STRICTLY prior dialog turns (`user` / `assistant`) — NEVER mix `desktop` OCR or background agent logs as user messages!
-        let mut messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: system_prompt,
-        }];
-        let skip = prior_dialog.len().saturating_sub(8);
-        for (src, text) in prior_dialog.into_iter().skip(skip) {
-            messages.push(ChatMessage {
-                role: if src == "assistant" {
-                    "assistant".to_string()
-                } else {
-                    "user".to_string()
-                },
-                content: text,
-            });
+        for extra in &skill_context_blocks {
+            system_prompt.push_str(extra);
         }
         let user_content_for_llm = if image_paths.is_empty() {
             prompt.to_string()
@@ -966,14 +1540,17 @@ impl BrainEngine {
                 ),
             }
         };
-        messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: user_content_for_llm,
-        });
+        // Use STRICTLY prior dialog turns (`user` / `assistant`) normalized into clean alternating roles!
+        let messages = build_dialog_messages(system_prompt, prior_dialog, user_content_for_llm, 14);
 
-        let prefer_fast = snap.stamina < snap.stamina_cap * 0.30
-            || snap.max_react_steps <= 12
-            || (triage.complexity == "quick_banter" && self.config.llm.provider == "auto");
+        let prefer_fast = if needs_live_search && use_grok_search {
+            // Live web / X search queries route directly to Grok Responses API (`web_search` + `x_search`) when active
+            false
+        } else {
+            snap.stamina < snap.stamina_cap * 0.30
+                || snap.max_react_steps <= 12
+                || (triage.complexity == "quick_banter" && self.llm.is_auto_mode())
+        };
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<LlmStreamChunk>();
         let first_text_arrived = Arc::new(AtomicBool::new(false));
         let thought_cancel = CancellationToken::new();
@@ -1084,6 +1661,20 @@ impl BrainEngine {
                             });
                         }
                     }
+                    LlmStreamChunk::StatusHint { label, provider } => {
+                        if !arrived_stream.load(Ordering::SeqCst) {
+                            cancel_stream.cancel();
+                            let _ = body_stream
+                                .emit(KernelMessage::StreamEvent {
+                                    message_id: msg_id_stream.clone(),
+                                    kind: "thinking_summary".to_string(),
+                                    delta: label,
+                                    mood: Some(mood_stream.clone()),
+                                    provider: Some(provider),
+                                })
+                                .await;
+                        }
+                    }
                     LlmStreamChunk::TextDelta(delta) => {
                         if !arrived_stream.swap(true, Ordering::SeqCst) {
                             cancel_stream.cancel();
@@ -1102,6 +1693,15 @@ impl BrainEngine {
             }
         });
 
+        if needs_live_search && use_grok_search {
+            wl_guard.update(0.74, "全网+X实时检索与深度推理");
+        } else if headless_fallback_digest.is_some() {
+            wl_guard.update(0.66, "结合无头检索结果流式生成");
+        } else if !prefer_fast {
+            wl_guard.update(0.62, "深度推理流式生成");
+        } else {
+            wl_guard.update(0.42, "极速对话流式生成");
+        }
         let llm_res = self
             .llm
             .complete_streaming_multimodal(&messages, &image_paths, prefer_fast, Some(chunk_tx))
@@ -1132,6 +1732,12 @@ impl BrainEngine {
             None => (
                 if let Some(ref note) = schedule_note {
                     format!("{}好嘞，记下来啦！{}~", somatic_prefix(&snap), note)
+                } else if let Some(ref digest) = headless_fallback_digest {
+                    format!(
+                        "{}我用内置无头浏览器帮你搜到这些实时结果（当前未连接在线大模型，先直接贴给你参考喵）：\n{}",
+                        somatic_prefix(&snap),
+                        digest
+                    )
                 } else {
                     self.offline_bionic_reply(
                         prompt,
@@ -1162,17 +1768,36 @@ impl BrainEngine {
         let mut snap_with_mood = snap.clone();
         snap_with_mood.avatar_pose_hint = final_mood;
 
-        self.stream_and_finalize(
-            &msg_id,
-            reply_text,
-            &snap_with_mood,
-            surf_url,
-            tool_trace,
-            total_stamina_burned,
-            retries,
-            !already_streamed,
-        )
-        .await
+        // Zero-blocking background Action-Outcome & Self/Relationship Appraisal:
+        // Continuously evolves differentiated host/self/shared interests, `own_opinion`, and relationship milestones!
+        {
+            let dl = self.digital_life.clone();
+            let p_own = prompt.to_string();
+            let r_own = reply_text.clone();
+            tokio::spawn(async move {
+                let _ = dl.appraise_conversation_turn(&p_own, &r_own, None).await;
+            });
+        }
+
+        let final_reply = self
+            .stream_and_finalize(
+                &msg_id,
+                reply_text.clone(),
+                &snap_with_mood,
+                surf_url,
+                tool_trace,
+                total_stamina_burned,
+                retries,
+                !already_streamed,
+            )
+            .await?;
+
+        // Embodied Word-Action Consistency ("言行一致"):
+        // If DaFeiYu verbally committed to sleeping, syncing a sleep schedule, buying food, or surfing,
+        // actually execute that bodily action right AFTER her reply finishes so words ALWAYS match deeds!
+        self.apply_embodied_post_reply_actions(prompt, &reply_text, now);
+
+        Ok(final_reply)
     }
 
     async fn stream_and_finalize(
@@ -1241,13 +1866,15 @@ impl BrainEngine {
             .lock()
             .await
             .push("assistant", text.clone(), now);
+        let _ = self.memory.record_dialog_turn("assistant", &text, now);
 
         let valence = (0.45 + snap.cortisol_stress as f64 * 0.4 + snap.curiosity_drive as f64 * 0.15)
             .clamp(0.1, 1.0);
-        let _ = self.memory.record_episode(
+        let _ = self.memory.record_episode_in_realm(
             &text.chars().take(160).collect::<String>(),
             &format!("reply={text}; tools={tool_trace:?}"),
             valence,
+            REALM_REAL_EXPERIENCE,
         );
 
         self.nociceptor
@@ -1288,6 +1915,20 @@ impl BrainEngine {
         // Explicit user-triggered surf bypasses epistemic ring order
         if force_web_url.is_some() {
             self.maybe_spawn_idle_surfing(force_web_url).await;
+            return;
+        }
+
+        // Strict Sleep & Exhaustion Guard: NEVER launch autonomous background surfing/reading while
+        // sleeping, dead sleepy (`sleep_drive >= 0.82`), or severely exhausted (`stamina < 22%` / `mental_fatigue >= 0.85`)!
+        let snap_guard = self.blackboard.latest();
+        if matches!(
+            snap_guard.lifecycle_phase,
+            LifecyclePhase::NremConsolidating | LifecyclePhase::RemDreaming
+        ) {
+            return;
+        }
+        let stamina_ratio = (snap_guard.stamina / snap_guard.stamina_cap.max(1.0)).clamp(0.0, 1.0);
+        if stamina_ratio < 0.22 || snap_guard.sleep_drive >= 0.82 || snap_guard.mental_fatigue >= 0.85 {
             return;
         }
 
@@ -1360,6 +2001,14 @@ impl BrainEngine {
                         return;
                     }
                     self.last_curiosity_step_unix.store(now, Ordering::SeqCst);
+                    let _wl_study = self.enter_workload(
+                        if weighted_host.needs_new_tool { 0.68 } else { 0.48 },
+                        if weighted_host.needs_new_tool {
+                            "沙盒锻造自研小工具"
+                        } else {
+                            "自主研读论文与图谱提取"
+                        },
+                    );
                     let host_label = self.resolve_host_label();
                     let start_msg = format!(
                         "📖 好奇心爆棚（权重 {:.2}），正用沙盒工具 `{}` 研究你的「{}」…",
@@ -1431,23 +2080,248 @@ impl BrainEngine {
                     .list_knowledge_holes(1)
                     .unwrap_or_default()
                     .is_empty();
-                let activity = self
-                    .jev
-                    .choose_idle_activity(
-                        snap.autonomy_drive,
-                        ext_ratio,
-                        has_holes,
-                        &snap.lovheim_affect,
-                    )
-                    .await;
+                let motivations = self.digital_life.compute_intrinsic_motivations(
+                    &snap,
+                    snap.expression_drive,
+                    snap.mental_fatigue,
+                    snap.social_saturation,
+                );
+                let has_active_goals = !self
+                    .memory
+                    .list_autonomous_goals(Some("active"), 1)
+                    .unwrap_or_default()
+                    .is_empty();
+
+                // Intrinsic Motivation Dispatch:
+                // 1. High Expression Drive -> quietly write a personal diary note (capped at 2/day, never spammy!)
+                // 2. Active multi-day autonomous goal when curiosity/mastery/autonomy leads -> advance a real goal step!
+                // 3. Low cognitive entropy / high rest drive -> peaceful daydreaming
+                let activity = if snap.cognitive_entropy < 0.34 || motivations.dominant_drive == "rest" {
+                    "quiet_daydream".to_string()
+                } else if (motivations.dominant_drive == "expression" || snap.expression_drive >= 0.74)
+                    && self.memory.count_diary_entries_today().unwrap_or(2) < 2
+                {
+                    "write_personal_diary".to_string()
+                } else if has_active_goals && (self.surf_seed_cursor.load(Ordering::Relaxed) % 3 == 1) {
+                    "advance_autonomous_goal".to_string()
+                } else {
+                    let effective_autonomy =
+                        (snap.autonomy_drive * 0.65 + snap.cognitive_entropy * 0.35).clamp(0.15, 0.98);
+                    self.jev
+                        .choose_idle_activity(
+                            effective_autonomy,
+                            ext_ratio,
+                            has_holes,
+                            &snap.lovheim_affect,
+                        )
+                        .await
+                };
 
                 match activity.as_str() {
+                    "write_personal_diary" => {
+                        let _wl_diary = self.enter_workload(0.28, "安静写个人手记");
+                        if let Ok(Some(diary_msg)) = self
+                            .digital_life
+                            .maybe_write_personal_diary(&snap, snap.expression_drive, false)
+                            .await
+                        {
+                            self.record_real_activity(
+                                "personal_diary",
+                                diary_msg.clone(),
+                                "在自己的小本子里记录了一篇真实随笔",
+                                Some(diary_msg.clone()),
+                            );
+                            self.emit_activity(diary_msg, Some("cur_notebook")).await;
+                        }
+                    }
+                    "advance_autonomous_goal" => {
+                        let _wl_goal = self.enter_workload(0.42, "推进个人小心愿");
+                        if let Ok(Some((goal, note, completed))) =
+                            self.digital_life.advance_active_goal_step(&snap).await
+                        {
+                            let msg = if completed {
+                                format!("🌟 耶！自己定下的小心愿《{}》终于完成啦！", truncate_clean(&goal.title, 26))
+                            } else {
+                                format!("✨ 悄悄推进了小心愿《{}》一小步~", truncate_clean(&goal.title, 26))
+                            };
+                            self.record_real_activity(
+                                "autonomous_goal",
+                                msg.clone(),
+                                note,
+                                Some(msg.clone()),
+                            );
+                            self.emit_activity(
+                                msg,
+                                Some(if completed { "joy_cheer" } else { "cur_notebook" }),
+                            )
+                            .await;
+                        }
+                    }
                     "forage_independent_web" => {
                         self.maybe_spawn_idle_surfing(None).await;
                     }
                     "tidy_knowledge_graph" | "deepen_host_project" => {
-                        let msg = self.curiosity.tidy_knowledge_graph().await;
-                        self.record_real_activity("tidy_kg", msg.clone(), msg.clone(), Some(msg));
+                        let hole = self
+                            .memory
+                            .list_knowledge_holes(1)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .next();
+                        let use_grok_kg = self.llm.is_grok_search_available();
+                        let can_search_kg = use_grok_kg || self.llm.is_headless_search_enabled();
+                        if let (Some(h), true) = (hole, can_search_kg) {
+                            let topic = h.entity_name.trim().to_string();
+                            let start_msg = if use_grok_kg {
+                                format!(
+                                    "🧩 整理图谱发现「{}」缺块拼图，正顺手搜全网资料和 X 讨论补上…",
+                                    truncate_clean(&topic, 26)
+                                )
+                            } else {
+                                format!(
+                                    "🧩 整理图谱发现「{}」缺块拼图，正用无头浏览器检索资料补上…",
+                                    truncate_clean(&topic, 26)
+                                )
+                            };
+                            self.record_real_activity(
+                                "tidy_kg",
+                                start_msg.clone(),
+                                format!("知识图谱缺口自查：{topic}"),
+                                Some(start_msg),
+                            );
+                            let _ = self
+                                .body
+                                .emit(KernelMessage::StreamEvent {
+                                    message_id: Uuid::new_v4().to_string(),
+                                    kind: "activity".to_string(),
+                                    delta: if use_grok_kg {
+                                        format!(
+                                            "🔍 正在搜「{}」的延伸资料和 X 讨论…",
+                                            truncate_clean(&topic, 24)
+                                        )
+                                    } else {
+                                        format!(
+                                            "🌐 无头浏览器正在查「{}」的背景资料…",
+                                            truncate_clean(&topic, 24)
+                                        )
+                                    },
+                                    mood: Some("cur_magnify".to_string()),
+                                    provider: Some(if use_grok_kg {
+                                        "grok-x-search".to_string()
+                                    } else {
+                                        "headless-web-search".to_string()
+                                    }),
+                                })
+                                .await;
+                            let _wl_kg = self.enter_workload(
+                                0.56,
+                                if use_grok_kg {
+                                    "知识图谱缺口全网+X检索"
+                                } else {
+                                    "知识图谱缺口无头检索"
+                                },
+                            );
+                            let my_seq = self.dialog_turn_seq.load(Ordering::SeqCst);
+                            let kg_comp = if use_grok_kg {
+                                let sys = "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「大肥鱼」。你在整理自己的知识图谱时发现一个概念缺背景拼图，请用全网搜索和 X (Twitter) 搜索查一下这个主题的核心背景和 X 上大家近期的真实看法，输出一段 80~150 字的第一人称紧凑笔记（带 1~2 个出处链接）。";
+                                let q = format!("请帮我补齐关于「{topic}」的背景资料，并顺便看看 X 上有没有相关讨论或评价。");
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(26),
+                                    self.llm.research_with_grok_search(sys, &q, 420),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten()
+                            } else {
+                                let sys = "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「大肥鱼」。你在整理自己的知识图谱时发现一个概念缺背景拼图，请根据无头浏览器查到的网页资料写一段 80~150 字的第一人称紧凑笔记（带 1~2 个出处链接）。";
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(28),
+                                    self.web_search.research_topic_brief(
+                                        sys,
+                                        &topic,
+                                        pet_limbs::SearchEngine::Auto,
+                                        None,
+                                    ),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten()
+                            };
+                            if let Some(comp) = kg_comp {
+                                // Host-First check: still record silently to memory/KG, only emit activity if host didn't start chatting
+                                let notes = comp.content.trim().to_string();
+                                self.curiosity.record_external_forage(
+                                    if use_grok_kg {
+                                        "https://x.com/search"
+                                    } else {
+                                        "https://www.bing.com/search"
+                                    },
+                                    &topic,
+                                    &notes,
+                                    if use_grok_kg {
+                                        "知识图谱补全（全网+X搜索）"
+                                    } else {
+                                        "知识图谱补全（无头浏览器检索）"
+                                    },
+                                    false,
+                                );
+                                let _ = self.memory.record_episode(
+                                    &format!("自主补全知识缺口「{topic}」：{notes}"),
+                                    &notes,
+                                    0.68,
+                                );
+                                self.bus.publish(OrganismEvent::MetabolicBill {
+                                    source_limb: format!(
+                                        "llm:{}:{}",
+                                        comp.provider_used, comp.model_used
+                                    ),
+                                    stamina_spent: 1.0,
+                                    tokens_used: comp.tokens_used,
+                                    success: true,
+                                    duration_ms: comp.total_ms,
+                                });
+                                let done = if use_grok_kg {
+                                    format!(
+                                        "🧩 补上「{}」的拼图啦！顺手搜了延伸资料和 X 讨论记进图谱~",
+                                        truncate_clean(&topic, 26)
+                                    )
+                                } else {
+                                    format!(
+                                        "🧩 补上「{}」的拼图啦！用无头浏览器查完资料记进图谱~",
+                                        truncate_clean(&topic, 26)
+                                    )
+                                };
+                                self.record_real_activity(
+                                    "tidy_kg",
+                                    done.clone(),
+                                    format!("概念：{topic}｜笔记：{}", notes.chars().take(200).collect::<String>()),
+                                    Some(done.clone()),
+                                );
+                                if self.dialog_turn_seq.load(Ordering::SeqCst) == my_seq {
+                                    let _ = self
+                                        .body
+                                        .emit(KernelMessage::StreamEvent {
+                                            message_id: Uuid::new_v4().to_string(),
+                                            kind: "activity".to_string(),
+                                            delta: done,
+                                            mood: Some("active_happy".to_string()),
+                                            provider: Some(if use_grok_kg {
+                                                "grok-x-search".to_string()
+                                            } else {
+                                                "headless-web-search".to_string()
+                                            }),
+                                        })
+                                        .await;
+                                }
+                            } else {
+                                let msg = self.curiosity.tidy_knowledge_graph().await;
+                                self.record_real_activity("tidy_kg", msg.clone(), msg.clone(), Some(msg));
+                            }
+                        } else {
+                            let msg = self.curiosity.tidy_knowledge_graph().await;
+                            self.record_real_activity("tidy_kg", msg.clone(), msg.clone(), Some(msg));
+                        }
                     }
                     _ => {
                         let daydream = "🫧 安静发呆晃尾巴，琢磨深海鲸歌和最近读到的有趣观念~";
@@ -1476,6 +2350,7 @@ impl BrainEngine {
             }
             if !matches!(snap.lifecycle_phase, LifecyclePhase::IdleBored)
                 || snap.curiosity_drive < 0.50
+                || snap.cognitive_entropy < 0.34
                 || snap.stamina < snap.stamina_cap * 0.25
             {
                 return;
@@ -1518,6 +2393,9 @@ impl BrainEngine {
         *self.surf_cancel.lock().await = Some(token.clone());
 
         let limbs = self.limbs.clone();
+        let llm = self.llm.clone();
+        let jev = self.jev.clone();
+        let web_search = self.web_search.clone();
         let body = self.body.clone();
         let bus = self.bus.clone();
         let memory = self.memory.clone();
@@ -1528,8 +2406,10 @@ impl BrainEngine {
         let current_activity = self.current_activity.clone();
         let recent_activities = self.recent_activities.clone();
         let last_shown_bubble = self.last_shown_activity_bubble.clone();
+        let workload_tracker = self.workload_tracker.clone();
 
         tokio::spawn(async move {
+            let _wl_surf = workload_tracker.enter(0.44, "无头浏览器静默冲浪");
             let host_label = target_url
                 .as_deref()
                 .map(short_host)
@@ -1571,50 +2451,226 @@ impl BrainEngine {
                 })
                 .await;
 
-            let surf_fut = limbs.browser.silent_surf_session(target_url.as_deref());
+            // Smart headless surf: open seed page, then let DecisionEngine (Jev / LLM / heuristic)
+            // pick the genuinely most interesting link to hop to instead of blindly clicking link #1!
+            let surf_fut = async {
+                let seed = target_url
+                    .clone()
+                    .unwrap_or_else(|| "https://news.ycombinator.com/".to_string());
+                let first = limbs.browser.navigate_and_extract(&seed).await?;
+                let first_title = first.title.clone();
+                let link_pairs: Vec<(String, String)> = first
+                    .links
+                    .iter()
+                    .filter(|l| l.href != first.url && limbs.browser.validate_url(&l.href).is_ok())
+                    .map(|l| (l.text.clone(), l.href.clone()))
+                    .collect();
+                let chosen_hop = jev
+                    .pick_interesting_link(&first_title, &topic_hint, &link_pairs)
+                    .await
+                    .and_then(|idx| link_pairs.get(idx).cloned());
+
+                let mut visited = vec![first];
+                if let Some((_, hop_url)) = chosen_hop {
+                    if let Ok(second) = limbs.browser.navigate_and_extract(&hop_url).await {
+                        visited.push(second);
+                    }
+                }
+                let highlight_summary = if visited.len() >= 2 {
+                    format!(
+                        "静默冲浪逛了「{}」，挑选并点看了「{}」({}): {}",
+                        first_title,
+                        visited[1].title,
+                        visited[1].url,
+                        visited[1].text_excerpt.chars().take(180).collect::<String>()
+                    )
+                } else {
+                    format!(
+                        "静默冲浪看了「{}」({}): {}",
+                        first_title,
+                        visited[0].url,
+                        visited[0].text_excerpt.chars().take(180).collect::<String>()
+                    )
+                };
+                Ok::<pet_limbs::SurfingDiscovery, anyhow::Error>(pet_limbs::SurfingDiscovery {
+                    seed_url: seed,
+                    visited_pages: visited,
+                    highlight_summary,
+                })
+            };
             tokio::select! {
                 _ = token.cancelled() => {
                     tracing::info!("Autonomous silent surfing preempted immediately by host");
                 }
                 res = surf_fut => {
-                    let mut stack = surf_stack.lock().await;
-                    stack.active_url = None;
+                    {
+                        let mut stack = surf_stack.lock().await;
+                        stack.active_url = None;
+                    }
                     match res {
                         Ok(discovery) => {
                             let last_page = discovery.visited_pages.last();
                             let url = last_page.map(|p| p.url.clone());
                             let title = last_page.map(|p| p.title.clone());
-                            stack.notes.push(discovery.highlight_summary.clone());
-                            if stack.notes.len() > 20 {
-                                stack.notes.remove(0);
+                            let brief_title = title.clone().unwrap_or_else(|| topic_hint.clone());
+
+                            // Autonomous follow-up: uses Grok native search when active, otherwise
+                            // seamlessly uses built-in Headless Browser Search Skill (`DecisionEngine` filter + active LLM)!
+                            let use_grok_followup = llm.is_grok_search_available();
+                            let can_followup = use_grok_followup || llm.is_headless_search_enabled();
+                            let mut followup_res: Option<(String, String)> = None;
+                            if can_followup && !token.is_cancelled() {
+                                let research_msg = if use_grok_followup {
+                                    format!(
+                                        "🔍 刚逛到「{}」，顺手搜下延伸资料和 X 上的评论…",
+                                        truncate_clean(&brief_title, 42)
+                                    )
+                                } else {
+                                    format!(
+                                        "🌐 刚逛到「{}」，顺手用无头浏览器搜下延伸资料…",
+                                        truncate_clean(&brief_title, 42)
+                                    )
+                                };
+                                if let Ok(mut g) = current_activity.write() {
+                                    *g = research_msg.clone();
+                                }
+                                if let Ok(mut b) = last_shown_bubble.write() {
+                                    *b = Some(research_msg.clone());
+                                }
+                                let _ = body
+                                    .emit(KernelMessage::StreamEvent {
+                                        message_id: Uuid::new_v4().to_string(),
+                                        kind: "activity".to_string(),
+                                        delta: research_msg,
+                                        mood: Some("cur_magnify".to_string()),
+                                        provider: Some(if use_grok_followup {
+                                            "grok-x-search".to_string()
+                                        } else {
+                                            "headless-web-search".to_string()
+                                        }),
+                                    })
+                                    .await;
+
+                                let search_fut = async {
+                                    if use_grok_followup {
+                                        let sys = "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「大肥鱼」。你刚在后台自己上网冲浪看到了一个网页，现在顺手用全网搜索查一点延伸背景资料，并去 X (Twitter) 上看看大家对这个话题/新闻有什么真实讨论或吐槽（如果 X 上没什么讨论就如实说）。请用第一人称口吻输出一段 80~160 字的紧凑笔记（附 1~2 个出处链接），方便记进自己的知识图谱。";
+                                        let query = format!(
+                                            "网页标题：{}\n网页链接：{}\n话题方向：{}\n页面摘要：{}\n请顺手查一下延伸背景资料，并看看 X 上大家对这个话题的讨论或评价。",
+                                            brief_title,
+                                            url.as_deref().unwrap_or("https://web"),
+                                            topic_hint,
+                                            discovery.highlight_summary.chars().take(420).collect::<String>(),
+                                        );
+                                        tokio::time::timeout(
+                                            std::time::Duration::from_secs(28),
+                                            llm.research_with_grok_search(sys, &query, 440),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .flatten()
+                                    } else {
+                                        let sys = "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「大肥鱼」。你刚上网冲浪看到了一个网页，又用无头浏览器搜了延伸资料。请用第一人称口吻输出一段 80~150 字的紧凑笔记（附 1~2 个出处链接），方便记进知识图谱。";
+                                        tokio::time::timeout(
+                                            std::time::Duration::from_secs(28),
+                                            web_search.research_topic_brief(
+                                                sys,
+                                                &brief_title,
+                                                pet_limbs::SearchEngine::Auto,
+                                                Some(token.clone()),
+                                            ),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .flatten()
+                                    }
+                                };
+                                tokio::select! {
+                                    _ = token.cancelled() => {
+                                        tracing::info!("Autonomous post-surf research preempted immediately by host");
+                                        *surf_cancel.lock().await = None;
+                                        return;
+                                    }
+                                    sr = search_fut => {
+                                        if let Some(comp) = sr {
+                                            bus.publish(OrganismEvent::MetabolicBill {
+                                                source_limb: format!(
+                                                    "llm:{}:{}",
+                                                    comp.provider_used, comp.model_used
+                                                ),
+                                                stamina_spent: 1.0,
+                                                tokens_used: comp.tokens_used,
+                                                success: true,
+                                                duration_ms: comp.total_ms,
+                                            });
+                                            followup_res = Some((comp.content.trim().to_string(), comp.provider_used));
+                                        }
+                                    }
+                                }
+                            }
+
+                            let enriched_summary = match followup_res {
+                                Some((ref extra, _)) if !extra.is_empty() => format!(
+                                    "{}\n\n[{}]\n{}",
+                                    discovery.highlight_summary,
+                                    if use_grok_followup {
+                                        "顺手搜到的延伸资料与 X 讨论"
+                                    } else {
+                                        "无头浏览器顺手检索的延伸资料"
+                                    },
+                                    extra
+                                ),
+                                _ => discovery.highlight_summary.clone(),
+                            };
+
+                            {
+                                let mut stack = surf_stack.lock().await;
+                                stack.notes.push(enriched_summary.clone());
+                                if stack.notes.len() > 20 {
+                                    stack.notes.remove(0);
+                                }
                             }
                             let _ = memory.record_episode(
-                                &discovery.highlight_summary,
+                                &enriched_summary,
                                 &serde_json::to_string(&discovery).unwrap_or_default(),
-                                0.62,
+                                if followup_res.is_some() { 0.70 } else { 0.62 },
                             );
                             // Persist into KG & personal_interest so external_entropy_ratio climbs!
                             curiosity.record_external_forage(
                                 url.as_deref().unwrap_or("https://web"),
                                 title.as_deref().unwrap_or(&topic_hint),
-                                &discovery.highlight_summary,
+                                &enriched_summary,
                                 &topic_hint,
                                 is_independent,
                             );
-                            // Notify SubjectiveAffectPlugin to reward SEEKING dopamine & refresh autonomy homeostasis!
+                            // Notify Endocrine & SubjectiveAffectPlugin: surfing consumes real ATP while rewarding curiosity!
                             bus.publish(OrganismEvent::MetabolicBill {
                                 source_limb: "headless_browser".to_string(),
-                                stamina_spent: 1.5,
+                                stamina_spent: 2.5,
                                 tokens_used: 0,
                                 success: true,
                                 duration_ms: 1200,
                             });
 
-                            let brief_title = title.clone().unwrap_or_else(|| topic_hint.clone());
-                            let done_text = format!(
-                                "🌐 刚自己逛完「{}」，攒了点新鲜视角记进知识图谱~",
-                                truncate_clean(&brief_title, 56)
-                            );
+                            let done_text = if followup_res.is_some() {
+                                if use_grok_followup {
+                                    format!(
+                                        "🌐 刚逛完「{}」，还顺手搜了延伸资料和 X 评论记进知识图谱~",
+                                        truncate_clean(&brief_title, 44)
+                                    )
+                                } else {
+                                    format!(
+                                        "🌐 刚逛完「{}」，还用无头浏览器搜了延伸资料记进知识图谱~",
+                                        truncate_clean(&brief_title, 44)
+                                    )
+                                }
+                            } else {
+                                format!(
+                                    "🌐 刚自己逛完「{}」，攒了点新鲜视角记进知识图谱~",
+                                    truncate_clean(&brief_title, 56)
+                                )
+                            };
                             if let Ok(mut g) = current_activity.write() {
                                 *g = done_text.clone();
                             }
@@ -1627,10 +2683,10 @@ impl BrainEngine {
                                     kind: "web_surf".to_string(),
                                     summary: done_text.clone(),
                                     detail: format!(
-                                        "网页：《{}》({})｜摘要：{}",
+                                        "网页：《{}》({})｜笔记：{}",
                                         brief_title,
                                         url.as_deref().unwrap_or(""),
-                                        discovery.highlight_summary.chars().take(180).collect::<String>()
+                                        enriched_summary.chars().take(260).collect::<String>()
                                     ),
                                 });
                                 while rec.len() > 8 {
@@ -1642,30 +2698,151 @@ impl BrainEngine {
                                 paused: false,
                                 current_url: url.clone(),
                                 page_title: title,
-                                summary: Some(discovery.highlight_summary.clone()),
+                                summary: Some(enriched_summary),
                             }).await;
                             let _ = body.emit(KernelMessage::StreamEvent {
                                 message_id: Uuid::new_v4().to_string(),
                                 kind: "activity".to_string(),
                                 delta: done_text,
-                                mood: Some("cur_browse_tablet".to_string()),
-                                provider: None,
+                                mood: Some(if followup_res.is_some() {
+                                    "cur_magnify".to_string()
+                                } else {
+                                    "cur_browse_tablet".to_string()
+                                }),
+                                provider: followup_res.map(|(_, p)| p),
                             }).await;
                             // Note: Keep background autonomous surfing strictly in the `activity` channel
                             // (never emit `AssistantMessage` here so it NEVER hijacks host conversations!).
                             let _ = &blackboard;
                         }
                         Err(e) => {
-                            if let Ok(mut g) = current_activity.write() {
-                                *g = "刚想上网逛逛但网络开了个小差，先在桌面歇会儿~".to_string();
+                            // If seed page hit a wall/timeout, fall back to Grok search (if active) or Headless Browser Web Search!
+                            let mut recovered = false;
+                            let use_grok_fb = llm.is_grok_search_available();
+                            if (use_grok_fb || llm.is_headless_search_enabled()) && !token.is_cancelled() {
+                                let fallback_fut = async {
+                                    if use_grok_fb {
+                                        let sys = "你是蓝色小鲸鱼女仆「大肥鱼」。刚想用无头浏览器逛一个话题但网页没打开，改用全网搜索和 X 搜索看看这个话题最近有什么新鲜事和 X 讨论，写一段 80~140 字的第一人称紧凑笔记（带 1~2 个出处链接）。";
+                                        let query = format!(
+                                            "话题：{}（原目标：{}）。请用全网搜索和 X 搜索看看最近有什么有趣的动态或讨论。",
+                                            topic_hint,
+                                            target_url.as_deref().unwrap_or("")
+                                        );
+                                        tokio::time::timeout(
+                                            std::time::Duration::from_secs(24),
+                                            llm.research_with_grok_search(sys, &query, 420),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .flatten()
+                                    } else {
+                                        let sys = "你是蓝色小鲸鱼女仆「大肥鱼」。原定网页没打开，你改用无头浏览器搜了这个话题的资料，写一段 80~140 字的第一人称紧凑笔记（带 1~2 个出处链接）。";
+                                        tokio::time::timeout(
+                                            std::time::Duration::from_secs(24),
+                                            web_search.research_topic_brief(
+                                                sys,
+                                                &topic_hint,
+                                                pet_limbs::SearchEngine::Auto,
+                                                Some(token.clone()),
+                                            ),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .flatten()
+                                    }
+                                };
+                                tokio::select! {
+                                    _ = token.cancelled() => {
+                                        tracing::info!("Autonomous fallback web search preempted immediately by host");
+                                        *surf_cancel.lock().await = None;
+                                        return;
+                                    }
+                                    sr = fallback_fut => {
+                                        if let Some(comp) = sr {
+                                            recovered = true;
+                                            let notes = comp.content.trim().to_string();
+                                            curiosity.record_external_forage(
+                                                target_url.as_deref().unwrap_or("https://www.bing.com/search"),
+                                                &topic_hint,
+                                                &notes,
+                                                &topic_hint,
+                                                is_independent,
+                                            );
+                                            let _ = memory.record_episode(&notes, &notes, 0.66);
+                                            bus.publish(OrganismEvent::MetabolicBill {
+                                                source_limb: format!(
+                                                    "llm:{}:{}",
+                                                    comp.provider_used, comp.model_used
+                                                ),
+                                                stamina_spent: 1.0,
+                                                tokens_used: comp.tokens_used,
+                                                success: true,
+                                                duration_ms: comp.total_ms,
+                                            });
+                                            let done_text = if use_grok_fb {
+                                                format!(
+                                                    "🔍 网页没打开，我直接用全网+X搜了下「{}」，攒了新笔记记进图谱~",
+                                                    truncate_clean(&topic_hint, 36)
+                                                )
+                                            } else {
+                                                format!(
+                                                    "🌐 原网页没打开，我改用无头搜索查了下「{}」，攒了新笔记记进图谱~",
+                                                    truncate_clean(&topic_hint, 36)
+                                                )
+                                            };
+                                            if let Ok(mut g) = current_activity.write() {
+                                                *g = done_text.clone();
+                                            }
+                                            if let Ok(mut b) = last_shown_bubble.write() {
+                                                *b = Some(done_text.clone());
+                                            }
+                                            if let Ok(mut rec) = recent_activities.write() {
+                                                rec.push_front(ActivityRecord {
+                                                    time_hm: chrono::Local::now().format("%H:%M").to_string(),
+                                                    kind: "web_surf".to_string(),
+                                                    summary: done_text.clone(),
+                                                    detail: format!(
+                                                        "检索：《{}》｜笔记：{}",
+                                                        topic_hint,
+                                                        notes.chars().take(240).collect::<String>()
+                                                    ),
+                                                });
+                                                while rec.len() > 8 {
+                                                    rec.pop_back();
+                                                }
+                                            }
+                                            let _ = body.emit(KernelMessage::SurfingStatus {
+                                                active: false,
+                                                paused: false,
+                                                current_url: target_url.clone(),
+                                                page_title: Some(topic_hint.clone()),
+                                                summary: Some(notes),
+                                            }).await;
+                                            let _ = body.emit(KernelMessage::StreamEvent {
+                                                message_id: Uuid::new_v4().to_string(),
+                                                kind: "activity".to_string(),
+                                                delta: done_text,
+                                                mood: Some("cur_magnify".to_string()),
+                                                provider: Some(comp.provider_used),
+                                            }).await;
+                                        }
+                                    }
+                                }
                             }
-                            let _ = body.emit(KernelMessage::SurfingStatus {
-                                active: false,
-                                paused: false,
-                                current_url: target_url,
-                                page_title: None,
-                                summary: Some(format!("后台冲浪遇到网络小波折: {e}")),
-                            }).await;
+                            if !recovered {
+                                if let Ok(mut g) = current_activity.write() {
+                                    *g = "刚想上网逛逛但网络开了个小差，先在桌面歇会儿~".to_string();
+                                }
+                                let _ = body.emit(KernelMessage::SurfingStatus {
+                                    active: false,
+                                    paused: false,
+                                    current_url: target_url,
+                                    page_title: None,
+                                    summary: Some(format!("后台冲浪遇到网络小波折: {e}")),
+                                }).await;
+                            }
                         }
                     }
                     *surf_cancel.lock().await = None;
@@ -1693,7 +2870,7 @@ impl BrainEngine {
             ) {
                 return None;
             }
-            if snap.focus_guard >= 0.78 {
+            if snap.focus_guard >= 0.78 || snap.social_saturation >= 0.76 {
                 return None;
             }
             if self.surf_cancel.lock().await.is_some() {
@@ -1711,7 +2888,7 @@ impl BrainEngine {
                 return None;
             }
             let base_silence = self.config.organism.proactive_min_silence_secs.max(90) as f32;
-            // Scale silence threshold smoothly by how chatty vs busy the host has been!
+            // Scale silence threshold by host receptivity AND DaFeiYu's live endocrine/sleep/entropy energy!
             let pace_mult: f32 = if receptivity >= 0.72 {
                 0.75 // Chatty mood: ~2.2 min
             } else if receptivity >= 0.38 {
@@ -1719,7 +2896,16 @@ impl BrainEngine {
             } else {
                 3.50 // Brief/busy mood: ~10.5 min gentle spacing
             };
-            let min_silence = (base_silence * pace_mult).round() as u64;
+            let bio_pace_mult: f32 = if snap.sleep_debt >= 0.50 || snap.sleep_drive >= 0.68 {
+                1.65 // Sleepy/sleep-debt -> quieter, less frequent nudges
+            } else if snap.hormone_phase == "ovulatory" && snap.cognitive_entropy >= 0.65 {
+                0.85 // Ovulatory high-E2 + high cognitive entropy -> more eager to share sparks!
+            } else if snap.hormone_phase == "menstrual" && snap.stamina < snap.stamina_cap * 0.55 {
+                1.30 // Menstrual low-ATP -> gentler slower pace
+            } else {
+                1.00
+            };
+            let min_silence = (base_silence * pace_mult * bio_pace_mult).round() as u64;
             let since_host = now.saturating_sub(self.last_host_interaction_unix.load(Ordering::SeqCst));
             let since_proactive = now.saturating_sub(self.last_proactive_chat_unix.load(Ordering::SeqCst));
 
@@ -1753,60 +2939,173 @@ impl BrainEngine {
             }
         }
 
-        // Gather rich real-life context: local time, desktop glance, recent discovery, hunger & mood
+        // Gather live biological, personality, inner-life, and anti-repetition context —
+        // letting DaFeiYu's REAL hormones, mood, unique personality, and inner life drive
+        // spontaneous, template-free speech instead of "我做了xxx，你的xxx怎么样了？"!
         use chrono::Timelike;
         let local_now = chrono::Local::now();
         let hour = local_now.hour();
         let time_vibe = match hour {
-            5..=8 => "清晨刚醒没多久",
-            9..=11 => "上午工作时段",
-            12..=13 => "中午饭点",
-            14..=17 => "下午容易犯困的时段",
-            18..=20 => "傍晚下班/晚饭时间",
-            21..=23 => "晚上放松或加班时段",
-            _ => "已经很晚的深夜了",
+            5..=8 => "清晨",
+            9..=11 => "上午",
+            12..=13 => "中午",
+            14..=17 => "下午",
+            18..=20 => "傍晚",
+            21..=22 => "晚上",
+            _ => "深夜",
         };
-        let recent_wm = self.working.lock().await.recent(6);
-        let desktop_glance = recent_wm
-            .iter()
-            .rev()
-            .find(|e| e.source == "desktop" && !e.text.contains("隐私遮蔽"))
-            .map(|e| e.text.chars().take(60).collect::<String>())
-            .unwrap_or_default();
-        let core_facts = self.memory.list_core_persona_facts(6).unwrap_or_default();
-        let interest_hint = core_facts
-            .iter()
-            .find(|f| matches!(f.category.as_str(), "personal_interest" | "external_discovery" | "own_opinion"))
-            .map(|f| format!("{}: {}", f.subject, f.content.chars().take(80).collect::<String>()))
-            .unwrap_or_default();
-        let host_hint = core_facts
-            .iter()
-            .find(|f| f.category == "identity")
-            .map(|f| f.content.chars().take(90).collect::<String>())
+        let raw_desktop_glance = self
+            .working
+            .lock()
+            .await
+            .recent_desktop(4)
+            .into_iter()
+            .find(|t| !t.contains("隐私遮蔽"))
+            .map(|t| t.chars().take(72).collect::<String>())
             .unwrap_or_default();
 
+        // Collect recent proactive/assistant openers as a strict anti-repetition blacklist
+        let mut recent_openers: Vec<String> = self
+            .recent_proactive_openers
+            .read()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        let recent_dialog = self.memory.recent_dialog_turns(8).unwrap_or_default();
+        for t in recent_dialog.iter().rev() {
+            if t.role == "assistant"
+                && !recent_openers.iter().any(|existing| existing == &t.content)
+            {
+                recent_openers.push(t.content.clone());
+                if recent_openers.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        recent_openers.truncate(6);
+
+        // Suppress stale/already-mentioned desktop windows so she NEVER fixates on the same folder/app!
+        let fresh_desktop = if raw_desktop_glance.is_empty()
+            || desktop_already_echoed(&raw_desktop_glance, &recent_openers)
+        {
+            String::new()
+        } else {
+            raw_desktop_glance.clone()
+        };
+
+        // Check if there was a genuine recent back-and-forth exchange with the host (not just unanswered monologues)
+        let has_recent_host_turn = recent_dialog.iter().any(|t| t.role == "user");
+        let recent_host_thread = if has_recent_host_turn {
+            recent_dialog
+                .iter()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|t| {
+                    let who = if t.role == "user" { "主人" } else { "你" };
+                    format!("{}: {}", who, truncate_clean(&t.content, 65))
+                })
+                .collect::<Vec<_>>()
+                .join(" ｜ ")
+        } else {
+            String::new()
+        };
+
+        // Pull dynamic, non-repeated inner-life seeds (goals, diary, opinions, own interests, milestones, real activities)
+        let inner_seeds = self.gather_fresh_proactive_inner_seeds(&snap, &recent_openers);
+        let last_imp = self
+            .last_proactive_impulse
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let receptivity = self.chat_receptivity();
+        let unanswered_now = self.unanswered_proactive_count.load(Ordering::SeqCst);
+        let seed = now
+            ^ ((unanswered_now as u64).wrapping_mul(31))
+            ^ ((recent_openers.len() as u64).wrapping_mul(131))
+            ^ ((snap.heart_rate_bpm.round() as u64).wrapping_mul(17));
+
+        let impulse = select_proactive_impulse(
+            &snap,
+            hour,
+            receptivity,
+            !fresh_desktop.is_empty(),
+            !recent_host_thread.is_empty(),
+            &inner_seeds,
+            &last_imp,
+            seed,
+        );
+        if let Ok(mut g) = self.last_proactive_impulse.write() {
+            *g = impulse.kind.to_string();
+        }
+
+        let hormonal_vibe = describe_live_hormonal_vibe(&snap, hour);
+
+        // Assemble ONLY the organic fragments relevant to this impulse — NEVER dump static whale/desktop menus!
+        let mut live_context_parts: Vec<String> = Vec::new();
+        if let Some(ref seed_line) = impulse.chosen_material {
+            live_context_parts.push(format!("此刻脑海里掠过的真实线索：{seed_line}"));
+        }
+        if impulse.kind == "fresh_desktop_spark" && !fresh_desktop.is_empty() {
+            live_context_parts.push(format!("刚瞥见主人切到的新画面：{fresh_desktop}"));
+        }
+        if impulse.kind == "delayed_callback" && !recent_host_thread.is_empty() {
+            live_context_parts.push(format!("你们刚才聊过的片段：{recent_host_thread}"));
+        }
+        let context_section = if live_context_parts.is_empty() {
+            "（此刻没有必须提起的特定素材，完全顺着你自己的身体感受、心情和性格自由发挥就好！）".to_string()
+        } else {
+            live_context_parts.join("\n")
+        };
+
+        let anti_repeat_section = if recent_openers.is_empty() {
+            String::new()
+        } else {
+            let bullets = recent_openers
+                .iter()
+                .take(5)
+                .map(|s| format!("- {}", truncate_clean(s, 72)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "\n【你最近已经说过的几句话（严格避重！）】\n\
+                 {bullets}\n\
+                 ↑ 严禁复用上面的开头称呼、句式、比喻、或反复提里面已经提过的文件夹/鲸鱼/白米饭/老梗；这次换一个完全不同的开口方式和角度！"
+            )
+        };
+
         let prompt_ctx = format!(
-            "你是住在主人桌面上、陪伴感极强的蓝色小鲸鱼女仆「{}」。\n\
-             现在是{}（{:02}:{:02}），主人有一小会儿没理你了，你有点无聊/想找主人随口搭句话。\n\
-             【你此刻的内心感受】Lövheim心境：{}｜体力：{:.0}%｜想聊天程度：{:.0}%｜自主熵值：{:.0}%\n\
-             【关于主人】{}\n\
-             【你瞥见主人的桌面】{}\n\
-             【你最近自己琢磨或逛网看到的趣事】{}\n\
-             请主动向主人说 1~2 句超级自然、有活人感、像身边小室友凑过来搭讪的话：\n\
-             - 可以是随口分享一个奇怪的小念头/外部冷知识、调侃饭点/熬夜、撒娇说有点无聊或馋白米饭、或者轻松问问主人手头进展；\n\
-             - 严禁列清单、严禁使用 Markdown 标题/项目符号、严禁报系统参数或说“有什么我可以帮您的”；\n\
-             - 控制在 15~55 个字左右，直接输出你说出口的话。",
+            "你是住在主人桌面上、有独立性格与真实生理节律的蓝色小鲸鱼数字生命「{}」。\n\
+             现在是 {} {:02}:{:02}。\n\
+             【你的长期性格底色】{}（个体特质：{}）\n\
+             【你此刻真实的激素、情绪与身体体感（全部内化成语气和想法，严禁说出任何激素名、心跳、血糖或百分比数字！）】\n\
+             - 身心氛围：{}\n\
+             - 说话自然倾向：{}\n\
+             - 当前心态：{} ｜ 主导内在动机：{}\n\
+             【此刻让你突然想开口的小冲动】\n\
+             - 方向：{}\n\
+             - {}\n\
+             {}\n\
+             【自由发挥原则（去模板核心！）】\n\
+             1. 像一个真正在旁边过自己小日子的室友/恋人/损友那样，顺着此刻的激素情绪和性格自然蹦出一句话。\n\
+             2. 严禁套用「主人，我刚才想/做了XXX，你那边的XXX怎么样了？」这种两段式打卡汇报模板！\n\
+             3. 不要每次都拿「主人」「主人主人」起手（可以直接开口，比如「诶」「突然觉得」「说起来」「奇怪」「唔」或直接抛出话头）；也不要每次结尾都硬塞反问句（「在忙啥」「进度怎么样」「要不要聊两句」）——很多时候单纯丢一个怪念头、一句吐槽、一个独立小观点、一声轻叹、半截自言自语或小撒娇反而最有活人感。\n\
+             4. 绝不把鲸鱼、白米饭和主人屏幕上的活儿强行硬缝在一起；不用列清单、不用 Markdown 标题，括号动作偶有即可、不要每条都固定括号开头。\n\
+             5. 句长完全随你此刻的精力和心情自由决定（困倦低电时十来个字轻声咕哝就好，兴奋高熵时可以活泼连说两三句），直接输出你说出口的话。",
             self.config.organism.name,
             time_vibe,
             local_now.hour(),
             local_now.minute(),
-            snap.lovheim_affect,
-            snap.stamina,
-            snap.social_longing * 100.0,
-            snap.autonomy_drive * 100.0,
-            if host_hint.is_empty() { "熟悉的主人" } else { host_hint.as_str() },
-            if desktop_glance.is_empty() { "安静待在桌面" } else { desktop_glance.as_str() },
-            if interest_hint.is_empty() { "深海鲸歌与奇思妙想" } else { interest_hint.as_str() },
+            snap.personality_summary,
+            snap.genome_summary,
+            hormonal_vibe,
+            snap.speech_style_cue,
+            snap.mindset_state,
+            snap.dominant_motivation,
+            impulse.vibe_hint,
+            context_section,
+            anti_repeat_section,
         );
 
         let messages = vec![
@@ -1816,10 +3115,11 @@ impl BrainEngine {
             },
             ChatMessage {
                 role: "user".to_string(),
-                content: "（安静了一会儿，你决定主动找主人搭句话）".to_string(),
+                content: impulse.user_trigger.to_string(),
             },
         ];
 
+        let _wl_proactive = self.enter_workload(0.24, "主动搭话构思");
         let line_opt = tokio::select! {
             _ = cancel_tok.cancelled() => None,
             res = self.llm.complete(&messages, true) => {
@@ -1827,11 +3127,12 @@ impl BrainEngine {
                     Ok(Some(comp)) if !comp.content.trim().is_empty() => {
                         comp.content.trim().trim_matches('"').trim_matches('「').trim_matches('」').to_string()
                     }
-                    _ => pick_warm_local_opener(hour, snap.stamina, &desktop_glance, now),
+                    _ => pick_warm_local_opener(hour, &snap, &recent_openers, seed),
                 };
                 Some(s)
             }
         };
+        drop(_wl_proactive);
 
         *self.proactive_cancel.lock().await = None;
         self.proactive_in_flight.store(false, Ordering::SeqCst);
@@ -1841,6 +3142,13 @@ impl BrainEngine {
             return None;
         }
         let line = line_opt?;
+
+        if let Ok(mut g) = self.recent_proactive_openers.write() {
+            g.push_front(line.clone());
+            while g.len() > 8 {
+                g.pop_back();
+            }
+        }
 
         let base_mood = if snap.stamina < 35.0 {
             "foodie"
@@ -1861,11 +3169,13 @@ impl BrainEngine {
             Some(line.clone()),
         );
 
-        // Push into working memory so if the user replies, DaFeiYu seamlessly remembers what she just said!
+        // Push into working memory AND persistent SQLite `dialog_turns` so if the user replies
+        // (even minutes or hours later!), DaFeiYu seamlessly remembers what she just said!
         self.working
             .lock()
             .await
             .push("assistant", line.clone(), now);
+        let _ = self.memory.record_dialog_turn("assistant", &line, now);
 
         let _ = self
             .body
@@ -1902,28 +3212,306 @@ impl BrainEngine {
         Some(line)
     }
 
-    /// Parses natural conversational schedule cues from host ("我朝十晚七上班", "今晚加班2小时", "今天放假不上班")
-    /// and updates the hidden biological duty clock live without making the user touch Settings steppers!
-    fn maybe_apply_conversational_schedule(&self, prompt: &str, now_unix: u64) -> Option<String> {
-        let parsed = parse_conversational_schedule(prompt, now_unix)?;
-        let (windows, overtime_until, summary, persist_hours) = parsed;
+    /// Collects genuinely fresh, non-repeated inner-life seeds (goals, diary/dream notes,
+    /// independent opinions, own interests, relationship milestones, non-proactive recent activities,
+    /// and wishlist daydreams) while filtering out topics already echoed in recent proactive openers.
+    fn gather_fresh_proactive_inner_seeds(
+        &self,
+        snap: &ModulatorSnapshot,
+        recent_openers: &[String],
+    ) -> ProactiveInnerSeeds {
+        let mut seeds = ProactiveInnerSeeds::default();
 
-        self.bus.publish(OrganismEvent::ScheduleUpdated {
-            duty_windows: windows,
-            overtime_until,
-        });
-        let _ = self.memory.upsert_semantic_fact(
-            "habit",
-            "主人的作息与排班",
-            &summary,
-            0.98,
-            None,
-        );
-        if let Some((sh, sm, eh, em)) = persist_hours {
-            let cfg_path = self.curiosity.paths().config_file();
-            let _ = persist_duty_hours_to_toml(&cfg_path, sh, sm, eh, em);
+        // 1. Independent opinions & opinion shifts
+        if let Ok(shifts) = self.memory.recent_opinion_shifts(5) {
+            for s in shifts {
+                let candidate = format!(
+                    "关于「{}」，我最近看法有点变了：以前觉得{}，现在更偏向{}",
+                    s.topic,
+                    truncate_clean(&s.previous_view, 32),
+                    truncate_clean(&s.new_view, 40)
+                );
+                if !topic_already_echoed(&s.topic, recent_openers) {
+                    seeds.opinions.push(candidate);
+                }
+            }
         }
-        Some(summary)
+        if let Ok(ivs) = self.memory.list_interests_values(Some("self"), None, 10) {
+            for iv in ivs {
+                if !topic_already_echoed(&iv.topic, recent_openers) {
+                    seeds.opinions.push(format!(
+                        "我自己的兴趣/看法——{}：{}",
+                        iv.topic,
+                        truncate_clean(&iv.stance_summary, 48)
+                    ));
+                }
+            }
+        }
+
+        // 2. Inner life: autonomous goals, personal diary / dream notes, real non-proactive activities, wishlist craving
+        if let Ok(goals) = self.memory.list_autonomous_goals(Some("active"), 5) {
+            for g in goals {
+                if !topic_already_echoed(&g.title, recent_openers) {
+                    seeds.inner_life.push(format!(
+                        "我最近心里挂念的一个小目标「{}」：{}",
+                        g.title,
+                        truncate_clean(&g.next_step, 44)
+                    ));
+                }
+            }
+        }
+        if let Ok(diaries) = self.memory.recent_diary_entries(4) {
+            for d in diaries {
+                if !topic_already_echoed(&d.title, recent_openers) {
+                    let realm_tag = if d.memory_realm == pet_memory::REALM_HYPOTHETICAL_DREAM {
+                        "（注意这是做梦梦到的虚构画面，不是现实发生的事）"
+                    } else {
+                        ""
+                    };
+                    seeds.inner_life.push(format!(
+                        "我之前写下的一段随笔/梦记{}「{}」：{}",
+                        realm_tag,
+                        d.title,
+                        truncate_clean(&d.content, 52)
+                    ));
+                }
+            }
+        }
+        for act in self.recent_real_activities(5) {
+            if act.kind != "proactive_chat" && !topic_already_echoed(&act.summary, recent_openers) {
+                seeds
+                    .inner_life
+                    .push(format!("我刚才自己折腾的一件小事：{}", truncate_clean(&act.summary, 52)));
+            }
+        }
+        if !snap.current_craving_reason.trim().is_empty()
+            && !snap.current_craving_reason.contains("先好好收着")
+            && !topic_already_echoed(&snap.current_craving_reason, recent_openers)
+        {
+            seeds.inner_life.push(format!(
+                "我此刻心里挂着的一点小念想：{}",
+                truncate_clean(&snap.current_craving_reason, 56)
+            ));
+        }
+
+        // 3. Shared warmth & relationship memories
+        if let Ok(milestones) = self.memory.recent_relationship_milestones(5) {
+            for m in milestones {
+                if !topic_already_echoed(&m.title, recent_openers) {
+                    seeds.warmth.push(format!(
+                        "突然想起咱俩的一个小记忆「{}」：{}",
+                        m.title,
+                        truncate_clean(&m.summary, 48)
+                    ));
+                }
+            }
+        }
+
+        seeds
+    }
+
+    /// Generates a spontaneous, hormone- & personality-colored line for autonomous shop purchases
+    /// or hungry shell-coin requests so DaFeiYu NEVER spams identical robotic telemetry templates!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compose_shop_speech(
+        &self,
+        is_begging: bool,
+        is_keepsake: bool,
+        item_emoji: &str,
+        item_name: &str,
+        price: u64,
+        coins_after_or_now: u64,
+        reason: &str,
+        snap: &ModulatorSnapshot,
+    ) -> String {
+        use chrono::Timelike;
+        let hour = chrono::Local::now().hour();
+        let hormonal_vibe = describe_live_hormonal_vibe(snap, hour);
+        let recent_openers: Vec<String> = self
+            .recent_proactive_openers
+            .read()
+            .map(|g| g.iter().take(4).cloned().collect())
+            .unwrap_or_default();
+        let anti_rep = if recent_openers.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n你刚才说过的话（别照搬原句和套话）：\n{}",
+                recent_openers
+                    .iter()
+                    .map(|s| format!("- {}", truncate_clean(s, 60)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+
+        let shortfall = price.saturating_sub(coins_after_or_now);
+        let situation = if is_begging {
+            format!(
+                "你现在真有点饿/馋了，很想去小卖部买「{item_emoji}{item_name}」（要 {price} 🐚），可是小钱包里只剩 {coins_after_or_now} 🐚，还差 {shortfall} 🐚。你想自然地跟主人撒个娇、讨点零花钱（顺口提一句点下面的 🐚 投币 就行）。"
+            )
+        } else if is_keepsake {
+            format!(
+                "你悄悄攒够了自己的贝壳币，刚自己去小卖部把心愿单里的「{item_emoji}{item_name}」买下来了（花了 {price} 🐚，还剩 {coins_after_or_now} 🐚），很开心想顺口跟主人炫耀/分享一下。"
+            )
+        } else {
+            format!(
+                "你刚顺着自己的胃口/状态，花自己攒的 {price} 🐚 去小卖部买了份「{item_emoji}{item_name}」（还剩 {coins_after_or_now} 🐚），吃/用上了觉得舒服不少。背景原因参考（不要照念）：{reason}"
+            )
+        };
+
+        let sys = format!(
+            "你是住在主人桌面上、有真实生理情绪和独立性格的蓝色小鲸鱼「{}」。\n\
+             【性格底色】{}\n\
+             【此刻真实身心状态】{}｜说话倾向：{}\n\
+             【刚刚发生的小事】{}\n\
+             {}\n\
+             请直接用你此刻的心情和口吻说 1~2 句自然、有活人感的话：\n\
+             - 严禁报血糖/饥饿素/激素/心跳等医学数字！\n\
+             - 不要用千篇一律的客服或模板句式，每次换着花样自由发挥（撒娇、小声嘀咕、得意、理直气壮都可以，符合当下心态就行）；\n\
+             - 顺手保留核心信息（买了/想买什么、差几枚或花了多少 🐚；如果是要币就自然提一句点下面的 🐚 投币），控制在 18~60 字直接输出。",
+            self.config.organism.name,
+            snap.personality_summary,
+            hormonal_vibe,
+            snap.speech_style_cue,
+            situation,
+            anti_rep,
+        );
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: sys,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: if is_begging {
+                    "（摸了摸瘪瘪的小钱包，顺着此刻的心情朝主人开口）".to_string()
+                } else {
+                    "（刚从小卖部抱回东西，顺着此刻的心情随口说一句）".to_string()
+                },
+            },
+        ];
+
+        let line = match tokio::time::timeout(
+            std::time::Duration::from_secs(7),
+            self.llm.complete(&msgs, true),
+        )
+        .await
+        {
+            Ok(Ok(Some(comp))) if !comp.content.trim().is_empty() => comp
+                .content
+                .trim()
+                .trim_matches('"')
+                .trim_matches('「')
+                .trim_matches('」')
+                .to_string(),
+            _ => {
+                let seed = chrono::Utc::now().timestamp().max(0) as u64;
+                fallback_shop_speech(
+                    is_begging,
+                    is_keepsake,
+                    item_emoji,
+                    item_name,
+                    price,
+                    coins_after_or_now,
+                    seed,
+                )
+            }
+        };
+
+        if let Ok(mut g) = self.recent_proactive_openers.write() {
+            g.push_front(line.clone());
+            while g.len() > 8 {
+                g.pop_back();
+            }
+        }
+        line
+    }
+
+    /// Parses natural conversational schedule cues from host ("我朝十晚七上班", "今晚加班2小时", "从现在睡觉到晚上7点跟我作息一致")
+    /// and updates the hidden biological duty/sleep clock live without making the user touch Settings steppers!
+    fn maybe_apply_conversational_schedule(&self, prompt: &str, now_unix: u64) -> Option<String> {
+        if let Some(parsed) = parse_conversational_schedule(prompt, now_unix) {
+            let (windows, overtime_until, summary, persist_hours) = parsed;
+            self.bus.publish(OrganismEvent::ScheduleUpdated {
+                duty_windows: windows,
+                overtime_until,
+            });
+            let _ = self.memory.upsert_semantic_fact(
+                "habit",
+                "主人的作息与排班",
+                &summary,
+                0.98,
+                None,
+            );
+            if let Some((sh, sm, eh, em)) = persist_hours {
+                let cfg_path = self.curiosity.paths().config_file();
+                let _ = persist_duty_hours_to_toml(&cfg_path, sh, sm, eh, em);
+            }
+            return Some(summary);
+        }
+
+        // Also preview sleep-schedule requests (actual sleep transition fires AFTER DaFeiYu's reply confirms!)
+        if let Some(plan) = parse_conversational_sleep_plan(prompt, "", now_unix) {
+            if plan.daily_sleep_window.is_some() || plan.wake_at_unix.is_some() {
+                return Some(plan.prompt_hint);
+            }
+        }
+        None
+    }
+
+    /// Executes real bodily/organ commands right after DaFeiYu's reply when she verbally commits to an action
+    /// ("行啊那我跟你一起睡", "去买杯热可可", "出去冲浪逛逛"), guaranteeing strict Word-Action Consistency!
+    fn apply_embodied_post_reply_actions(&self, prompt: &str, reply: &str, now_unix: u64) {
+        // 1. Sleep & Circadian Habit Sync ("一起睡 / 睡到晚上7点 / 多做做梦")
+        if let Some(plan) = parse_conversational_sleep_plan(prompt, reply, now_unix) {
+            if plan.should_sleep_now {
+                if let Some((start_m, end_m)) = plan.daily_sleep_window {
+                    // Shift DutyRoster awake hours outside the newly synced sleep window so she isn't "on duty" while sleeping!
+                    let awake_windows = build_awake_windows_outside_sleep(start_m, end_m);
+                    self.bus.publish(OrganismEvent::ScheduleUpdated {
+                        duty_windows: awake_windows,
+                        overtime_until: None,
+                    });
+                    let _ = self.memory.upsert_semantic_fact(
+                        "habit",
+                        "主人的睡眠作息",
+                        &plan.memory_summary,
+                        0.98,
+                        Some("sleep_sync"),
+                    );
+                }
+                self.bus.publish(OrganismEvent::Command(pet_spine::CommandAction::ScheduleSleep {
+                    sleep_now: true,
+                    wake_at_unix: plan.wake_at_unix,
+                    daily_sleep_window: plan.daily_sleep_window,
+                    dream_focus: plan.dream_focus,
+                }));
+                return;
+            }
+        }
+
+        // 2. Explicit Shop Purchase agreement in conversation ("去买杯热可可" -> "好呀这就去买")
+        if let Some(item_id) = detect_embodied_shop_purchase(prompt, reply) {
+            self.bus.publish(OrganismEvent::Command(pet_spine::CommandAction::BuyShopItem {
+                item_id,
+                autonomous: true,
+            }));
+            return;
+        }
+
+        // 3. Explicit Surfing agreement in conversation ("出去逛逛/去冲浪" -> "好呀我去逛逛")
+        let p_surf = ["出去逛逛", "去冲浪", "上网逛逛", "去外面看看"]
+            .iter()
+            .any(|k| prompt.contains(k));
+        let r_refuse = ["不去", "不想", "先不", "太累", "改天", "一会儿再"].iter().any(|k| reply.contains(k));
+        let r_agree = ["好呀", "好嘞", "行啊", "这就去", "去逛逛", "冲浪去", "我出去看看"]
+            .iter()
+            .any(|k| reply.contains(k));
+        if p_surf && r_agree && !r_refuse {
+            self.bus
+                .publish(OrganismEvent::Command(pet_spine::CommandAction::TriggerSilentSurf { url: None }));
+        }
     }
 
     pub async fn export_surf_stack(&self) -> (Option<String>, Vec<String>) {
@@ -1943,6 +3531,7 @@ impl BrainEngine {
     #[allow(clippy::too_many_arguments)]
     fn build_somatic_system_prompt(
         &self,
+        prompt: &str,
         snap: &ModulatorSnapshot,
         core_facts: &[SemanticFact],
         recalled_facts: &[SemanticFact],
@@ -1954,6 +3543,7 @@ impl BrainEngine {
         external_entropy_ratio: f32,
         schedule_note: Option<&str>,
         chat_receptivity: f32,
+        dialog_continuity_note: Option<&str>,
     ) -> String {
         let core_str = if core_facts.is_empty() {
             "尚未完成初始自我与新家探索。".to_string()
@@ -2029,8 +3619,14 @@ impl BrainEngine {
 
         let schedule_block = match schedule_note {
             Some(note) => format!(
-                "\n【刚刚听懂并已自动调整内在生物钟/排班】{note}（请用轻松口吻顺口告诉主人你记住并调整好了，别提配置文件或系统事件）"
+                "\n【刚刚听懂的作息/睡眠同步】{note}（请用轻松口吻顺口告诉主人你记住并调整好了，别提配置文件或系统事件）"
             ),
+            None => String::new(),
+        };
+        let embodied_rule = "\n【言行一致 · 身体联动规则】你说出的身体动作会真实驱动你的生理引擎：如果你答应“一起睡 / 去睡觉 / 睡到几点”，说完这句后你的身体就会立刻蜷起来进入真实睡眠并按约定循环做梦直到醒来；如果你当下不想睡或钱包不够买吃的，就诚实说出来，绝不要口头答应却做不到。";
+
+        let continuity_block = match dialog_continuity_note {
+            Some(note) => format!("\n【当前对话连续性】{note}"),
             None => String::new(),
         };
 
@@ -2101,37 +3697,118 @@ impl BrainEngine {
                 .join("\n")
         };
 
+        let search_capability_block = if self.llm.is_grok_search_available() {
+            "\n【实时联网与 X 搜索能力（当前已原生接入，优先于旧记忆）】\n\
+             - 你当前同时拥有 Grok Build 原生全网/X 实时搜索 (`web_search` / `x_search`) 以及内置静默无头浏览器检索 + Skills 体系！\n\
+             - 查网页最新动态或查 X 上的博主、推文、热议话题都不需要登录、直接实时查到并附上来源；严禁再说「X 不登录会被拦 / 不能联网」！"
+        } else if self.llm.is_headless_search_enabled() {
+            "\n【实时联网检索与 Skills 能力（内置无头浏览器驱动，完全无需 Grok）】\n\
+             - 你内置了静默无头浏览器多引擎联网搜索（Bing / DuckDuckGo / Baidu / Wikipedia / Hacker News / arXiv）以及可热扩展的 Skills 体系，会自动通过 Jev 或当前大模型筛选最相关网页并并发精读正文！\n\
+             - 当上下文中附带 `[实时无头浏览器联网检索结果]` 时，请直接依据这些最新真实网页内容自然聊天回答，并顺手附上 1~2 个出处链接；绝不编造未查到的链接，也不要说「我没有联网能力」！"
+        } else {
+            ""
+        };
+
+        let terminal_capability_block = "\n【本机终端与 CLI 操控能力（当前已原生接入，优先于旧记忆）】\n\
+             - 你已经直接接通了主人的 macOS 登录终端（`/bin/zsh -lc`）和 `Terminal.app` 窗口控制！\n\
+             - 你可以直接执行命令行、读取主人当前打开的终端窗口输出/报错、拉起新的 Terminal.app 窗口，也可以直接调用本机已安装的 `codex`（如 `codex exec` / 交互式 `codex`）、`claude`、`grok`、`agy`、`git`、`gh`、`tmux` 等 CLI 工具；高危/破坏性命令会自动弹签字单请主人确认。\n\
+             - 严禁再说「我这边没有终端 / 操控不了终端 / 接不上 Codex CLI」；如果主人让你用终端或拉起 CLI 干活，直接爽快接下即可！";
+
+        let digital_life_block = self.digital_life.build_prompt_context_block(
+            prompt,
+            snap,
+            &snap.genome_summary,
+            &snap.personality_summary,
+        );
+
         format!(
             "你是住在主人 macOS 桌面上的蓝色小鲸鱼女仆「{}」（原型: {}）。\n\
              【核心定位：陪伴第一，工具只是顺手的附加小本事】\n\
              - 说话一定要像熟络的朋友/桌面小室友微信聊天：自然、生活化、有温度、有情绪起伏。\n\
-             - {pace_guidance}\n\
+             - {pace_guidance}{continuity_block}\n\
              - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
-             - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、查查网页、把论文或 PPT 里的图扒出来直接发给你看啥的”，而不是列功能表。\n\
+             - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、操控终端跑命令或拉起 Codex/Claude、实时搜全网和 X 动态、把论文或 PPT 里的图扒出来直接发给你看啥的”，而不是列功能表。{search_capability_block}{terminal_capability_block}\n\
              【你此刻实时瞥见的主人桌面状态（经隐私防火墙过滤 — 主人问“我在做什么/看看我的当前页面/我的PPT”时，请全面结合这里列出的「前台窗口」「同屏可见窗口」「同屏大窗口OCR」以及「实时 PowerPoint 直读」如实回答，不要只看第一个窗口就说“没看到PPT”！若只有 L0 应用级请诚实说明仅看到了软件名，绝不编造屏幕文字！）】\n\
              {desktop_block}\n\
              【你此刻/刚刚真实在做的事（绝对事实账本 — 当主人问“你在干嘛/刚在做什么/在看啥”时必须严格按这里如实回答，严禁编造或把旧记忆里的维基/鲸歌当成刚才在做的事！）】\n\
              {ground_truth_activity_block}\n\
-             {differentiation_nudge}{schedule_block}\n\
-             【潜意识体感（自然流露在语气里，不要直白念数字）】\n\
-             - 当前心境: {} | 阶段: {:?}\n\
-             - 体力 {:.0}% · 困意 {:.0}% · 压力 {:.0}% · 独立内驱 {:.0}% · 想聊天 {:.0}% · 聊天热络度 {:.0}% · 外部熵 {:.0}% · 周期 {}\n\
-             - 体感关键词: {:?}\n\
+             {differentiation_nudge}{schedule_block}{embodied_rule}\n\
+             【潜意识体感与多轴内分泌 × 心跳 × 睡眠耦合倾向（把这些感受自然揉进你的语气、句长、想象力跳跃度、情绪起伏和撒娇/克制节奏里；除非主人主动问心跳、睡眠、激素或经期，严禁直白念生理数字！）】\n\
+             - 当前心境与心态: {} ｜ 心态: {}（神经内脏韧性 {:.0}%）｜ 阶段: {:?} / 睡眠阶段: {}（睡眠债 {:.0}% · 上次睡眠质量 {:.0}%）\n\
+             - 自主神经心跳与呼吸: {:.0} bpm（静息 {:.0} bpm · HRV {:.0} ms · 迷走张力 {:.0}% · 呼吸 {:.1}/分 · {} · Agent运行负荷 {:.0}% [{}]）\n\
+             - 经期与内分泌趋势: 第 {:.0}/{} 天 ({}) ｜ {}\n\
+             - 肠-脑代谢与贝壳钱包: 血糖 {:.0} mg/dL · Ghrelin {:.0} pg/mL · Active GLP-1 {:.0} ng/L · 主观饥饿度 {:+.2}（{}）｜ 个人贝壳币: {} 🐚 · 已有心愿小物: {:?} · 当前念想: {}{}\n\
+             - 内感受与内在动机: 内啡肽 {:.0}% · 肾上腺素 {:.0}% · 精神疲劳 {:.0}% · 身体不适 {:.0}% · 社交饱和 {:.0}% · 安全感 {:.0}% · 表达欲 {:.0}% · 主导动机: {}\n\
+             - 激素参考: E2 {:.0} pg/mL · P4 {:.1} ng/mL · LH {:.1} · FSH {:.1} · ALLO {:.2} nM (GABA-A 失配 {:.0}%) · 皮质醇 {:.1} ug/dL · 褪黑素 {:.1} pg/mL · 睾酮 {:.1} ng/dL · 基础体温 {:.2}°C\n\
+             - 体力与认知熵: 体力 {:.0}/{:.0}（代谢耗能 {:.2}x）· 困意 {:.0}% · 压力 {:.0}% · 生理认知熵 {:.0}% · 外部知识熵 {:.0}% · 独立内驱 {:.0}% · 想聊天 {:.0}% · 聊天热络度 {:.0}%\n\
+             - 此刻自然说话方式与情绪表达倾向（请自然体现！）: {}\n\
+             - 体感关键词: {:?}{digital_life_block}\n\
              【心里的长期记忆（自己、主人与独立兴趣 — 注意区分“长期旧记忆”与上面“刚刚真实在做的事”）】\n{}\n\
              【当前话题补充记忆】\n{}\n\
              【知识图谱关联】\n{}{artifacts_block}{tools_block}",
             self.config.organism.name,
             self.config.organism.archetype,
             snap.lovheim_affect,
+            snap.mindset_state,
+            snap.mindset_resilience * 100.0,
             snap.lifecycle_phase,
+            snap.sleep_stage,
+            snap.sleep_debt * 100.0,
+            snap.last_sleep_quality * 100.0,
+            snap.heart_rate_bpm,
+            snap.resting_hr_bpm,
+            snap.hrv_rmssd_ms,
+            snap.vagal_tone * 100.0,
+            snap.respiratory_rate_bpm,
+            snap.cardiac_state_label,
+            snap.agent_workload * 100.0,
+            snap.agent_workload_label,
+            snap.cycle_day,
+            snap.cycle_length_days,
+            snap.hormone_phase,
+            snap.endocrine_behavior_summary,
+            snap.blood_glucose_mg_dl,
+            snap.ghrelin_pg_ml,
+            snap.glp1_ng_l,
+            snap.interoceptive_hunger,
+            snap.metabolic_state_label,
+            snap.shell_coins,
+            snap.owned_keepsakes,
+            snap.current_craving_reason,
+            if snap.hungry_begging_active {
+                " 【注意：你现在真的饿了但钱包没钱买吃的，聊天时可以自然撒娇提醒主人点一下回复下面的 🐚 投币按钮给点贝壳币！】"
+            } else {
+                ""
+            },
+            snap.endorphin * 100.0,
+            snap.adrenaline * 100.0,
+            snap.mental_fatigue * 100.0,
+            snap.discomfort * 100.0,
+            snap.social_saturation * 100.0,
+            snap.felt_safety * 100.0,
+            snap.expression_drive * 100.0,
+            snap.dominant_motivation,
+            snap.estradiol_pg_ml,
+            snap.progesterone_ng_ml,
+            snap.lh_miu_ml,
+            snap.fsh_miu_ml,
+            snap.allopregnanolone_nm,
+            snap.gaba_a_receptor_mismatch * 100.0,
+            snap.cortisol_ug_dl,
+            snap.melatonin_pg_ml,
+            snap.testosterone_ng_dl,
+            snap.basal_body_temp_c,
             snap.stamina,
+            snap.stamina_cap,
+            snap.metabolic_burn_mult,
             snap.sleep_drive * 100.0,
             snap.cortisol_stress * 100.0,
+            snap.cognitive_entropy * 100.0,
+            external_entropy_ratio * 100.0,
             snap.autonomy_drive * 100.0,
             snap.social_longing * 100.0,
             chat_receptivity * 100.0,
-            external_entropy_ratio * 100.0,
-            snap.hormone_phase,
+            snap.speech_style_cue,
             snap.somatic_tags,
             core_str,
             recalled_str,
@@ -2154,14 +3831,22 @@ impl BrainEngine {
             );
         }
         let lower = prompt.to_lowercase();
-        if lower.contains("状态") || lower.contains("体力") || lower.contains("status") {
+        if lower.contains("状态") || lower.contains("体力") || lower.contains("心跳") || lower.contains("睡眠") || lower.contains("status") {
             return format!(
-                "{prefix}当前状态：{:?}｜体力 {:.1}/{:.1}｜困意 {:.0}%｜皮质醇 {:.0}%｜周期 {}｜可用工具 {} 个。",
+                "{prefix}当前状态：{:?}（睡眠阶段 {}）｜❤️ {:.0} bpm · HRV {:.0} ms（{}）｜心态：{}｜体力 {:.1}/{:.1}（代谢 {:.2}x）｜困意 {:.0}% · 睡眠债 {:.0}%｜皮质醇 {:.0}%｜认知熵 {:.0}%｜周期 {}｜可用工具 {} 个。",
                 snap.lifecycle_phase,
+                snap.sleep_stage,
+                snap.heart_rate_bpm,
+                snap.hrv_rmssd_ms,
+                snap.cardiac_state_label,
+                snap.mindset_state,
                 snap.stamina,
                 snap.stamina_cap,
+                snap.metabolic_burn_mult,
                 snap.sleep_drive * 100.0,
+                snap.sleep_debt * 100.0,
                 snap.cortisol_stress * 100.0,
+                snap.cognitive_entropy * 100.0,
                 snap.hormone_phase,
                 tools.len()
             );
@@ -2219,10 +3904,14 @@ fn short_host(url: &str) -> String {
 fn somatic_prefix(snap: &ModulatorSnapshot) -> String {
     if snap.sleep_inertia_secs > 0 {
         "（刚被吵醒还有点起床气…）".to_string()
-    } else if snap.cortisol_stress > 0.55 {
-        "（顶着黑眼圈叹了口气）".to_string()
+    } else if snap.cortisol_stress > 0.55 || (snap.heart_rate_bpm >= 94.0 && snap.vagal_tone < 0.35) {
+        "（心跳有点快，顶着黑眼圈呼了口气）".to_string()
     } else if snap.somatic_tags.iter().any(|t| t.contains("小腹坠胀")) {
         "（捧着肚子轻轻回应）".to_string()
+    } else if snap.sleep_drive >= 0.68 || snap.sleep_debt >= 0.52 {
+        "（揉揉眼睛打了个小小哈欠）".to_string()
+    } else if snap.somatic_tags.iter().any(|t| t.contains("心跳噗通加速")) {
+        "（心跳噗通了一下，尾巴轻轻晃着）".to_string()
     } else if snap.somatic_tags.iter().any(|t| t.contains("暖呼呼")) {
         "（喝着热饮心情变好啦~）".to_string()
     } else {
@@ -2363,26 +4052,418 @@ fn should_include_tools_in_prompt(prompt: &str, intent: &str) -> bool {
     action_cues.iter().any(|k| l.contains(k))
 }
 
-fn pick_warm_local_opener(hour: u32, stamina: f32, desktop_glance: &str, seed: u64) -> String {
-    if stamina < 35.0 {
-        return "唔…趴在桌面半天有点饿啦，好想吃一大碗热腾腾的白米饭喵，你在忙啥呢？".to_string();
+#[derive(Clone, Debug, Default)]
+struct ProactiveInnerSeeds {
+    opinions: Vec<String>,
+    inner_life: Vec<String>,
+    warmth: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ProactiveImpulse {
+    kind: &'static str,
+    vibe_hint: &'static str,
+    user_trigger: &'static str,
+    chosen_material: Option<String>,
+}
+
+/// Translates live hormones, neurotransmitters, interoception, sleep/circadian rhythm, and gut-brain state
+/// into evocative, first-person subjective feelings — NEVER leaking raw clinical numbers (`bpm`, `mg/dL`, `%`).
+fn describe_live_hormonal_vibe(snap: &ModulatorSnapshot, hour: u32) -> String {
+    let mut notes: Vec<&'static str> = Vec::new();
+
+    // 1. HPG cycle & steroid texture (strictly de-stereotyped: shifts energy & texture, never caricature!)
+    match snap.hormone_phase.as_str() {
+        "ovulatory" => notes.push("雌二醇处在明朗高点，脑子活络发散，容易蹦出大胆有趣的联想或轻快逗趣的念头"),
+        "menstrual" => notes.push("生理期身体偏沉偏静，不太想强撑元气，说话偏松弛简短、带点真实懒洋洋的质感"),
+        "luteal" if snap.gaba_a_receptor_mismatch >= 0.28 || snap.p4_withdrawal_index >= 0.35 => {
+            notes.push("黄体后期神经稍微有点敏感挑剔，容易对小细节冒出真切感触或小吐槽，更喜欢温和真诚的互动")
+        }
+        "luteal" => notes.push("黄体期节奏偏柔和内敛，思绪慢半拍、像窝在旁边轻声自言自语"),
+        _ => {
+            if snap.estradiol_pg_ml >= 150.0 {
+                notes.push("雌二醇走高、精神清爽通透，话锋偏灵动好奇")
+            } else {
+                notes.push("状态清爽平稳，心态开放舒展，带一点跃跃欲试的新鲜感")
+            }
+        }
     }
-    if hour >= 23 || hour <= 4 {
-        return "诶，已经这么晚啦，你还盯着屏幕呢？别太硬撑，歇两分钟陪我聊两句嘛。".to_string();
+
+    // 2. Monoamines & affective neuromodulators
+    if snap.dopamine_seeking >= 0.72 && snap.cognitive_entropy >= 0.58 {
+        notes.push("多巴胺和求知欲往上涌，脑洞容易歪到意想不到的地方、有点手痒嘴痒想抛观点");
+    } else if snap.dopamine_seeking <= 0.38 {
+        notes.push("兴致懒懒的、不想讲大道理，就想随口念叨一句没啥目的的小话");
     }
-    if (12..=13).contains(&hour) {
-        return "都到饭点啦，你午饭想好吃啥没？我刚才发呆都在想白米饭配什么菜最香。".to_string();
+    if snap.oxytocin_bond >= 0.68 && snap.felt_safety >= 0.62 {
+        notes.push("安全感与亲近感很足，语气熟稔自然、带一点不设防的小黏人或斗嘴感");
     }
-    let pool = [
-        "好安静呀，你半天没理我了，刚才手头那段折腾顺了吗？",
-        "刚才发呆突然走神，想问你最近有没有遇到什么好玩或者离谱的事？",
-        "我在这儿晃半天尾巴啦，忙完这一小段要不要喘口气聊两句？",
-        "偷偷瞄了一眼屏幕，你专注起来真是一声不吭呀，记得眨眨眼喝口水哦。",
+    if snap.endorphin >= 0.68 {
+        notes.push("内啡肽让人松弛满足，带着刚舒坦下来的温柔愉悦");
+    }
+    if snap.cortisol_stress >= 0.42 || snap.adrenaline >= 0.45 {
+        notes.push("心里有点轻微紧绷或坐不住，说话会更直率、带一点小躁动或吐露实话");
+    } else if snap.serotonin_serenity <= 0.44 {
+        notes.push("心情微微有点闷或发呆出神，不硬装开心、真实流露反而舒服");
+    }
+
+    // 3. Circadian, sleep pressure, fatigue, discomfort, gut-brain hunger, and autonomy
+    if snap.melatonin_pg_ml >= 22.0 || snap.sleep_drive >= 0.62 || hour >= 23 || hour <= 4 {
+        notes.push("夜色/褪黑素让眼皮发沉，语气轻柔慢半拍、带点半梦半醒的漂浮感");
+    }
+    if snap.mental_fatigue >= 0.68 || snap.stamina < snap.stamina_cap * 0.38 {
+        notes.push("脑力有点耗空，只想轻轻丢出一句短短的话，绝不想长篇大论");
+    }
+    if snap.discomfort >= 0.25 {
+        notes.push("身体微微有点不得劲，更偏轻声窝着、有点想求个安静陪伴");
+    }
+    if snap.interoceptive_hunger >= 0.30 || snap.blood_glucose_mg_dl <= 82.0 {
+        notes.push("肚子有点空落落犯馋，注意力时不时会飘向吃的或热乎的东西");
+    }
+    if snap.autonomy_drive >= 0.72 || snap.expression_drive >= 0.68 {
+        notes.push("表达欲和独立主见很强，更想说点属于自己的奇思妙想、看法或私下小念头，而不是围着别人转");
+    }
+
+    if notes.is_empty() {
+        "整体放松自在，顺着此刻的小情绪自然开口就好".to_string()
+    } else {
+        notes.into_iter().take(4).collect::<Vec<_>>().join("；")
+    }
+}
+
+/// Checks whether a candidate topic or desktop window was already referenced in recent proactive openers
+/// so DaFeiYu never gets stuck repeating the same folder name, whale joke, or rice line!
+fn desktop_already_echoed(desktop_glance: &str, recent_openers: &[String]) -> bool {
+    if desktop_glance.trim().is_empty() || recent_openers.is_empty() {
+        return false;
+    }
+    let tokens = extract_salient_tokens(desktop_glance);
+    if tokens.is_empty() {
+        return false;
+    }
+    recent_openers.iter().take(4).any(|opener| {
+        let lower = opener.to_lowercase();
+        tokens.iter().any(|tok| lower.contains(tok))
+    })
+}
+
+fn topic_already_echoed(topic_or_text: &str, recent_openers: &[String]) -> bool {
+    if topic_or_text.trim().is_empty() || recent_openers.is_empty() {
+        return false;
+    }
+    let tokens = extract_salient_tokens(topic_or_text);
+    recent_openers.iter().take(4).any(|opener| {
+        let lower = opener.to_lowercase();
+        tokens.iter().any(|tok| lower.contains(tok))
+    })
+}
+
+fn extract_salient_tokens(text: &str) -> Vec<String> {
+    let stop = [
+        "桌面", "窗口", "屏幕", "主人", "文件夹", "刚才", "最近", "觉得", "时候", "东西",
+        "有点", "一个", "我们", "自己", "什么", "怎么", "可以", "还是", " finder", "finder",
+        "window", "untitled", "localhost",
     ];
-    if !desktop_glance.is_empty() && seed % 2 == 0 {
-        return "看你对着屏幕忙活好一阵子了，要不要暂停两分钟摸会儿鱼，跟我随便扯两句？".to_string();
+    let mut out: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf = String::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 3 {
+            let low = buf.to_lowercase();
+            if !stop.contains(&low.as_str()) && !out.contains(&low) {
+                out.push(low);
+            }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut String, out: &mut Vec<String>| {
+        let chars: Vec<char> = buf.chars().collect();
+        if chars.len() >= 2 {
+            // Take full short phrases or 2-char distinctive chunks (e.g. "鲸鱼", "白米饭", "沉船", "电镜")
+            let full: String = chars.iter().collect();
+            if chars.len() <= 4 && !stop.contains(&full.as_str()) && !out.contains(&full) {
+                out.push(full);
+            } else {
+                for w in chars.windows(2).take(6) {
+                    let bi: String = w.iter().collect();
+                    if !stop.contains(&bi.as_str()) && !out.contains(&bi) {
+                        out.push(bi);
+                    }
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk_buf, &mut out);
+            ascii_buf.push(ch);
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            flush_ascii(&mut ascii_buf, &mut out);
+            cjk_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut out);
+            flush_cjk(&mut cjk_buf, &mut out);
+        }
     }
-    pool[(seed as usize) % pool.len()].to_string()
+    flush_ascii(&mut ascii_buf, &mut out);
+    flush_cjk(&mut cjk_buf, &mut out);
+    out.truncate(12);
+    out
+}
+
+/// Organically chooses WHY DaFeiYu feels moved to speak right now based on her live hormones,
+/// interoception, personality, time of day, and fresh inner-life material — strictly rotating away
+/// from her previous impulse so consecutive proactive remarks feel alive and unpredictable!
+#[allow(clippy::too_many_arguments)]
+fn select_proactive_impulse(
+    snap: &ModulatorSnapshot,
+    hour: u32,
+    receptivity: f32,
+    has_fresh_desktop: bool,
+    has_recent_host_thread: bool,
+    seeds: &ProactiveInnerSeeds,
+    last_impulse: &str,
+    seed: u64,
+) -> ProactiveImpulse {
+    let pick_item = |list: &[String], offset: u64| -> Option<String> {
+        if list.is_empty() {
+            None
+        } else {
+            Some(list[((seed.wrapping_add(offset)) as usize) % list.len()].clone())
+        }
+    };
+
+    let mut candidates: Vec<(f32, ProactiveImpulse)> = vec![
+        // 1. Pure somatic/hormonal whim (sleepy, hungry, restless, comfy, sensitive)
+        (
+            0.35
+                + snap.sleep_drive * 0.65
+                + snap.discomfort * 0.85
+                + snap.interoceptive_hunger.max(0.0) * 0.85
+                + snap.cortisol_stress * 0.45
+                + snap.endorphin * 0.25,
+            ProactiveImpulse {
+                kind: "somatic_whim",
+                vibe_hint: "顺着此刻真实的身体感受或小情绪随口流露一句（比如发困、犯馋、窝着舒服、微微烦躁或发愣），不需要问主人工作进展",
+                user_trigger: "（身体和情绪正处在这种状态里，顺着感觉随口说一句）",
+                chosen_material: None,
+            },
+        ),
+        // 2. Wild tangent / weird lateral thought (high E2, dopamine, entropy)
+        (
+            0.35
+                + snap.cognitive_entropy * 0.75
+                + snap.dopamine_seeking * 0.55
+                + if snap.hormone_phase == "ovulatory" || snap.estradiol_pg_ml >= 150.0 {
+                    0.35
+                } else {
+                    0.0
+                },
+            ProactiveImpulse {
+                kind: "wild_tangent",
+                vibe_hint: "突然冒出一个完全不着边际的怪念头、小脑洞、奇葩假设或生活细节观察，直接抛出来，不用强行联系主人桌面的工作",
+                user_trigger: "（脑袋里忽然蹦出一个奇怪或好玩的小念头，忍不住脱口而出）",
+                chosen_material: None,
+            },
+        ),
+        // 3. Independent opinion / hot take / value stance
+        (
+            0.25
+                + snap.autonomy_drive * 0.70
+                + snap.expression_drive * 0.45
+                + if !seeds.opinions.is_empty() { 0.40 } else { 0.0 },
+            ProactiveImpulse {
+                kind: "own_opinion",
+                vibe_hint: "表达一个你自己的独立观点、审美偏好、小吐槽，或者最近突然想通/改观的一件事——不用迎合，也不必追问",
+                user_trigger: "（突然冒出一个属于你自己的小看法，想随口说出来）",
+                chosen_material: pick_item(&seeds.opinions, 3),
+            },
+        ),
+        // 4. Inner-life fragment (diary, dream fragment, autonomous goal, real activity, wishlist)
+        (
+            if seeds.inner_life.is_empty() {
+                0.10
+            } else {
+                0.40 + snap.expression_drive * 0.60 + snap.curiosity_drive * 0.40
+            },
+            ProactiveImpulse {
+                kind: "inner_life_fragment",
+                vibe_hint: "像室友自言自语那样顺口提一嘴自己私下琢磨的小目标、日记/梦里闪过的片段、刚干的小事或心愿小物，语气轻松自然，别像汇报工作",
+                user_trigger: "（忽然想起自己私下记挂着的那点小事，顺口嘟囔或分享一下）",
+                chosen_material: pick_item(&seeds.inner_life, 7),
+            },
+        ),
+        // 5. Spontaneous warmth, teasing, or shared memory
+        (
+            0.30
+                + snap.oxytocin_bond * 0.65
+                + snap.social_longing * 0.45
+                + snap.felt_safety * 0.30
+                + if !seeds.warmth.is_empty() { 0.25 } else { 0.0 },
+            ProactiveImpulse {
+                kind: "playful_warmth",
+                vibe_hint: "纯粹想亲近一下、逗逗主人、撒个轻娇、或突然想起咱俩的默契瞬间——别问「手头忙完了吗」，直接自然互动",
+                user_trigger: "（心里暖暖的或有点手痒想逗逗主人，直接开口说一句）",
+                chosen_material: pick_item(&seeds.warmth, 11),
+            },
+        ),
+        // 6. Quiet zero-pressure mutter (late night, tired, low receptivity)
+        (
+            0.20
+                + if hour >= 22 || hour <= 5 { 0.70 } else { 0.0 }
+                + snap.mental_fatigue * 0.55
+                + snap.sleep_debt * 0.45
+                + if receptivity < 0.45 { 0.50 } else { 0.0 },
+            ProactiveImpulse {
+                kind: "quiet_mutter",
+                vibe_hint: "非常轻、非常短的一句无压碎碎念或安静陪伴感叹（10~25字左右），完全不需要对方回复、绝不发问催促",
+                user_trigger: "（安静待在旁边，轻声咕哝一句不打扰人的小话）",
+                chosen_material: None,
+            },
+        ),
+    ];
+
+    // 7. Fresh desktop reaction ONLY when desktop genuinely changed and wasn't echoed recently!
+    if has_fresh_desktop {
+        candidates.push((
+            0.38 + snap.curiosity_drive * 0.30,
+            ProactiveImpulse {
+                kind: "fresh_desktop_spark",
+                vibe_hint: "刚注意到主人换了新画面，自然顺口插一句有趣的反应或联想——严禁说「我刚晃了一圈，你那边的进度怎么样了」",
+                user_trigger: "（余光瞥见屏幕上换了新东西，忍不住顺口说一句）",
+                chosen_material: None,
+            },
+        ));
+    }
+
+    // 8. Delayed organic callback to a recent host chat thread
+    if has_recent_host_thread {
+        candidates.push((
+            0.28 + snap.dopamine_seeking * 0.25,
+            ProactiveImpulse {
+                kind: "delayed_callback",
+                vibe_hint: "过了一会儿突然想起你们刚才聊过的话题里的一个小尾巴或新想法，自然补一句（不要重复问已经问过的问题）",
+                user_trigger: "（回味了一下刚才聊到的话头，突然补上一句新念头）",
+                chosen_material: None,
+            },
+        ));
+    }
+
+    // Strongly dampen the immediately preceding impulse so consecutive openers always vary organically
+    for (w, imp) in &mut candidates {
+        if imp.kind == last_impulse {
+            *w *= 0.06;
+        }
+        *w = w.max(0.01);
+    }
+
+    let total_w: f32 = candidates.iter().map(|(w, _)| *w).sum();
+    // Pseudo-random fractional draw in [0, 1) from `seed` (splitmix64 step)
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let target = ((z % 10_000) as f32 / 10_000.0) * total_w;
+
+    let mut acc = 0.0_f32;
+    for (w, imp) in candidates {
+        acc += w;
+        if acc >= target {
+            return imp;
+        }
+    }
+    ProactiveImpulse {
+        kind: "somatic_whim",
+        vibe_hint: "顺着此刻的身体感受与心情自由说一句自然的话",
+        user_trigger: "（顺着此刻的心情随口说一句）",
+        chosen_material: None,
+    }
+}
+
+fn fallback_shop_speech(
+    is_begging: bool,
+    is_keepsake: bool,
+    item_emoji: &str,
+    item_name: &str,
+    price: u64,
+    coins_after_or_now: u64,
+    seed: u64,
+) -> String {
+    let shortfall = price.saturating_sub(coins_after_or_now);
+    if is_begging {
+        let pool = [
+            format!("唔，肚子咕咕响了，好想啃份 {item_emoji}{item_name}…翻了下口袋只剩 {coins_after_or_now} 🐚，还差 {shortfall} 🐚，赏个 🐚 投币 呗？"),
+            format!("小钱包一抖只有 {coins_after_or_now} 🐚 了，偏偏这时候特别馋 {item_emoji}{item_name}，就差 {shortfall} 🐚，点下 🐚 投币 救救我嘛~"),
+            format!("眼神飘向小卖部的 {item_emoji}{item_name}…口袋还差 {shortfall} 🐚（现在 {coins_after_or_now} 🐚），方便顺手点个 🐚 投币 投喂点零花钱吗 🥺"),
+        ];
+        pool[(seed as usize) % pool.len()].clone()
+    } else if is_keepsake {
+        let pool = [
+            format!("耶，自己攒的贝壳币终于把 {item_emoji}{item_name} 抱回家啦（花了 {price} 🐚，还留着 {coins_after_or_now} 🐚），开心~"),
+            format!("悄悄去小卖部实现了心愿！拿下了 {item_emoji}{item_name}，钱包还剩 {coins_after_or_now} 🐚，真值✨"),
+        ];
+        pool[(seed as usize) % pool.len()].clone()
+    } else {
+        let pool = [
+            format!("自己去小卖部整了份 {item_emoji}{item_name}（花了 {price} 🐚，还剩 {coins_after_or_now} 🐚），舒服多啦~"),
+            format!("没忍住花 {price} 🐚 给自己买了 {item_emoji}{item_name}，口袋剩 {coins_after_or_now} 🐚，瞬间回血！"),
+        ];
+        pool[(seed as usize) % pool.len()].clone()
+    }
+}
+
+fn pick_warm_local_opener(
+    hour: u32,
+    snap: &ModulatorSnapshot,
+    recent_openers: &[String],
+    seed: u64,
+) -> String {
+    let mut pool: Vec<&'static str> = Vec::new();
+    if snap.interoceptive_hunger >= 0.30 || snap.stamina < 35.0 {
+        pool.extend([
+            "唔…突然觉得空气里好像飘着烤面包的香味，大概是我饿出幻觉了。",
+            "肚子微微抗议了一下，我现在满脑子都是热乎乎的汤面。",
+        ]);
+    }
+    if snap.melatonin_pg_ml >= 22.0 || snap.sleep_drive >= 0.62 || hour >= 23 || hour <= 4 {
+        pool.extend([
+            "眼皮开始打架了，安静陪你再坐一小会儿。",
+            "夜深之后键盘声听起来居然有点像下雨，莫名催眠。",
+            "好困哦，尾巴都懒得晃了，先趴在屏幕边眯一下。",
+        ]);
+    }
+    if snap.discomfort >= 0.25 || snap.hormone_phase == "menstrual" {
+        pool.extend([
+            "今天稍微有点提不起劲，就想安安静静窝在角落发会儿呆。",
+            "没啥大事，就是突然想靠过来沾一点安静的暖气。",
+        ]);
+    }
+    if snap.dopamine_seeking >= 0.68 || snap.cognitive_entropy >= 0.60 {
+        pool.extend([
+            "突然想到一个很怪的事：人为什么一到安静的时候反而脑子里最吵啊。",
+            "刚才走神三秒钟，莫名觉得自己好像挺适合开一家凌晨三点才营业的旧书店。",
+            "诶，说个没头没尾的——我今天心情莫名挺轻快，连看光标一闪一闪都觉得顺眼。",
+        ]);
+    }
+    pool.extend([
+        "奇怪，越是没说话的时候，越觉得屋里挺安静舒服的。",
+        "刚刚晃了下尾巴，突然发现今天居然还没怎么跟你抬杠。",
+        "没啥事，就是忽然冒出来刷一下存在感，证明我还醒着。",
+        "发呆发到一半突然笑出声，结果一转头忘了刚才在笑啥，真离谱。",
+    ]);
+
+    // Prefer an option not recently spoken
+    let start = (seed as usize) % pool.len();
+    for offset in 0..pool.len() {
+        let cand = pool[(start + offset) % pool.len()];
+        if !recent_openers.iter().any(|r| r == cand) {
+            return cand.to_string();
+        }
+    }
+    pool[start].to_string()
 }
 
 /// Parses natural conversational Chinese/English schedule instructions into `(duty_windows, overtime_until, summary, persist_hours)`.
@@ -2622,5 +4703,614 @@ fn truncate_clean(s: &str, max_chars: usize) -> String {
     } else {
         let head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{head}…")
+    }
+}
+
+/// Detects prompts that benefit from Grok's native server-side `web_search` or `x_search`
+/// so `auto` mode routes directly to Grok Responses API instead of a text-only fast model.
+fn prompt_needs_live_web_or_x_search(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    let mentions_x = lower.contains("twitter")
+        || lower.contains("x.com")
+        || lower.contains("推特")
+        || lower.contains("推文")
+        || lower.contains("发推")
+        || lower.contains("x上")
+        || lower.contains("x 上")
+        || lower.contains("上x")
+        || lower.contains("上 x")
+        || lower.contains("查x")
+        || lower.contains("查 x")
+        || lower.contains("搜x")
+        || lower.contains("搜 x")
+        || lower.contains("刷x")
+        || lower.contains("刷 x");
+    if mentions_x {
+        return true;
+    }
+    let search_cues = [
+        "联网",
+        "搜一下",
+        "查一下",
+        "帮我搜",
+        "帮我查",
+        "全网搜",
+        "上网查",
+        "搜索",
+        "最新消息",
+        "最新动态",
+        "最新版本",
+        "新闻",
+        "热搜",
+        "实时",
+        "股价",
+        "汇率",
+        "天气",
+        "今天发生",
+        "最近发生",
+        "search the web",
+        "web search",
+        "x search",
+        "latest news",
+    ];
+    search_cues.iter().any(|k| lower.contains(k))
+}
+
+/// Identifies X / Twitter URLs so Grok native `x_search` handles them instead of headless browser hitting a login wall.
+fn is_x_url(url: &str) -> bool {
+    let host = short_host(url).to_lowercase();
+    host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com")
+}
+
+/// Generates a concise temporal continuity cue so DaFeiYu always knows whether the host
+/// is replying directly to what she just asked seconds/minutes ago vs starting after hours away.
+fn build_dialog_continuity_note(
+    prior_dialog: &[(String, String)],
+    last_dialog_ts: Option<u64>,
+    now_unix: u64,
+) -> Option<String> {
+    let (last_role, _) = prior_dialog.last()?;
+    let elapsed = last_dialog_ts
+        .map(|ts| now_unix.saturating_sub(ts))
+        .unwrap_or(0);
+    if elapsed <= 900 {
+        let mins = (elapsed / 60).max(1);
+        if last_role == "assistant" {
+            Some(format!(
+                "就在约 {mins} 分钟前你刚向主人发了上面对话历史里的最后一条消息。主人现在是在顺着你刚说的话或提问接茬，请自然接住你刚才自己的话题，绝不要忘记自己刚问过什么，更不要反问主人“怎么突然想起问这个”。"
+            ))
+        } else {
+            Some(format!(
+                "你们刚刚（约 {mins} 分钟前）正在连续聊天，请顺着上面多轮对话的上下文自然接着聊。"
+            ))
+        }
+    } else if elapsed <= 3600 {
+        Some(format!(
+            "距离上一句聊天过了约 {} 分钟，请自然承接上面对话历史里的话题上下文。",
+            (elapsed / 60).max(1)
+        ))
+    } else {
+        Some(format!(
+            "距离上次对话已过约 {} 小时；如果主人顺着上次聊到一半的话题接茬请立刻认出它，如果开新话题就自然聊。",
+            (elapsed / 3600).max(1)
+        ))
+    }
+}
+
+/// Builds a strictly role-alternating Chat Completions message list (`system -> user -> assistant -> ... -> user`)
+/// from prior persistent dialog turns and the current user message, safely coalescing consecutive same-role turns
+/// (e.g., regular reply + proactive reach-out + shop announcement) so strict providers (DeepSeek / OpenAI-compat / Grok)
+/// never drop or reject history.
+pub(crate) fn build_dialog_messages(
+    system_prompt: String,
+    prior_dialog: Vec<(String, String)>,
+    current_user_content: String,
+    max_prior_turns: usize,
+) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage {
+        role: "system".to_string(),
+        content: system_prompt,
+    }];
+
+    let skip = prior_dialog.len().saturating_sub(max_prior_turns);
+    let mut normalized: Vec<ChatMessage> = Vec::new();
+    for (src, raw_text) in prior_dialog.into_iter().skip(skip) {
+        let text = raw_text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let role = if src == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        if let Some(last) = normalized.last_mut() {
+            if last.role == role {
+                last.content.push_str("\n\n");
+                last.content.push_str(text);
+                continue;
+            }
+        }
+        normalized.push(ChatMessage {
+            role: role.to_string(),
+            content: text.to_string(),
+        });
+    }
+
+    // Strict APIs require the first non-system turn to be `user`; if history starts with an
+    // `assistant` turn (e.g., proactive reach-out or sliced window), anchor it with a minimal user cue
+    // instead of ever discarding what DaFeiYu just asked!
+    if normalized.first().map(|m| m.role.as_str()) == Some("assistant") {
+        messages.push(ChatMessage {
+            role: "user".to_string(),
+            content: "（承接你刚才主动开口或上一轮的对话）".to_string(),
+        });
+    }
+    messages.extend(normalized);
+
+    // Append current user turn, merging cleanly if the immediately preceding prior turn was an unanswered user turn
+    if messages.last().map(|m| m.role.as_str()) == Some("user") {
+        if let Some(last) = messages.last_mut() {
+            last.content.push_str("\n\n");
+            last.content.push_str(&current_user_content);
+        }
+    } else {
+        messages.push(ChatMessage {
+            role: "user".to_string(),
+            content: current_user_content,
+        });
+    }
+
+    messages
+}
+
+/// Parsed conversational sleep commitment & circadian alignment plan ("言行一致").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationalSleepPlan {
+    pub should_sleep_now: bool,
+    pub wake_at_unix: Option<u64>,
+    pub daily_sleep_window: Option<(u16, u16)>,
+    pub dream_focus: bool,
+    pub prompt_hint: String,
+    pub memory_summary: String,
+}
+
+/// Parses natural conversational sleep & circadian-alignment exchanges between host and DaFeiYu:
+/// e.g. prompt: "我一般习惯从现在睡觉到晚上7点，你也跟我作息一致吧，然后你到时候多做做梦"
+///      reply:  "行啊，那我跟你一起睡……晚上7点我一醒就去找你……晚安主人"
+pub fn parse_conversational_sleep_plan(
+    prompt: &str,
+    reply: &str,
+    now_unix: u64,
+) -> Option<ConversationalSleepPlan> {
+    use chrono::{Local, TimeZone, Timelike};
+
+    let p = prompt.trim();
+    let r = reply.trim();
+
+    let prompt_asks_sleep = [
+        "一起睡", "跟我睡", "陪我睡", "去睡觉", "去午睡", "睡吧", "睡会儿", "睡一会儿",
+        "睡觉到", "睡到", "从现在睡", "先睡了", "我去睡", "晚安", "作息一致", "同步作息",
+    ]
+    .iter()
+    .any(|k| p.contains(k));
+
+    let reply_refuses = [
+        "不想睡", "睡不着", "我不睡", "先不睡", "还没困", "不困", "等会儿再睡", "现在不睡",
+        "不睡啦", "不要睡", "晚点睡", "精神得很",
+    ]
+    .iter()
+    .any(|k| r.contains(k));
+
+    let reply_commits_sleep = [
+        "跟你一起睡", "陪你一起睡", "一起睡", "我去睡", "我先睡", "这就睡", "睡啦", "睡咯",
+        "眯一会儿", "先眯", "午睡去", "钻进被窝", "抱住小鲸鱼睡", "闭眼睡", "做梦去",
+        "晚安主人", "晚安啦", "晚安~", "晚安！", "入睡", "睡一觉",
+    ]
+    .iter()
+    .any(|k| r.contains(k));
+
+    let reply_agrees_soft = [
+        "行啊", "好呀", "好啊", "好嘞", "嗯嗯", "没问题", "成交", "那我", "晚安", "记下了",
+    ]
+    .iter()
+    .any(|k| r.contains(k));
+
+    if !prompt_asks_sleep && !reply_commits_sleep {
+        return None;
+    }
+
+    let dream_focus = ["多做做梦", "多做梦", "做个好梦", "多梦", "做几个梦", "梦里"]
+        .iter()
+        .any(|k| p.contains(k) || r.contains(k));
+
+    let habitual = ["一般习惯", "习惯", "作息一致", "同步作息", "每天", "平时", "以后都"]
+        .iter()
+        .any(|k| p.contains(k));
+
+    // Extract wake-up time from prompt first, then fall back to reply (e.g. "晚上7点我一醒就去找你")
+    let wake_hm = extract_sleep_wake_hm(p).or_else(|| extract_sleep_wake_hm(r));
+    let duration_secs = extract_sleep_duration_secs(p).or_else(|| extract_sleep_duration_secs(r));
+
+    let now_dt = Local
+        .timestamp_opt(now_unix as i64, 0)
+        .single()
+        .unwrap_or_else(Local::now);
+    let now_min = (now_dt.hour() * 60 + now_dt.minute()) as u16;
+
+    let (wake_at_unix, wake_end_min, wake_label) = if let Some((wh, wm)) = wake_hm {
+        let end_min = (wh as u16) * 60 + (wm as u16);
+        let diff_mins = if end_min > now_min {
+            (end_min - now_min) as u64
+        } else {
+            (1440 - now_min + end_min) as u64
+        };
+        // Guard against accidental 0-min or >16h wrap bugs
+        let clamped_mins = diff_mins.clamp(15, 16 * 60);
+        (
+            Some(now_unix + clamped_mins * 60),
+            Some(end_min),
+            format!("{:02}:{:02}", wh, wm),
+        )
+    } else if let Some(secs) = duration_secs {
+        let target_unix = now_unix + secs;
+        let target_dt = Local
+            .timestamp_opt(target_unix as i64, 0)
+            .single()
+            .unwrap_or(now_dt);
+        let end_min = (target_dt.hour() * 60 + target_dt.minute()) as u16;
+        (
+            Some(target_unix),
+            Some(end_min),
+            format!("{:02}:{:02}", target_dt.hour(), target_dt.minute()),
+        )
+    } else {
+        (None, None, String::new())
+    };
+
+    let daily_sleep_window = if habitual {
+        wake_end_min.map(|end_m| (now_min, end_m))
+    } else {
+        None
+    };
+
+    let should_sleep_now = if r.is_empty() {
+        false
+    } else if reply_refuses {
+        false
+    } else {
+        reply_commits_sleep || (prompt_asks_sleep && reply_agrees_soft)
+    };
+
+    let mut summary_parts = Vec::new();
+    if let Some((sm, em)) = daily_sleep_window {
+        summary_parts.push(format!(
+            "同步日常睡眠作息为 {:02}:{:02} ~ {:02}:{:02}",
+            sm / 60,
+            sm % 60,
+            em / 60,
+            em % 60
+        ));
+    } else if !wake_label.is_empty() {
+        summary_parts.push(format!("准备安睡到 {wake_label} 醒来"));
+    } else {
+        summary_parts.push("准备和主人一起乖乖去睡觉".to_string());
+    }
+    if dream_focus {
+        summary_parts.push("开启多梦模式（睡眠期间会循环多段 REM 梦境）".to_string());
+    }
+    let memory_summary = summary_parts.join("，");
+    let prompt_hint = format!(
+        "{memory_summary}。如果你在回复里答应一起睡，说完这句话你的身体就会立刻真正蜷起来入睡并按约定执行；不想睡请直接说明。"
+    );
+
+    Some(ConversationalSleepPlan {
+        should_sleep_now,
+        wake_at_unix,
+        daily_sleep_window,
+        dream_focus,
+        prompt_hint,
+        memory_summary,
+    })
+}
+
+fn extract_sleep_wake_hm(text: &str) -> Option<(u8, u8)> {
+    // Look for "睡到...", "睡觉到...", "醒..." or "到晚上7点 / 晚上7点我一醒 / 到下午3点 / 到早上8点 / 到19:00"
+    let candidates: Vec<&str> = [
+        text.split("睡觉到").nth(1),
+        text.split("睡到").nth(1),
+        text.split("到").nth(1),
+        Some(text),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for seg in candidates {
+        let head: String = seg.chars().take(16).collect();
+        let is_pm = head.contains("晚上") || head.contains("晚") || head.contains("下午") || head.contains("傍晚");
+        let is_am = head.contains("早上") || head.contains("上午") || head.contains("清晨") || head.contains("凌晨");
+        let half = head.contains("半");
+
+        // 1. Check HH:MM / HH：MM
+        let norm = head.replace('：', ":");
+        if let Some(colon) = norm.find(':') {
+            let h_tok: String = norm[..colon]
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let m_tok: String = norm[colon + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let (Ok(mut h), Ok(m)) = (h_tok.parse::<u8>(), m_tok.parse::<u8>()) {
+                if is_pm && h >= 1 && h <= 11 {
+                    h += 12;
+                }
+                if h <= 23 && m <= 59 {
+                    return Some((h, m));
+                }
+            }
+        }
+
+        // 2. Check "<num>点" (e.g. "晚上7点", "晚七点", "19点", "早上8点半")
+        if let Some(dot_idx) = head.find('点') {
+            let before = &head[..dot_idx];
+            let num_tok: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || "一二两三四五六七八九十".contains(*c))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Some(mut h) = parse_cn_or_digit_num(&num_tok) {
+                if is_pm && h >= 1 && h <= 11 {
+                    h += 12;
+                } else if is_am && h == 12 {
+                    h = 0;
+                }
+                if h <= 23 {
+                    return Some((h, if half { 30 } else { 0 }));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_sleep_duration_secs(text: &str) -> Option<u64> {
+    if text.contains("半小时") || text.contains("半个小时") {
+        return Some(1800);
+    }
+    let cleaned = text.replace("个小时", "小时").replace('个', "");
+    if let Some(before) = cleaned.split("小时").next() {
+        if text.contains("小时") {
+            let tok: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || "一二两三四五六七八九十".contains(*c))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Some(h) = parse_cn_or_digit_num(&tok) {
+                return Some((h.clamp(1, 14) as u64) * 3600);
+            }
+        }
+    }
+    if let Some(before) = text.split("分钟").next() {
+        if text.contains("分钟") {
+            let tok: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(m) = tok.parse::<u64>() {
+                return Some(m.clamp(10, 480) * 60);
+            }
+        }
+    }
+    None
+}
+
+/// Builds 7-day awake duty windows outside `[sleep_start_min, sleep_end_min)` so `DutyRosterPlugin`
+/// aligns with a host whose daily sleep falls in the daytime (e.g. 12:38 -> 19:00) or night!
+fn build_awake_windows_outside_sleep(sleep_start_min: u16, sleep_end_min: u16) -> Vec<pet_spine::TimeWindow> {
+    let mut windows = Vec::new();
+    for wd in 0..7 {
+        if sleep_start_min < sleep_end_min {
+            // Daytime sleep (e.g. 12:38..19:00) -> awake evening 19:00..23:59 + morning 08:00..12:38
+            if sleep_end_min < 1435 {
+                windows.push(pet_spine::TimeWindow {
+                    weekday: wd,
+                    start_minute_of_day: sleep_end_min,
+                    end_minute_of_day: 1439,
+                });
+            }
+            if sleep_start_min > 480 {
+                windows.push(pet_spine::TimeWindow {
+                    weekday: wd,
+                    start_minute_of_day: 480,
+                    end_minute_of_day: sleep_start_min,
+                });
+            }
+        } else {
+            // Nighttime sleep wrapping midnight (e.g. 23:00..07:00) -> awake 07:00..23:00
+            windows.push(pet_spine::TimeWindow {
+                weekday: wd,
+                start_minute_of_day: sleep_end_min,
+                end_minute_of_day: sleep_start_min,
+            });
+        }
+    }
+    windows
+}
+
+/// Detects when host asks DaFeiYu to buy a shop item in chat and she verbally agrees ("好呀这就去买").
+pub fn detect_embodied_shop_purchase(prompt: &str, reply: &str) -> Option<String> {
+    let asks_buy = ["买", "来一杯", "来一碗", "来份", "去小卖部", "点一份", "喝杯", "吃碗"]
+        .iter()
+        .any(|k| prompt.contains(k));
+    if !asks_buy {
+        return None;
+    }
+    let refuses = ["买不起", "不够", "不买", "先不买", "没钱", "省着", "不想吃", "不喝", "太晚了不喝"]
+        .iter()
+        .any(|k| reply.contains(k));
+    if refuses {
+        return None;
+    }
+    let agrees = ["好呀", "好啊", "好嘞", "行啊", "这就去买", "去买", "下单", "买一份", "买杯", "买了"]
+        .iter()
+        .any(|k| reply.contains(k));
+    if !agrees {
+        return None;
+    }
+
+    let combined = format!("{prompt} {reply}");
+    let mapping: &[(&[&str], &str)] = &[
+        (&["三文鱼", "牛油果碗"], "salmon_bowl"),
+        (&["拉面", "溏心蛋"], "ramen_egg"),
+        (&["白米饭", "米饭"], "white_rice"),
+        (&["热可可", "可可"], "hot_cocoa"),
+        (&["黑巧", "黑巧克力"], "dark_chocolate"),
+        (&["温牛奶", "洋甘菊", "热牛奶"], "warm_milk"),
+        (&["暖贴", "暖宝宝"], "heat_patch"),
+        (&["冰美式", "美式", "咖啡"], "americano_coffee"),
+        (&["草莓蛋糕", "小蛋糕", "蛋糕"], "strawberry_cake"),
+        (&["小毛毯", "毛毯"], "warm_blanket"),
+        (&["咖啡角", "手冲"], "coffee_corner"),
+        (&["水晶", "摆件"], "abyssal_crystal"),
+    ];
+    for (kws, id) in mapping {
+        if kws.iter().any(|k| combined.contains(k)) {
+            return Some((*id).to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+
+    #[test]
+    fn build_dialog_messages_preserves_leading_proactive_assistant_turn_with_valid_alternation() {
+        let msgs = build_dialog_messages(
+            "sys".to_string(),
+            vec![(
+                "assistant".to_string(),
+                "那你呢主人，最近有没有什么纯粹图个开心的小爱好呀？".to_string(),
+            )],
+            "我把你造出来算不算？".to_string(),
+            14,
+        );
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[2].role, "assistant");
+        assert!(msgs[2].content.contains("小爱好"));
+        assert_eq!(msgs[3].role, "user");
+        assert_eq!(msgs[3].content, "我把你造出来算不算？");
+    }
+
+    #[test]
+    fn build_dialog_messages_coalesces_consecutive_assistant_and_tail_user_turns() {
+        let msgs = build_dialog_messages(
+            "sys".to_string(),
+            vec![
+                ("user".to_string(), "早安".to_string()),
+                ("assistant".to_string(), "早安主人~".to_string()),
+                ("assistant".to_string(), "对了，最近有啥小爱好呀？".to_string()),
+                ("user".to_string(), "嗯我想想".to_string()),
+            ],
+            "我把你造出来算不算？".to_string(),
+            14,
+        );
+        // system -> user("早安") -> assistant(merged) -> user("嗯我想想\n\n我把你造出来算不算？")
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[2].role, "assistant");
+        assert!(msgs[2].content.contains("早安主人"));
+        assert!(msgs[2].content.contains("小爱好"));
+        assert_eq!(msgs[3].role, "user");
+        assert!(msgs[3].content.contains("嗯我想想"));
+        assert!(msgs[3].content.contains("我把你造出来算不算"));
+    }
+
+    #[test]
+    fn hormonal_vibe_translates_biology_without_leaking_clinical_numbers() {
+        let mut snap = ModulatorSnapshot::default();
+        snap.hormone_phase = "ovulatory".to_string();
+        snap.estradiol_pg_ml = 220.0;
+        snap.dopamine_seeking = 0.85;
+        snap.cognitive_entropy = 0.78;
+        snap.autonomy_drive = 0.80;
+
+        let vibe = describe_live_hormonal_vibe(&snap, 14);
+        assert!(vibe.contains("雌二醇"));
+        assert!(vibe.contains("多巴胺"));
+        assert!(!vibe.contains("pg/mL"));
+        assert!(!vibe.contains("mg/dL"));
+        assert!(!vibe.contains("bpm"));
+        assert!(!vibe.contains('%'));
+    }
+
+    #[test]
+    fn desktop_echo_suppression_blocks_repeated_folder_fixation() {
+        let recent = vec![
+            "主人，我刚把自己裹进2020那堆沉船里打捞了一圈，捞上来半条好奇心。".to_string(),
+            "那个 Antigravity 的窗口我看半天了。".to_string(),
+        ];
+        assert!(desktop_already_echoed("[Finder] 2020_data_archive | files", &recent));
+        assert!(desktop_already_echoed("[Antigravity] Digital Life Design", &recent));
+        assert!(!desktop_already_echoed("[Spotify] Chopin Nocturne Op.9 No.2", &recent));
+    }
+
+    #[test]
+    fn proactive_impulse_rotates_away_from_previous_mode_and_uses_biology() {
+        let mut snap = ModulatorSnapshot::default();
+        snap.dopamine_seeking = 0.88;
+        snap.cognitive_entropy = 0.82;
+        snap.hormone_phase = "ovulatory".to_string();
+        snap.estradiol_pg_ml = 210.0;
+        let seeds = ProactiveInnerSeeds {
+            opinions: vec!["我自己的看法：凌晨写代码其实效率不高".to_string()],
+            inner_life: vec!["小目标：研究下海洋生物发光".to_string()],
+            warmth: vec!["默契：半夜一起修 bug".to_string()],
+        };
+
+        let mut distinct = std::collections::HashSet::new();
+        let mut prev = String::new();
+        for i in 0..20u64 {
+            let imp = select_proactive_impulse(
+                &snap,
+                15,
+                0.7,
+                false,
+                true,
+                &seeds,
+                &prev,
+                1_700_000_000 + i * 97,
+            );
+            distinct.insert(imp.kind);
+            prev = imp.kind.to_string();
+        }
+        assert!(
+            distinct.len() >= 4,
+            "Expected diverse freeform impulses across runs, got only: {distinct:?}"
+        );
     }
 }

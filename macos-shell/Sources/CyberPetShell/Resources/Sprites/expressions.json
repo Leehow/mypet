@@ -15,6 +15,10 @@
   "legacy_map": {
     "active_happy": "joy_wave",
     "drowsy_blinking": "sleep_yawn",
+    "fatigued_low_battery": "stress_melted",
+    "discomfort_cozy": "stress_heatpatch",
+    "hungry_craving": "food_empty_bowl",
+    "idle_daydream": "aff_headtilt",
     "sleeping_nrem": "sleep_curled",
     "dreaming_rem": "sleep_dream_float",
     "surfing_idle": "cur_browse_tablet",

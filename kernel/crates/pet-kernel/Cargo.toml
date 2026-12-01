@@ -15,6 +15,8 @@ path = "../../tests/golden_replays/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
 libc.workspace = true
 pet-brain.workspace = true
 pet-endocrine.workspace = true
@@ -22,11 +24,16 @@ pet-evolver.workspace = true
 pet-limbs.workspace = true
 pet-memory.workspace = true
 pet-spine.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 pet-guard.workspace = true
+toml.workspace = true

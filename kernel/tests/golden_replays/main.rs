@@ -566,6 +566,51 @@ async fn golden_llm_grok_and_opencode_deepseek_v41_flash_providers() {
     assert_eq!(comp.content, "你好，我是 DeepSeek V4.1 Flash!");
     assert_eq!(comp.tokens_used, 42);
     sse_server.await.unwrap();
+
+    // 5. Verify OpenAI-compatible config resolution (custom base URL + API key + default omitted reasoning_effort)
+    let mut oa_cfg = LlmConfig::default();
+    oa_cfg.provider = "openai-compat".to_string();
+    oa_cfg.openai_base_url = "https://aiservice.jellytoken.com/v1".to_string();
+    oa_cfg.openai_api_key = "test-openai-compat-key".to_string();
+    oa_cfg.openai_model = "qwen-plus".to_string();
+    let oa_client = LlmClient::new(oa_cfg.clone());
+    assert_eq!(
+        oa_client.resolve_provider(&oa_cfg, false),
+        ResolvedProvider::OpenAiCompat {
+            base_url: "https://aiservice.jellytoken.com/v1".to_string(),
+            api_key: "test-openai-compat-key".to_string(),
+            model: "qwen-plus".to_string(),
+            reasoning_effort: None,
+        }
+    );
+    let oa_readiness = oa_client.readiness();
+    assert!(oa_readiness.openai_compat_ready);
+    assert!(oa_readiness.active_provider.contains("openai-compat (qwen-plus)"));
+
+    // 6. Verify PetConfig with [llm] openai_* and [tts] JellyToken fields loads cleanly from TOML
+    let sample_toml = r#"
+[llm]
+provider = "openai-compat"
+openai_base_url = "https://aiservice.jellytoken.com/v1"
+openai_api_key = "test-key"
+openai_model = "qwen-plus"
+openai_reasoning = ""
+
+[tts]
+enabled = true
+model_key = "qwen-audio-3.1-tts-flash"
+voice_ref = "voice://v_test123"
+speed = 1.05
+pitch = 1.04
+"#;
+    let tmp_cfg = temp_pet_paths("openai-tts-cfg").config_file();
+    std::fs::write(&tmp_cfg, sample_toml).expect("write temp config.toml");
+    let parsed = PetConfig::load_or_default(&tmp_cfg);
+    assert_eq!(parsed.llm.provider, "openai-compat");
+    assert_eq!(parsed.llm.openai_model, "qwen-plus");
+    assert!(parsed.tts.enabled);
+    assert_eq!(parsed.tts.model_key, "qwen-audio-3.1-tts-flash");
+    assert_eq!(parsed.tts.voice_ref, "voice://v_test123");
 }
 
 #[tokio::test]
@@ -1281,4 +1326,1219 @@ async fn golden_desktop_awareness_and_cua_to_sandbox_script_pivot() {
     );
 
     let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn golden_human_neuroendocrine_axes_and_behavior_coupling() {
+    use pet_endocrine::{evaluate_circadian_baseline, evaluate_hpg_profile};
+
+    // 1. Verify Stricker (2006) clinical HPG reference curve landmarks across a 28-day cycle
+    let d2_men = evaluate_hpg_profile(1.0, 28);
+    let d13_preov = evaluate_hpg_profile(11.8, 28);
+    let d14_lh = evaluate_hpg_profile(12.8, 28);
+    let d21_luteal = evaluate_hpg_profile(20.0, 28);
+    let d26_withdraw = evaluate_hpg_profile(25.0, 28);
+
+    assert!(d2_men.estradiol_pg_ml < 55.0 && d2_men.progesterone_ng_ml < 1.0);
+    assert!(
+        d13_preov.estradiol_pg_ml > 250.0,
+        "Pre-ovulatory E2 surge expected >250 pg/mL, got {}",
+        d13_preov.estradiol_pg_ml
+    );
+    assert!(
+        d14_lh.lh_miu_ml > 35.0,
+        "Day 14 LH surge expected >35 mIU/mL, got {}",
+        d14_lh.lh_miu_ml
+    );
+    assert!(
+        d21_luteal.progesterone_ng_ml > 12.0 && d21_luteal.allopregnanolone_nm > 3.0,
+        "Mid-luteal P4/ALLO peak expected high, got P4={} ALLO={}",
+        d21_luteal.progesterone_ng_ml,
+        d21_luteal.allopregnanolone_nm
+    );
+    assert!(
+        d21_luteal.basal_body_temp_c > d2_men.basal_body_temp_c + 0.30,
+        "Biphasic BBT shift expected >= +0.30°C in luteal phase ({} vs {})",
+        d21_luteal.basal_body_temp_c,
+        d2_men.basal_body_temp_c
+    );
+    assert!(
+        d26_withdraw.p4_withdrawal_index > 0.35,
+        "Late-luteal P4/ALLO withdrawal index expected >0.35, got {}",
+        d26_withdraw.p4_withdrawal_index
+    );
+
+    // 2. Verify Clow (2010) Morning CAR Cortisol vs Borbély Nocturnal Melatonin & Periovulatory Testosterone
+    let (cort_am, mel_am, t_am_ov) = evaluate_circadian_baseline(8.3, 13.5);
+    let (cort_night, mel_night, t_pm_men) = evaluate_circadian_baseline(2.5, 2.0);
+    assert!(cort_am > 16.0 && cort_night < 5.0, "CAR morning cortisol must vastly exceed nocturnal nadir");
+    assert!(mel_night > 55.0 && mel_am < 6.0, "Nocturnal melatonin must vastly exceed daytime baseline");
+    assert!(t_am_ov > t_pm_men + 10.0, "Morning ovulatory testosterone must exceed nocturnal menstrual baseline");
+
+    // 3. End-to-end Engine behavioral coupling: Ovulatory E2/T lift vs Late-Luteal Withdrawal + Oxytocin Stress Buffering
+    let mut cfg = PetConfig::default();
+    cfg.hormone_cycle.enabled = true;
+    cfg.hormone_cycle.initial_day = 14;
+    let mut engine = EndocrineEngine::from_config(&cfg);
+    let now = 1_764_500_000_u64;
+
+    let snap_ov = engine.tick(1.0, now, &[]);
+    assert!(snap_ov.estradiol_pg_ml > 180.0);
+    assert!(snap_ov.lh_miu_ml > 25.0);
+    assert!(!snap_ov.endocrine_behavior_summary.is_empty());
+
+    let snap_withdraw = engine.tick(
+        1.0,
+        now + 1,
+        &[OrganismEvent::Command(CommandAction::SetHormoneDay { day: 26 })],
+    );
+    assert!(snap_withdraw.p4_withdrawal_index > 0.35);
+    assert!(
+        snap_withdraw.serotonin_serenity < snap_ov.serotonin_serenity,
+        "Late-luteal withdrawal must dip effective 5-HT relative to high-E2 ovulatory phase"
+    );
+
+    // Trigger acute stress then pet DaFeiYu -> Oxytocin stress-buffering lowers acute cortisol!
+    let snap_stressed = engine.tick(
+        1.0,
+        now + 2,
+        &[OrganismEvent::PainSignal {
+            kind: pet_spine::PainKind::ToolErrorSpike,
+            target_crate: "pet-limbs".to_string(),
+            context_dump: "test stress".to_string(),
+        }],
+    );
+    let snap_soothed = engine.tick(
+        1.0,
+        now + 3,
+        &[
+            OrganismEvent::UserPetted { intensity: 1.0 },
+            OrganismEvent::UserPetted { intensity: 1.0 },
+        ],
+    );
+    assert!(
+        snap_soothed.cortisol_ug_dl < snap_stressed.cortisol_ug_dl,
+        "Oxytocin-mediated petting must actively buffer cortisol ({} -> {})",
+        snap_stressed.cortisol_ug_dl,
+        snap_soothed.cortisol_ug_dl
+    );
+}
+
+#[test]
+fn golden_cardiac_sleep_architecture_and_whole_body_coupling() {
+    use pet_endocrine::{
+        evaluate_cardiac_cycle_baseline, evaluate_hpg_profile, evaluate_sleep_cycle_baseline,
+    };
+
+    // 1. Verify Jasinski (2024) / Goodale (2019) menstrual RHR shift (+3..4.6 bpm luteal)
+    //    & Schmalenberger (2019) vmHRV drop from follicular -> late-luteal!
+    let d5_hpg = evaluate_hpg_profile(4.0, 28);
+    let d21_hpg = evaluate_hpg_profile(20.0, 28);
+    let d26_hpg = evaluate_hpg_profile(25.0, 28);
+
+    let c_d5 = evaluate_cardiac_cycle_baseline(
+        d5_hpg.canonical_day,
+        11.0,
+        d5_hpg.progesterone_ng_ml,
+        d5_hpg.p4_withdrawal_index,
+        d5_hpg.basal_body_temp_c,
+    );
+    let c_d26 = evaluate_cardiac_cycle_baseline(
+        d26_hpg.canonical_day,
+        11.0,
+        d26_hpg.progesterone_ng_ml,
+        d26_hpg.p4_withdrawal_index,
+        d26_hpg.basal_body_temp_c,
+    );
+    assert!(
+        c_d26.resting_hr_bpm >= c_d5.resting_hr_bpm + 2.8,
+        "Late-luteal RHR must exceed early-follicular nadir by >= 2.8 bpm ({} vs {})",
+        c_d26.resting_hr_bpm,
+        c_d5.resting_hr_bpm
+    );
+    assert!(
+        c_d26.baseline_hrv_rmssd_ms < c_d5.baseline_hrv_rmssd_ms - 8.0,
+        "Late-luteal vmHRV (RMSSD) must drop significantly below follicular ({} vs {})",
+        c_d26.baseline_hrv_rmssd_ms,
+        c_d5.baseline_hrv_rmssd_ms
+    );
+
+    // 2. Verify Baker & Lee (2018/2022) menstrual sleep architecture:
+    //    Mid-luteal P4/ALLO enhances N2 sleep spindles; late-luteal withdrawal raises fragmentation!
+    let s_d10 = evaluate_sleep_cycle_baseline(10.0, 2.0, 0.4, 0.40, 0.0, 36.42, 60.0);
+    let s_d21 = evaluate_sleep_cycle_baseline(
+        d21_hpg.canonical_day,
+        2.0,
+        d21_hpg.progesterone_ng_ml,
+        d21_hpg.allopregnanolone_nm,
+        d21_hpg.p4_withdrawal_index,
+        d21_hpg.basal_body_temp_c,
+        60.0,
+    );
+    let s_d26 = evaluate_sleep_cycle_baseline(
+        d26_hpg.canonical_day,
+        2.0,
+        d26_hpg.progesterone_ng_ml,
+        d26_hpg.allopregnanolone_nm,
+        d26_hpg.p4_withdrawal_index,
+        d26_hpg.basal_body_temp_c,
+        60.0,
+    );
+    assert!(
+        s_d21.spindle_density > s_d10.spindle_density + 0.25,
+        "Mid-luteal P4/ALLO must significantly enhance N2 sleep spindles ({} vs {})",
+        s_d21.spindle_density,
+        s_d10.spindle_density
+    );
+    assert!(
+        s_d26.hormonal_fragmentation > s_d10.hormonal_fragmentation + 0.15,
+        "Late-luteal P4 withdrawal must raise sleep fragmentation ({} vs {})",
+        s_d26.hormonal_fragmentation,
+        s_d10.hormonal_fragmentation
+    );
+
+    // 3. End-to-end Engine Whole-Body Coupling: Ovulatory high-E2/HRV/Entropy vs Late-Luteal Stress
+    let mut cfg = PetConfig::default();
+    cfg.hormone_cycle.enabled = true;
+    cfg.hormone_cycle.initial_day = 14;
+    let mut engine = EndocrineEngine::from_config(&cfg);
+    let mut now = 1_764_500_000_u64;
+
+    // Set clear morning/midday hour (11:00) and settle ODE over 15 ticks
+    let mut snap_ov = engine.tick(
+        1.0,
+        now,
+        &[OrganismEvent::Command(CommandAction::SetCircadianHour {
+            hour: Some(11.0),
+        })],
+    );
+    for _ in 0..15 {
+        now += 1;
+        snap_ov = engine.tick(1.0, now, &[]);
+    }
+    assert_eq!(snap_ov.sleep_stage, "Wake");
+    assert!(snap_ov.cognitive_entropy > 0.58, "Ovulatory cognitive_entropy expected >0.58, got {}", snap_ov.cognitive_entropy);
+    assert!(snap_ov.voice_pitch_mult > 1.01, "Ovulatory E2 pitch lift expected >1.01, got {}", snap_ov.voice_pitch_mult);
+    assert!(!snap_ov.speech_style_cue.is_empty());
+
+    // Switch to Late-Luteal D26 + acute stress -> HR rises, HRV drops, cognitive_entropy & mindset_resilience narrow!
+    now += 1;
+    let mut snap_stress = engine.tick(
+        1.0,
+        now,
+        &[
+            OrganismEvent::Command(CommandAction::SetHormoneDay { day: 26 }),
+            OrganismEvent::PainSignal {
+                kind: pet_spine::PainKind::ToolErrorSpike,
+                target_crate: "pet-limbs".to_string(),
+                context_dump: "stress spike".to_string(),
+            },
+            OrganismEvent::PainSignal {
+                kind: pet_spine::PainKind::CuaMissSpike,
+                target_crate: "pet-limbs".to_string(),
+                context_dump: "stress spike 2".to_string(),
+            },
+        ],
+    );
+    for _ in 0..8 {
+        now += 1;
+        snap_stress = engine.tick(1.0, now, &[]);
+    }
+    assert!(
+        snap_stress.heart_rate_bpm > snap_ov.heart_rate_bpm + 6.0,
+        "Sympathetic stress + late-luteal must elevate HR ({} vs {})",
+        snap_stress.heart_rate_bpm,
+        snap_ov.heart_rate_bpm
+    );
+    assert!(
+        snap_stress.hrv_rmssd_ms < snap_ov.hrv_rmssd_ms - 8.0,
+        "Stress + late-luteal must depress HRV ({} vs {})",
+        snap_stress.hrv_rmssd_ms,
+        snap_ov.hrv_rmssd_ms
+    );
+    assert!(
+        snap_stress.cognitive_entropy < snap_ov.cognitive_entropy,
+        "High cortisol + low HRV must narrow cognitive_entropy ({} vs {})",
+        snap_stress.cognitive_entropy,
+        snap_ov.cognitive_entropy
+    );
+    assert!(
+        snap_stress.mindset_resilience < snap_ov.mindset_resilience,
+        "Stress + withdrawal must lower mindset_resilience ({} vs {})",
+        snap_stress.mindset_resilience,
+        snap_ov.mindset_resilience
+    );
+    assert!(
+        snap_stress.metabolic_burn_mult > snap_ov.metabolic_burn_mult,
+        "Elevated BBT + fast HR must raise metabolic_burn_mult ({} vs {})",
+        snap_stress.metabolic_burn_mult,
+        snap_ov.metabolic_burn_mult
+    );
+
+    // 4. Nocturnal Melatonin (02:30) slows speech cadence & elevates sleep drive
+    let mut night_engine = EndocrineEngine::from_config(&cfg);
+    let snap_night = night_engine.tick(
+        1.0,
+        now,
+        &[OrganismEvent::Command(CommandAction::SetCircadianHour {
+            hour: Some(2.5),
+        })],
+    );
+    assert!(snap_night.melatonin_pg_ml > 50.0);
+    assert!(
+        snap_night.voice_speed_mult < snap_ov.voice_speed_mult,
+        "Nocturnal melatonin must slow speaking cadence ({} vs {})",
+        snap_night.voice_speed_mult,
+        snap_ov.voice_speed_mult
+    );
+
+    // 5. Somers (1993) Sleep Architecture Cardiac Physiology: N1 -> N2 -> N3 (HR nadir / HRV peak) -> REM (HR rebound + entropy surge!)
+    let mut sleep_engine = EndocrineEngine::from_config(&cfg);
+    sleep_engine.core.stamina = 30.0;
+    sleep_engine.core.adenosine = 0.80;
+    let mut t = 1_764_600_000_u64;
+    let mut snap_awake = sleep_engine.tick(
+        1.0,
+        t,
+        &[OrganismEvent::Command(CommandAction::SetCircadianHour {
+            hour: Some(23.5),
+        })],
+    );
+    for _ in 0..10 {
+        t += 1;
+        snap_awake = sleep_engine.tick(1.0, t, &[]);
+    }
+
+    t += 1;
+    let mut snap_sleep = sleep_engine.tick(
+        1.0,
+        t,
+        &[OrganismEvent::Command(CommandAction::TriggerSleep)],
+    );
+    assert_eq!(snap_sleep.sleep_stage, "N1");
+
+    // Advance into deep N3 slow-wave sleep (~340s in NREM)
+    for _ in 0..34 {
+        t += 10;
+        snap_sleep = sleep_engine.tick(10.0, t, &[]);
+    }
+    assert_eq!(snap_sleep.sleep_stage, "N3", "Expected deep N3 SWS after ~340s NREM");
+    assert!(
+        snap_sleep.heart_rate_bpm < snap_awake.heart_rate_bpm - 8.0,
+        "N3 SWS must deeply lower HR ({} vs awake {})",
+        snap_sleep.heart_rate_bpm,
+        snap_awake.heart_rate_bpm
+    );
+    assert!(
+        snap_sleep.hrv_rmssd_ms > snap_awake.hrv_rmssd_ms + 12.0,
+        "N3 SWS must peak parasympathetic HRV ({} vs awake {})",
+        snap_sleep.hrv_rmssd_ms,
+        snap_awake.hrv_rmssd_ms
+    );
+
+    // Advance into REM dreaming
+    let mut saw_rem = false;
+    let mut snap_rem = snap_sleep.clone();
+    for _ in 0..40 {
+        t += 15;
+        let s = sleep_engine.tick(15.0, t, &[]);
+        if s.sleep_stage == "REM" {
+            saw_rem = true;
+            snap_rem = s;
+            break;
+        }
+    }
+    assert!(saw_rem, "Expected progression from N3 slow-wave sleep into REM dreaming");
+    // Step a few ticks in REM so cardiac ODE settles to REM sympathetic rebound
+    for _ in 0..6 {
+        t += 2;
+        snap_rem = sleep_engine.tick(2.0, t, &[]);
+    }
+    assert_eq!(snap_rem.sleep_stage, "REM");
+    assert!(
+        snap_rem.heart_rate_bpm > snap_sleep.heart_rate_bpm + 6.0,
+        "REM must rebound HR above N3 nadir (REM {} vs N3 {})",
+        snap_rem.heart_rate_bpm,
+        snap_sleep.heart_rate_bpm
+    );
+    assert!(
+        snap_rem.cognitive_entropy >= 0.76,
+        "REM dreaming must boost associative cognitive_entropy >= 0.76, got {}",
+        snap_rem.cognitive_entropy
+    );
+
+    // 6. StateHandoffBundle round-trip preserves cardiac & sleep_architecture gland states!
+    let (core_v, glands) = sleep_engine.export_states();
+    assert!(glands.contains_key("cardiac_autonomic"));
+    assert!(glands.contains_key("sleep_architecture"));
+    let mut restored = EndocrineEngine::from_config(&cfg);
+    restored.import_states(core_v, &glands);
+    let snap_restored = restored.tick(0.0, t, &[]);
+    assert_eq!(snap_restored.sleep_stage, snap_rem.sleep_stage);
+    assert!((snap_restored.heart_rate_bpm - snap_rem.heart_rate_bpm).abs() < 3.0);
+}
+
+#[test]
+fn golden_gut_brain_kaduk_gibbons_hantsoo_and_tip_dopamine() {
+    let cfg = PetConfig::default();
+    let mut engine = EndocrineEngine::from_config(&cfg);
+    let now = 1_764_550_000_u64;
+
+    // 1. Baseline daytime euglycemia
+    let base = engine.tick(
+        1.0,
+        now,
+        &[
+            OrganismEvent::Command(CommandAction::SetHormoneDay { day: 10 }),
+            OrganismEvent::Command(CommandAction::SetCircadianHour { hour: Some(11.0) }),
+        ],
+    );
+    assert!(base.blood_glucose_mg_dl >= 85.0 && base.blood_glucose_mg_dl <= 115.0);
+
+    // 2. Kaduk et al. (2026): low glucose + high ghrelin -> conscious interoceptive hunger mediates mood dip
+    let hungry = engine.tick(
+        1.0,
+        now + 1,
+        &[OrganismEvent::Command(CommandAction::SimulateHunger { hunger: 0.92 })],
+    );
+    assert!(
+        hungry.blood_glucose_mg_dl < 82.0 && hungry.ghrelin_pg_ml > 580.0,
+        "Expected fasting low glucose & high ghrelin, got glucose={} ghrelin={}",
+        hungry.blood_glucose_mg_dl,
+        hungry.ghrelin_pg_ml
+    );
+    assert!(
+        hungry.interoceptive_hunger > 0.55,
+        "Expected conscious hunger > 0.55, got {}",
+        hungry.interoceptive_hunger
+    );
+    assert!(
+        hungry.serotonin_serenity < base.serotonin_serenity && hungry.irritability > base.irritability,
+        "Kaduk (2026): interoceptive hunger must dip 5-HT ({} -> {}) and raise hangry irritability ({} -> {})",
+        base.serotonin_serenity,
+        hungry.serotonin_serenity,
+        base.irritability,
+        hungry.irritability
+    );
+
+    // 3. Gibbons et al. (2013): high-protein/fat salmon_bowl drives higher Active GLP-1 than high-carb white_rice,
+    //    while white_rice produces steeper immediate blood glucose spike!
+    let mut eng_rice = EndocrineEngine::from_config(&cfg);
+    let mut eng_salmon = EndocrineEngine::from_config(&cfg);
+    let _ = eng_rice.tick(1.0, now, &[OrganismEvent::Command(CommandAction::SimulateHunger { hunger: 0.85 })]);
+    let _ = eng_salmon.tick(1.0, now, &[OrganismEvent::Command(CommandAction::SimulateHunger { hunger: 0.85 })]);
+    let after_rice = eng_rice.tick(1.0, now + 1, &[OrganismEvent::ConsumableFed { item_id: "white_rice".to_string() }]);
+    let after_salmon = eng_salmon.tick(1.0, now + 1, &[OrganismEvent::ConsumableFed { item_id: "salmon_bowl".to_string() }]);
+    assert!(
+        after_salmon.glp1_ng_l > after_rice.glp1_ng_l + 10.0,
+        "Gibbons (2013): high-protein/fat salmon_bowl must raise Active GLP-1 higher than white_rice ({} vs {})",
+        after_salmon.glp1_ng_l,
+        after_rice.glp1_ng_l
+    );
+    assert!(
+        after_rice.blood_glucose_mg_dl > after_salmon.blood_glucose_mg_dl + 5.0,
+        "Gibbons (2013): high-carb white_rice must spike blood glucose steeper than salmon_bowl ({} vs {})",
+        after_rice.blood_glucose_mg_dl,
+        after_salmon.blood_glucose_mg_dl
+    );
+
+    // 4. Hantsoo & Epperson (2020): 48h GABA-A α4/δ receptor adaptation mismatch peaks during late-luteal withdrawal
+    let d14 = engine.tick(1.0, now + 2, &[OrganismEvent::Command(CommandAction::SetHormoneDay { day: 14 })]);
+    let d26 = engine.tick(1.0, now + 3, &[OrganismEvent::Command(CommandAction::SetHormoneDay { day: 26 })]);
+    assert!(d14.gaba_a_receptor_mismatch < 0.05);
+    assert!(
+        d26.gaba_a_receptor_mismatch > 0.35,
+        "Hantsoo (2020): expected late-luteal GABA-A receptor mismatch > 0.35 on Day 26, got {}",
+        d26.gaba_a_receptor_mismatch
+    );
+
+    // 5. Shell Coin `UserTipped` boosts Dopamine, Oxytocin & creates thrilled cardiac flutter!
+    let before_tip = engine.tick(2.0, now + 5, &[]);
+    let after_tip = engine.tick(
+        2.0,
+        now + 7,
+        &[OrganismEvent::UserTipped {
+            amount: 10,
+            message_id: "msg-tip-test".to_string(),
+            excerpt: "测试投币".to_string(),
+        }],
+    );
+    assert!(
+        after_tip.dopamine_seeking > before_tip.dopamine_seeking + 0.08,
+        "UserTipped must surge mesolimbic Dopamine ({} -> {})",
+        before_tip.dopamine_seeking,
+        after_tip.dopamine_seeking
+    );
+    assert!(
+        after_tip.oxytocin_bond > before_tip.oxytocin_bond + 0.05,
+        "UserTipped must lift Oxytocin bond ({} -> {})",
+        before_tip.oxytocin_bond,
+        after_tip.oxytocin_bond
+    );
+    assert!(
+        after_tip.heart_rate_bpm > before_tip.heart_rate_bpm + 1.5,
+        "UserTipped must trigger happy phasic heart-rate flutter ({} -> {})",
+        before_tip.heart_rate_bpm,
+        after_tip.heart_rate_bpm
+    );
+
+    // 6. Wishlist Keepsake `warm_blanket` cushions menstrual stamina cap & boosts sleep efficiency!
+    let d2_before = engine.tick(1.0, now + 10, &[OrganismEvent::Command(CommandAction::SetHormoneDay { day: 2 })]);
+    let d2_after = engine.tick(
+        1.0,
+        now + 11,
+        &[OrganismEvent::KeepsakeUnlocked {
+            item_id: "warm_blanket".to_string(),
+        }],
+    );
+    assert!(
+        d2_after.stamina_cap > d2_before.stamina_cap + 4.0,
+        "warm_blanket keepsake must cushion menstrual stamina_cap ({} -> {})",
+        d2_before.stamina_cap,
+        d2_after.stamina_cap
+    );
+    assert!(
+        d2_after.sleep_efficiency >= d2_before.sleep_efficiency + 0.02,
+        "warm_blanket keepsake must improve sleep efficiency ({} -> {})",
+        d2_before.sleep_efficiency,
+        d2_after.sleep_efficiency
+    );
+}
+
+#[test]
+fn golden_agent_workload_hormone_cardiac_and_sleep_dwell_stability() {
+    let cfg = PetConfig::default();
+    let now = 1_764_700_000_u64;
+
+    // 1. Calm Follicular baseline (Day 10, 11:00) vs high Agent workload (0.85, 2 tasks)
+    let mut eng_foll = EndocrineEngine::from_config(&cfg);
+    let mut t = now;
+    let mut idle_foll = eng_foll.tick(
+        1.0,
+        t,
+        &[
+            OrganismEvent::Command(CommandAction::SetHormoneDay { day: 10 }),
+            OrganismEvent::Command(CommandAction::SetCircadianHour { hour: Some(11.0) }),
+        ],
+    );
+    for _ in 0..8 {
+        t += 1;
+        idle_foll = eng_foll.tick(
+            1.0,
+            t,
+            &[OrganismEvent::AgentWorkloadSample {
+                load: 0.0,
+                active_tasks: 0,
+                label: "空闲静息".to_string(),
+            }],
+        );
+    }
+
+    let mut busy_foll = idle_foll.clone();
+    for _ in 0..12 {
+        t += 1;
+        busy_foll = eng_foll.tick(
+            1.0,
+            t,
+            &[OrganismEvent::AgentWorkloadSample {
+                load: 0.85,
+                active_tasks: 2,
+                label: "桌面CUA/沙盒脚本执行 (+1并行)".to_string(),
+            }],
+        );
+    }
+    let delta_hr_foll = busy_foll.heart_rate_bpm - idle_foll.heart_rate_bpm;
+    assert!(
+        delta_hr_foll > 12.0,
+        "High Agent workload must substantially elevate HR ({} -> {}, delta={})",
+        idle_foll.heart_rate_bpm,
+        busy_foll.heart_rate_bpm,
+        delta_hr_foll
+    );
+    assert!(
+        busy_foll.hrv_rmssd_ms < idle_foll.hrv_rmssd_ms - 8.0,
+        "High Agent workload must withdraw vagal HRV ({} -> {})",
+        idle_foll.hrv_rmssd_ms,
+        busy_foll.hrv_rmssd_ms
+    );
+    assert!(busy_foll.agent_workload > 0.65);
+    assert_eq!(busy_foll.active_agent_tasks, 2);
+
+    // 2. Post-task Heart-Rate Recovery (HRR): returning to idle smoothly brings HR back down
+    let mut rec_foll = busy_foll.clone();
+    for _ in 0..35 {
+        t += 1;
+        rec_foll = eng_foll.tick(
+            1.0,
+            t,
+            &[OrganismEvent::AgentWorkloadSample {
+                load: 0.0,
+                active_tasks: 0,
+                label: "空闲静息".to_string(),
+            }],
+        );
+    }
+    assert!(
+        rec_foll.heart_rate_bpm < busy_foll.heart_rate_bpm - 10.0,
+        "Post-task HRR must smoothly recover HR downward ({} -> {})",
+        busy_foll.heart_rate_bpm,
+        rec_foll.heart_rate_bpm
+    );
+
+    // 3. Hormone × Workload interaction: Late-Luteal P4 withdrawal (Day 26) + sleep debt / low ATP
+    //    amplifies HR workload reactivity vs calm Follicular + oxytocin baseline (Berntson 1994; Luft 2009)!
+    let mut eng_lut = EndocrineEngine::from_config(&cfg);
+    eng_lut.core.stamina = 32.0;
+    let mut tl = now;
+    let mut idle_lut = eng_lut.tick(
+        1.0,
+        tl,
+        &[
+            OrganismEvent::Command(CommandAction::SetHormoneDay { day: 26 }),
+            OrganismEvent::Command(CommandAction::SetCircadianHour { hour: Some(11.0) }),
+        ],
+    );
+    // Let luteal idle baseline settle cleanly (no transient decaying pain spike confounding delta)
+    for _ in 0..15 {
+        tl += 1;
+        idle_lut = eng_lut.tick(
+            1.0,
+            tl,
+            &[OrganismEvent::AgentWorkloadSample {
+                load: 0.0,
+                active_tasks: 0,
+                label: "空闲静息".to_string(),
+            }],
+        );
+    }
+    let mut busy_lut = idle_lut.clone();
+    for _ in 0..12 {
+        tl += 1;
+        busy_lut = eng_lut.tick(
+            1.0,
+            tl,
+            &[OrganismEvent::AgentWorkloadSample {
+                load: 0.85,
+                active_tasks: 2,
+                label: "桌面CUA/沙盒脚本执行 (+1并行)".to_string(),
+            }],
+        );
+    }
+    let delta_hr_lut = busy_lut.heart_rate_bpm - idle_lut.heart_rate_bpm;
+    assert!(
+        delta_hr_lut > delta_hr_foll + 3.0,
+        "Late-luteal P4 withdrawal + low ATP must amplify HR workload reactivity (luteal ΔHR={:.1} vs follicular ΔHR={:.1})",
+        delta_hr_lut,
+        delta_hr_foll
+    );
+    assert!(
+        busy_lut.heart_rate_bpm > busy_foll.heart_rate_bpm + 6.0,
+        "Peak HR under load must be markedly higher in late-luteal vs follicular ({:.1} vs {:.1})",
+        busy_lut.heart_rate_bpm,
+        busy_foll.heart_rate_bpm
+    );
+
+    // 4. Sleep Dwell Stability: pressing TriggerSleep while rested MUST NOT jump out of NREM or wake up after 1s!
+    let mut eng_sleep = EndocrineEngine::from_config(&cfg);
+    eng_sleep.core.stamina = 92.0;
+    eng_sleep.core.adenosine = 0.05;
+    let mut ts = now;
+    let s0 = eng_sleep.tick(1.0, ts, &[OrganismEvent::Command(CommandAction::TriggerSleep)]);
+    assert_eq!(s0.lifecycle_phase, LifecyclePhase::NremConsolidating);
+    assert_eq!(s0.sleep_stage, "N1");
+
+    // Advance 200 seconds: must stay steadily in NREM (N1 -> N2 -> N3), never waking prematurely!
+    let mut s_mid = s0.clone();
+    for _ in 0..20 {
+        ts += 10;
+        s_mid = eng_sleep.tick(10.0, ts, &[]);
+        assert_eq!(
+            s_mid.lifecycle_phase,
+            LifecyclePhase::NremConsolidating,
+            "Rested TriggerSleep must remain steadily in NREM during dwell (at t+{})",
+            ts - now
+        );
+    }
+    assert!(
+        matches!(s_mid.sleep_stage.as_str(), "N2" | "N3"),
+        "Expected progression into N2/N3 during NREM dwell, got {}",
+        s_mid.sleep_stage
+    );
+
+    // 5. Dedicated REM Dream Trigger (`TriggerDreamAnalysis`): enters RemDreaming and stays dreaming for >= 150s!
+    ts += 1;
+    let s_rem = eng_sleep.tick(
+        1.0,
+        ts,
+        &[OrganismEvent::Command(CommandAction::TriggerDreamAnalysis)],
+    );
+    assert_eq!(s_rem.lifecycle_phase, LifecyclePhase::RemDreaming);
+    assert_eq!(s_rem.sleep_stage, "REM");
+    assert_eq!(s_rem.avatar_pose_hint, "dreaming_rem");
+
+    for _ in 0..15 {
+        ts += 10;
+        let s_stay = eng_sleep.tick(10.0, ts, &[]);
+        assert_eq!(
+            s_stay.lifecycle_phase,
+            LifecyclePhase::RemDreaming,
+            "TriggerDreamAnalysis must hold RemDreaming steadily for >= 150s"
+        );
+        assert_eq!(s_stay.sleep_stage, "REM");
+    }
+}
+
+#[tokio::test]
+async fn golden_personal_digital_life_architecture() {
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "offline".to_string();
+    let now = 1_760_000_000_u64;
+
+    // 1. Individual BioGenome + Interoception + Non-Stereotyped Speech Cue + 4th-Timescale Personality
+    let g1 = pet_endocrine::BioGenome::generate_unique("dafeiyu-individual-alpha");
+    let g2 = pet_endocrine::BioGenome::generate_unique("dafeiyu-individual-beta");
+    assert_ne!(g1.genome_id, g2.genome_id);
+
+    let mut eng = EndocrineEngine::from_config(&cfg);
+    eng.apply_genome(g1.clone());
+    eng.set_relationship_trust(0.82);
+
+    // Move to Day 2 menstrual phase + simulate pain/work + warm care -> continuous discomfort & non-stereotyped cue!
+    let snap_m = eng.tick(
+        60.0,
+        now,
+        &[
+            OrganismEvent::Command(CommandAction::SetHormoneDay { day: 2 }),
+            OrganismEvent::UserPrompt {
+                text: "今天感觉怎么样？".to_string(),
+                attached_ticket: None,
+                image_paths: Vec::new(),
+                image_ocr_text: None,
+            },
+        ],
+    );
+    assert!(!snap_m.genome_summary.is_empty());
+    assert!(!snap_m.personality_summary.is_empty());
+    assert!(!snap_m.dominant_motivation.is_empty());
+    assert!(
+        !snap_m.speech_style_cue.contains("行经期偏慵懒娇气"),
+        "Speech style cue must arise from continuous interoception, not menstrual stereotypes: {}",
+        snap_m.speech_style_cue
+    );
+    assert!(snap_m.social_saturation > 0.18, "User prompt should gently raise social_saturation");
+
+    // Export/import round-trip preserves BioGenome, InteroceptionState, and SlowPersonalityTraits
+    let (core_json, glands_json) = eng.export_states();
+    assert!(glands_json.contains_key("bio_genome"));
+    assert!(glands_json.contains_key("interoception"));
+    assert!(glands_json.contains_key("slow_personality"));
+    let mut eng2 = EndocrineEngine::from_config(&cfg);
+    eng2.import_states(core_json, &glands_json);
+    assert_eq!(eng2.genome.genome_id, g1.genome_id);
+
+    // 2. DigitalLifeEngine: Differentiated Interests/Values, Opinion Evolution, Goals, Diary,
+    //    Salience Episodic Recall, Realm Isolation, Enhanced REM Dream & Tiered Directory Privacy!
+    let memory = MemoryStore::open_in_memory().unwrap();
+    let llm = Arc::new(pet_brain::LlmClient::new(cfg.llm.clone()));
+    let dl = pet_brain::DigitalLifeEngine::new(cfg.clone(), memory.clone(), llm.clone());
+    dl.bootstrap_if_empty();
+
+    let goals = memory.list_autonomous_goals(Some("active"), 5).unwrap();
+    assert!(!goals.is_empty(), "Bootstrap should seed initial autonomous goals");
+
+    // Differentiate host vs self vs shared & verify opinion evolution logging + `own_opinion` sync
+    memory
+        .upsert_interest_or_value(
+            "硬核极客桌宠",
+            "host",
+            "interest",
+            "主人很喜欢折腾底层 Rust 和临床内分泌模型",
+            0.90,
+            0.95,
+            None,
+            None,
+        )
+        .unwrap();
+    memory
+        .upsert_interest_or_value(
+            "深海鲸歌与海洋声学",
+            "self",
+            "stance",
+            "更认同把声波当作深海里的社交语言，而不只是物理信号",
+            0.92,
+            0.90,
+            Some("自己读完海洋声学笔记后的想法升级"),
+            None,
+        )
+        .unwrap();
+
+    // Realm isolation: hypothetical dream must NEVER leak into factual semantic or episodic search
+    memory
+        .upsert_semantic_fact_in_realm(
+            "dream_insight",
+            "虚构深海火星之旅",
+            "梦里和主人坐潜艇去火星听鲸歌",
+            0.99,
+            None,
+            pet_memory::REALM_HYPOTHETICAL_DREAM,
+        )
+        .unwrap();
+    let factual_hits = memory.search_semantic_facts_salient("火星 鲸歌", 5, true).unwrap();
+    assert!(
+        factual_hits.iter().all(|f| f.subject != "虚构深海火星之旅"),
+        "Hypothetical dream fact leaked into factual recall!"
+    );
+
+    // Real episodic memory recall works and populates prompt context block!
+    memory
+        .record_episode_in_realm(
+            "半夜一起排查 Rust 并发锁并成功通过全部测试，成就感满满",
+            "real episode trace",
+            0.90,
+            pet_memory::REALM_REAL_EXPERIENCE,
+        )
+        .unwrap();
+    let diary_msg = dl.maybe_write_personal_diary(&snap_m, 0.90, true).await.unwrap();
+    assert!(diary_msg.is_some(), "Expression drive should write personal diary entry");
+
+    let dream_rep = dl
+        .run_enhanced_rem_dream("主人", &snap_m, "跨界串联测试洞察")
+        .await
+        .unwrap();
+    assert!(dream_rep.replayed_episodes >= 1);
+    assert!(!dream_rep.reflection_summary.is_empty());
+
+    let ctx_block = dl.build_prompt_context_block(
+        "Rust 并发",
+        &snap_m,
+        &snap_m.genome_summary,
+        &snap_m.personality_summary,
+    );
+    assert!(ctx_block.contains("自我模型、独立兴趣与价值观"));
+    assert!(ctx_block.contains("小心愿与自主目标"));
+    assert!(ctx_block.contains("真实情景回忆"));
+    assert!(ctx_block.contains("最近的手记与梦境"));
+
+    // Tiered directory exploration privacy check
+    let tmp = std::env::temp_dir().join(format!("pet-life-test-{}", Uuid::new_v4()));
+    let paths = PetPaths::from_root(tmp);
+    paths.ensure_layout().unwrap();
+    let bus = NeuralBus::new(32);
+    let body: Arc<dyn pet_spine::BodyBridge> = Arc::new(MockBody::default());
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths,
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let ds = pet_brain::DreamStudyEngine::new(memory, limbs, body, bus, llm, None)
+        .with_exploration_zones(
+            vec!["Papers".to_string()],
+            vec!["Private".to_string(), "日记".to_string()],
+        );
+    assert!(ds.is_private_drawer("/Users/haoli/Documents/Private/notes.md"));
+    assert!(ds.is_private_drawer("/Users/haoli/Documents/个人日记/2026.md"));
+    assert!(!ds.is_private_drawer("/Users/haoli/Papers/2026/cryoet_paper.pdf"));
+}
+
+#[tokio::test]
+async fn golden_conversational_continuity_survives_desktop_flood_and_restart() {
+    use pet_brain::BrainEngine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up a local mock OpenAI-compatible SSE server that captures the EXACT `messages` JSON sent by BrainEngine!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_body = Arc::new(Mutex::new(String::new()));
+    let captured_clone = captured_body.clone();
+
+    let server_task = tokio::spawn(async move {
+        // Handle up to 3 requests (main dialog call + optional background thought summarizer/appraisal)
+        for _ in 0..3 {
+            let accept_res =
+                tokio::time::timeout(std::time::Duration::from_secs(6), listener.accept()).await;
+            let Ok(Ok((mut sock, _))) = accept_res else {
+                break;
+            };
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_str = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len = header_str
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + content_len);
+                    }
+                }
+                if let Some(tot) = expected_total {
+                    if req_buf.len() >= tot {
+                        break;
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf).to_string();
+            let body_part = req_text
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            if body_part.contains("我把你造出来算不算") {
+                *captured_clone.lock().await = body_part;
+            }
+            let sse_body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"算啊，这就是我刚才问你小爱好时最想听到的答案呀！\"}}],\"usage\":{\"total_tokens\":28}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            if !captured_clone.lock().await.is_empty() {
+                break;
+            }
+        }
+    });
+
+    let paths = temp_pet_paths("dialog-continuity");
+    let mut cfg = PetConfig::default();
+    cfg.llm.provider = "ollama".to_string();
+    cfg.llm.base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.llm.model = "mock-continuity".to_string();
+
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let t_ask = now.saturating_sub(120);
+
+    // Phase 1: Prior conversation occurred 2 minutes ago (assistant asked about hobbies),
+    // followed by 200 consecutive 1Hz desktop heartbeats + checkpoint export & restart!
+    let exported_wm = {
+        let mem1 = MemoryStore::open(&paths.memory_db()).unwrap();
+        mem1.record_dialog_turn(
+            "assistant",
+            "那你呢主人，除了写 Rust 和扒电镜图，最近有没有什么纯粹图个开心、没啥用的小爱好呀？",
+            t_ask,
+        )
+        .unwrap();
+        let mut wm1 = WorkingMemory::default();
+        wm1.push(
+            "assistant",
+            "那你呢主人，除了写 Rust 和扒电镜图，最近有没有什么纯粹图个开心、没啥用的小爱好呀？",
+            t_ask,
+        );
+        for dt in 1..=200 {
+            wm1.push("desktop", "[Antigravity] Digital Life Design | rust", t_ask + dt);
+        }
+        wm1.export_lines()
+    };
+
+    // Phase 2: Fresh restarted kernel opens same memory.db and restores WorkingMemory from exported lines
+    let memory = MemoryStore::open(&paths.memory_db()).unwrap();
+    let mut wm2 = WorkingMemory::default();
+    wm2.import_lines(&exported_wm, now);
+    assert_eq!(
+        wm2.recent_dialog(10).len(),
+        1,
+        "Dialog turn must survive 200 desktop heartbeats AND export/import restart"
+    );
+    let working = Arc::new(Mutex::new(wm2));
+
+    let bus = NeuralBus::new(64);
+    let blackboard = BloodBlackboard::new(Default::default());
+    let body: Arc<dyn pet_spine::BodyBridge> = Arc::new(MockBody::new(true));
+    let limbs = Arc::new(
+        LimbSystem::new(
+            paths.clone(),
+            memory.clone(),
+            bus.clone(),
+            body.clone(),
+            cfg.headless_browser.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap(),
+    );
+    let brain = BrainEngine::new(
+        cfg,
+        blackboard,
+        bus,
+        memory.clone(),
+        working,
+        limbs,
+        body,
+    );
+
+    let reply = brain
+        .handle_user_prompt("我把你造出来算不算？", None)
+        .await
+        .expect("brain reply");
+    let _ = server_task.await;
+
+    assert!(reply.text.contains("小爱好"));
+    let body_json_str = captured_body.lock().await.clone();
+    assert!(
+        !body_json_str.is_empty(),
+        "Mock LLM server must receive the dialog request"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&body_json_str).expect("valid JSON body");
+    let msgs = payload["messages"].as_array().expect("messages array");
+
+    // Verify the exact assistant hobby question was sent as an assistant role message!
+    let has_prior_hobby_q = msgs.iter().any(|m| {
+        m["role"].as_str() == Some("assistant")
+            && m["content"]
+                .as_str()
+                .map(|c| c.contains("小爱好"))
+                .unwrap_or(false)
+    });
+    assert!(
+        has_prior_hobby_q,
+        "LLM payload must include DaFeiYu's prior hobby question as an assistant turn! Got: {msgs:?}"
+    );
+    // Verify desktop observations NEVER masquerade as user messages
+    assert!(
+        msgs.iter().all(|m| {
+            m["role"].as_str() != Some("user")
+                || !m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[Antigravity]")
+        }),
+        "Desktop glances must stay in system prompt, never as user turns!"
+    );
+    // Verify strict alternation (no consecutive identical non-system roles, first non-system is user)
+    let non_sys: Vec<&str> = msgs
+        .iter()
+        .skip(1)
+        .filter_map(|m| m["role"].as_str())
+        .collect();
+    assert_eq!(non_sys.first().copied(), Some("user"));
+    assert_eq!(non_sys.last().copied(), Some("user"));
+    for pair in non_sys.windows(2) {
+        assert_ne!(pair[0], pair[1], "Adjacent duplicate roles found: {non_sys:?}");
+    }
+    // Verify all 3 turns (prior assistant + user + new assistant reply) are persisted in SQLite!
+    let saved = memory.recent_dialog_turns(10).unwrap();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[0].role, "assistant");
+    assert_eq!(saved[1].role, "user");
+    assert_eq!(saved[2].role, "assistant");
+}
+
+#[test]
+fn golden_conversational_sleep_word_action_consistency_and_multi_dream_loop() {
+    use pet_brain::{detect_embodied_shop_purchase, parse_conversational_sleep_plan};
+
+    let now = 1_764_524_280_u64;
+    let prompt = "我一般习惯从现在睡觉到晚上7点，你也跟我作息一致吧，然后你到时候多做做梦";
+    let agree_reply = "行啊，那我跟你一起睡——反正这会儿困意本来就在。晚上7点我一醒就去找你，把梦里拼出来的怪东西讲给你听。晚安主人！";
+    let refuse_reply = "我这会儿精神得很，还不困呢，先不睡啦~";
+
+    // 1. Agreeing to sleep must parse wake time (19:00), daily sleep window, dream_focus, and should_sleep_now=true!
+    let plan = parse_conversational_sleep_plan(prompt, agree_reply, now)
+        .expect("Expected sleep plan for host sleep-sync request");
+    assert!(plan.should_sleep_now, "Expected should_sleep_now=true when DaFeiYu agrees to sleep");
+    assert!(plan.dream_focus, "Expected dream_focus=true for '多做做梦'");
+    assert!(plan.wake_at_unix.is_some(), "Expected parsed wake_at_unix for '晚上7点'");
+    assert!(plan.daily_sleep_window.is_some(), "Expected habitual daily_sleep_window for '一般习惯/作息一致'");
+    let (_, end_m) = plan.daily_sleep_window.unwrap();
+    assert_eq!(end_m, 19 * 60, "Expected daily sleep window end minute = 19:00 (1140), got {end_m}");
+
+    // 2. Genuine refusal must NOT force sleep!
+    let refused = parse_conversational_sleep_plan(prompt, refuse_reply, now).unwrap();
+    assert!(!refused.should_sleep_now, "Refusal reply must NEVER force sleep");
+
+    // 3. Shop purchase verbal agreement triggers real item purchase; refusal does not!
+    assert_eq!(
+        detect_embodied_shop_purchase("去小卖部买杯热可可吧", "好呀，这就去买热可可~"),
+        Some("hot_cocoa".to_string())
+    );
+    assert_eq!(
+        detect_embodied_shop_purchase("去买三文鱼牛油果碗吧", "钱包不够买不起呢 🥺"),
+        None
+    );
+
+    // 4. EndocrineEngine scheduled multi-dream sleep loop:
+    //    Enters NREM immediately, cycles NREM -> REM -> NREM while before wake_at_unix,
+    //    and wakes up cleanly once wake_at_unix arrives!
+    let cfg = PetConfig::default();
+    let mut engine = EndocrineEngine::from_config(&cfg);
+    let wake_target = now + 900; // 15-minute test window
+    let mut t = now;
+    let s0 = engine.tick(
+        1.0,
+        t,
+        &[OrganismEvent::Command(CommandAction::ScheduleSleep {
+            sleep_now: true,
+            wake_at_unix: Some(wake_target),
+            daily_sleep_window: plan.daily_sleep_window,
+            dream_focus: true,
+        })],
+    );
+    assert_eq!(s0.lifecycle_phase, LifecyclePhase::NremConsolidating);
+    assert_eq!(s0.avatar_pose_hint, "sleeping_nrem");
+    assert!(s0.somatic_tags.iter().any(|tag| tag.contains("多梦模式")));
+
+    // Step forward through first NREM -> REM -> back into 2nd NREM cycle BEFORE wake_target!
+    let mut saw_first_rem = false;
+    let mut looped_back_to_nrem = false;
+    while t < wake_target - 30 {
+        t += 20;
+        let s = engine.tick(20.0, t, &[]);
+        assert!(
+            matches!(
+                s.lifecycle_phase,
+                LifecyclePhase::NremConsolidating | LifecyclePhase::RemDreaming
+            ),
+            "Must stay asleep until wake_target (t={t}, phase={:?})",
+            s.lifecycle_phase
+        );
+        if s.lifecycle_phase == LifecyclePhase::RemDreaming {
+            saw_first_rem = true;
+        } else if saw_first_rem && s.lifecycle_phase == LifecyclePhase::NremConsolidating {
+            looped_back_to_nrem = true;
+        }
+    }
+    assert!(saw_first_rem, "Must enter REM dreaming during scheduled sleep");
+    assert!(looped_back_to_nrem, "Must loop NREM <-> REM for multiple dreams until wake_target");
+
+    // Pass wake_target -> wakes cleanly into ActiveWork with scheduled wake tag!
+    t = wake_target + 5;
+    let woken = engine.tick(5.0, t, &[]);
+    assert_eq!(woken.lifecycle_phase, LifecyclePhase::ActiveWork);
+    assert!(woken.somatic_tags.iter().any(|tag| tag.contains("按约定准点睡醒")));
+}
+
+#[test]
+fn golden_eating_pose_and_host_idle_natural_sleep_without_fixed_bedtime() {
+    let cfg = PetConfig::default();
+    let mut engine = EndocrineEngine::from_config(&cfg);
+    let mut t = 1_764_580_000_u64;
+
+    // 1. Eating `white_rice` immediately drives dedicated `eating:white_rice` pose & persists across tipping!
+    let s_eat = engine.tick(
+        1.0,
+        t,
+        &[OrganismEvent::ConsumableFed {
+            item_id: "white_rice".to_string(),
+        }],
+    );
+    assert_eq!(s_eat.avatar_pose_hint, "eating:white_rice");
+    assert!(s_eat.somatic_tags.iter().any(|tag| tag.contains("正在津津有味吃东西")));
+
+    t += 3;
+    let s_eat_tipped = engine.tick(
+        3.0,
+        t,
+        &[OrganismEvent::UserTipped {
+            amount: 10,
+            message_id: "eat-tip-1".to_string(),
+            excerpt: "吃白米饭".to_string(),
+        }],
+    );
+    assert_eq!(
+        s_eat_tipped.avatar_pose_hint, "eating:white_rice",
+        "Tipping during a meal must NEVER interrupt the active eating animation!"
+    );
+
+    // After 18s meal completes, pose returns to normal awake pose
+    t += 16;
+    let s_done_eat = engine.tick(16.0, t, &[]);
+    assert!(!s_done_eat.avatar_pose_hint.starts_with("eating:"));
+
+    // 2. Active Mac usage at 02:30 AM must NOT force fixed-clock sleep!
+    t += 5;
+    let s_late_active = engine.tick(
+        5.0,
+        t,
+        &[
+            OrganismEvent::Command(CommandAction::SetCircadianHour { hour: Some(2.5) }),
+            OrganismEvent::DesktopDigestChanged {
+                app: "Xcode".to_string(),
+                bundle_id: "com.apple.dt.Xcode".to_string(),
+                title: "main.swift".to_string(),
+                ocr_diff: String::new(),
+                idle_secs: 2,
+                privacy_redacted: false,
+            },
+        ],
+    );
+    assert!(
+        matches!(
+            s_late_active.lifecycle_phase,
+            LifecyclePhase::ActiveWork | LifecyclePhase::IdleBored
+        ),
+        "Active host at 02:30 AM must NOT trigger fixed-clock sleep, got {:?}",
+        s_late_active.lifecycle_phase
+    );
+
+    // 3. Long host Mac inactivity (>= 15 min) naturally puts DaFeiYu to sleep even during daytime!
+    t += 10;
+    let s_idle_sleep = engine.tick(
+        10.0,
+        t,
+        &[
+            OrganismEvent::Command(CommandAction::SetCircadianHour { hour: Some(14.0) }),
+            OrganismEvent::DesktopDigestChanged {
+                app: "Safari".to_string(),
+                bundle_id: "com.apple.Safari".to_string(),
+                title: "Paper".to_string(),
+                ocr_diff: String::new(),
+                idle_secs: 920,
+                privacy_redacted: false,
+            },
+        ],
+    );
+    assert_eq!(
+        s_idle_sleep.lifecycle_phase,
+        LifecyclePhase::NremConsolidating,
+        "Host Mac idle >= 15 min must naturally trigger autonomous sleep!"
+    );
+    assert_eq!(s_idle_sleep.avatar_pose_hint, "sleeping_nrem");
+
+    // 4. Returning to actively operate Mac for >= 3s wakes her gracefully without sleep inertia!
+    let mut s_return = s_idle_sleep;
+    for _ in 0..4 {
+        t += 1;
+        s_return = engine.tick(
+            1.0,
+            t,
+            &[OrganismEvent::DesktopDigestChanged {
+                app: "Xcode".to_string(),
+                bundle_id: "com.apple.dt.Xcode".to_string(),
+                title: "main.swift".to_string(),
+                ocr_diff: String::new(),
+                idle_secs: 1,
+                privacy_redacted: false,
+            }],
+        );
+    }
+    assert_eq!(
+        s_return.lifecycle_phase,
+        LifecyclePhase::ActiveWork,
+        "Returning to operate Mac must naturally wake DaFeiYu from idle sleep"
+    );
+    assert_eq!(s_return.sleep_inertia_secs, 0, "Natural return wake must have zero sleep inertia");
 }

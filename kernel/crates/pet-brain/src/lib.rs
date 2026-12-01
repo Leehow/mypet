@@ -1,17 +1,25 @@
 pub mod brain;
 pub mod computer_task;
 pub mod curiosity;
+pub mod digital_life;
 pub mod dream_study;
 pub mod expressions;
 pub mod jev;
 pub mod llm;
 pub mod nociceptor;
+pub mod skills;
+pub mod terminal_task;
+pub mod web_search;
 
 pub use brain::*;
 pub use computer_task::*;
 pub use curiosity::*;
+pub use digital_life::*;
 pub use dream_study::*;
 pub use expressions::*;
 pub use jev::*;
 pub use llm::*;
 pub use nociceptor::*;
+pub use skills::*;
+pub use terminal_task::*;
+pub use web_search::*;

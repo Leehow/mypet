@@ -45,8 +45,9 @@
 open "大肥鱼.app"
 ```
 - **开箱即活**：双击 `大肥鱼.app` 后应用会自动拉起内置的 `pet-stem` + `pet-kernel`，无需手工在终端启动守护进程。
-- **首次启动引导**：第一次打开自动弹出「欢迎领养大肥鱼」窗口，可直接一键跳转 `grok login` 登录 Grok 4.7 或粘贴 `OPENCODE_GO_API_KEY` 使用 DeepSeek V4.1 Flash（自动保存到 `~/.pet/live/config.toml` 并热重载）。
-- **右键大肥鱼**：随时打开设置/账号中心、切换大脑模型、投喂大白米饭/美式/热可可/暖贴、预览 8 组大肥鱼情绪动画（支持在设置里直接调用 `grok` CLI 生成新情绪 4 帧动画并自动绿幕抠图替换！）、触发静默无头冲浪或调节作息。
+- **首次启动引导（OpenAI 兼容优先，无需 Grok / Jev）**：第一次打开自动弹出「欢迎领养大肥鱼」窗口，首屏直接配置任意 OpenAI 兼容模型（OpenAI / DeepSeek / 通义千问 / OpenRouter / JellyToken / 本地 Ollama 等，自动保存到 `~/.pet/live/config.toml` 并热重载）；Grok CLI、OpenCode Go 与可选 TypeSafe Jev 加速均收纳在下方「更多选项」折叠区中。
+- **解耦的联网搜索与 Skills 体系**：没有 Grok 时自动通过内置静默无头浏览器（Bing / DuckDuckGo / Baidu / Wikipedia / Hacker News / arXiv 多引擎级联）+ **Jev 或当前大模型筛选候选网页 + 并发精读正文 + 主模型流式生成**完成实时联网问答；并支持在 `~/.pet/workbench/skills/*/SKILL.md` 热扩展自定义技能。
+- **右键大肥鱼**：随时打开设置/模型配置、切换大脑模型、投喂大白米饭/美式/热可可/暖贴、预览 10 位 AI 娘 × 100 组情绪动画、触发静默无头冲浪或调节作息。
 
 ### 方式 B：命令行开发模式
 ```bash
@@ -54,11 +55,11 @@ open "大肥鱼.app"
 ./scripts/dev.sh
 ```
 
-按需编辑 `~/.pet/live/config.toml`，或通过环境变量配置大模型（支持与 `chatcoc` 相同的 **Grok CLI** 与 **OpenCode Go DeepSeek V4.1 Flash** 双模型源，并可在悬浮窗 HUD / 右键菜单 / 菜单栏中一键热切换）：
-- **Grok 4.7（`grok-cli`，默认 `grok-4.7-build-fast`，`reasoning_effort = "low"`）**：在终端执行 `grok login` 生成 `~/.grok/auth.json`，自动复用会话令牌与本机 `grok --version` 请求头直连 `cli-chat-proxy.grok.com`（SSE 流式）。
-- **OpenCode Go DeepSeek V4.1 Flash（`opencode-go`，默认 `deepseek-v4.1-flash`，`reasoning_effort = "none"`）**：设置环境变量 `OPENCODE_GO_API_KEY`（或在 `~/.pet/live/config.toml` 中填写 `opencode_api_key`），直连 `https://opencode.ai/inference/go/v1/chat/completions`（不思考极速首字）。
-- **`auto` 生理自适应双模调度**：精力充沛时调用 Grok 4.7 深度推理；低体力/疲惫或后台快速摘要优先调度 DeepSeek V4.1 Flash；未配置任何远程密钥时也能无缝离线运行基础仿生交互与内置无头浏览器浏览。
-- 同时兼容 `OPENAI_API_KEY` / `PET_LLM_API_KEY` / `YUNWU_API_KEY` / 本地 Ollama。
+按需编辑 `~/.pet/live/config.toml`，或通过环境变量配置大模型（**OpenAI 兼容接口优先**，可选折叠中的 Grok CLI / OpenCode Go 进阶引擎，支持在右键菜单 / 菜单栏中一键热切换）：
+- **OpenAI 兼容模型（`openai-compat`，推荐默认）**：支持任意标准 `/v1/chat/completions` 接口（OpenAI、DeepSeek、通义千问、OpenRouter、JellyToken、本地 Ollama / vLLM 等），读取 `config.toml` 中的 `openai_base_url` / `openai_api_key` / `openai_model` 或环境变量 `PET_LLM_API_KEY` / `OPENAI_API_KEY` / `YUNWU_API_KEY`。
+- **解耦的 System-1 决策与筛选（`decision_backend`：`auto` / `llm` / `jev` / `heuristic`）**：负责联网搜索结果筛选、抓取页面过滤、技能路由与自主探索选链；配置了 `JEV_API_KEY` 时走 TypeSafe Jev (~0.3s)，未配置时自动由当前大模型做结构化 JSON 筛选替代（稍慢 1~2s，无需额外账号），离线时自动退回本地启发式规则。
+- **解耦的联网检索（`web_search_mode`：`auto` / `headless` / `grok` / `off`）**：在非 Grok 模式下自动走内置无头浏览器检索 + Skills 管线；当已登录 Grok CLI 且当前主引擎为 Grok 时自动叠加原生 `web_search` + `x_search`。
+- **更多进阶引擎（折叠选项）**：支持 **Grok 4.7（`grok-cli`）**（复用 `grok login` 登录态）与 **OpenCode Go DeepSeek V4.1 Flash（`opencode-go`）**（不思考极速首字）。
 
 ### 2. 一键构建并运行（脑干 + 内核 + macOS 悬浮窗）
 ```bash
@@ -88,7 +89,18 @@ open "大肥鱼.app"
 # 离线直查四维记忆库与工具表
 ./kernel/target/release/petctl --json memory tools
 ./kernel/target/release/petctl --json memory search "Rust"
+
+# DeepWood 远程控制（remote.deepwood.cn）
+./kernel/target/release/petctl remote on
+./kernel/target/release/petctl remote status
+./kernel/target/release/petctl remote rotate
 ```
+
+## DeepWood 远程控制（`remote.deepwood.cn`）
+
+- **纯粹的 DeepWood Host API v2 远程控制台**：大肥鱼内核 (`pet-kernel/src/remote.rs`) 主动拨出 `wss://remote.deepwood.cn/relay/host`（声明 `ui: "dafeiyu"`），手机端页面部署在 `/opt/pipiui-relay/apps/dafeiyu/`（可通过 `./scripts/deploy-remote-ui.sh` 随时更新，无需重启中继）。
+- **桌面与手机双向实时同步**：右键大肥鱼 → **📱 DeepWood 远程控制**（或设置 → **远程控制**），或通过 `petctl remote on` / `status` / `rotate` 一键开关、扫码配对或更换新链接（关闭/换房立即作废旧链接，凭据存 `~/.pet/live/remote.json`，权限 `0600`）；支持手机与桌面实时对话同步、查看生理黑板状态、审批待签字确认单、切换大脑模型以及触发投喂 / 静默冲浪 / 作息等动作控制。
+- **原生桌面感知与终端协助（零外部 Agent 插件、零全局 Hooks）**：无需安装任何第三方编码 Agent 插件或修改全局 Hooks；通过手机直接给大肥鱼发消息，即可让她借助原生 macOS **桌面感知（CUA）** 与 **终端肢体（Terminal Limb）** 自然查看本机屏幕状态、运行中的应用或终端窗口输出，并提供通用本机协助。
 
 ### 4. 运行 Ring 0 黄金回归测试集
 ```bash
