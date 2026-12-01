@@ -131,7 +131,7 @@ pub struct HostArtifactRecord {
 /// Thread-safe handle to Cyber-Pet's single-file WAL SQLite 4D memory database.
 #[derive(Clone)]
 pub struct MemoryStore {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl MemoryStore {
@@ -330,6 +330,7 @@ impl MemoryStore {
             "#,
         )
         .context("initialize SQLite memory schema")?;
+        crate::life::init_digital_life_schema(&conn)?;
         Ok(())
     }
 
@@ -1557,7 +1558,7 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Extracts ASCII tokens, CJK bigrams, and Chinese intent-anchor synonyms for robust CJK recall.
-fn extract_query_terms(q_lower: &str) -> Vec<(String, f64)> {
+pub(crate) fn extract_query_terms(q_lower: &str) -> Vec<(String, f64)> {
     let mut terms: Vec<(String, f64)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -1616,7 +1617,7 @@ fn extract_query_terms(q_lower: &str) -> Vec<(String, f64)> {
     terms
 }
 
-fn sanitize_fts_query(raw: &str) -> String {
+pub(crate) fn sanitize_fts_query(raw: &str) -> String {
     let tokens: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|t| !t.is_empty())
