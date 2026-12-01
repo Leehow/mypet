@@ -429,6 +429,21 @@ final class StemUdsClient: ObservableObject {
         ])
     }
 
+    /// Periodic screen glance (see `ScreenGlanceManager`): path of a rolling JPEG + what was in focus.
+    func sendScreenGlance(framePath: String, sourceApp: String, windowTitle: String, changeScore: Double, idleSecs: UInt64) {
+        sendEnvelope(message: [
+            "type": "organism_event",
+            "event": [
+                "event_type": "screen_glance",
+                "frame_path": framePath,
+                "source_app": sourceApp,
+                "window_title": windowTitle,
+                "change_score": changeScore,
+                "idle_secs": idleSecs
+            ]
+        ])
+    }
+
     func setMediaCompanion(mode: String, targetApp: String? = nil, title: String? = nil, invited: Bool = true) {
         var payload: [String: Any] = [
             "action": "set_media_companion",

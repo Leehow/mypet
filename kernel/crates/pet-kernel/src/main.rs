@@ -900,6 +900,27 @@ async fn main() -> Result<()> {
                         pe.ts_unix,
                     );
                 }
+                OrganismEvent::ScreenGlance {
+                    frame_path,
+                    source_app,
+                    window_title,
+                    change_score,
+                    idle_secs,
+                } => {
+                    let gb = handler_brain.clone();
+                    let ts = pe.ts_unix;
+                    tokio::spawn(async move {
+                        gb.ingest_screen_glance_and_maybe_infer(
+                            &frame_path,
+                            &source_app,
+                            &window_title,
+                            change_score,
+                            idle_secs,
+                            ts,
+                        )
+                        .await;
+                    });
+                }
                 OrganismEvent::VideoFrameDigest {
                     source_app,
                     window_title,

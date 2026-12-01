@@ -186,6 +186,20 @@ pub enum OrganismEvent {
         #[serde(default)]
         is_music_lyrics: bool,
     },
+    /// Periodic low-cost "glance" at the host's screen (outside watch-together): the shell captures the
+    /// display (DaFeiYu's own windows and sensitive apps excluded) only when it changed, keeps a few rolling
+    /// JPEGs under `~/.pet/live/screen-glance/`, and the kernel occasionally looks at one to refresh situation cognition.
+    ScreenGlance {
+        frame_path: String,
+        #[serde(default)]
+        source_app: String,
+        #[serde(default)]
+        window_title: String,
+        #[serde(default)]
+        change_score: f32,
+        #[serde(default)]
+        idle_secs: u64,
+    },
     /// Internal kernel bus event synchronizing DaFeiYu's authoritative media co-presence choice
     /// ("off" | "music" | "video") into `pet-endocrine` so passive background sound never hijacks her physiology!
     MediaCompanionChanged {
@@ -257,6 +271,7 @@ impl OrganismEvent {
             OrganismEvent::DesktopDigestChanged { .. }
             | OrganismEvent::AudioListening { .. }
             | OrganismEvent::VideoFrameDigest { .. }
+            | OrganismEvent::ScreenGlance { .. }
             | OrganismEvent::SystemNotice { .. } => {
                 EventPriority::BackgroundIdle
             }

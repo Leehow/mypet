@@ -1026,6 +1026,42 @@ struct SettingsOnboardingView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    Text("👀 平时瞄一眼屏幕").font(.caption)
+                    Picker("", selection: $config.screenGlanceInterval) {
+                        Text("勤快 · 每 30 秒").tag(30.0)
+                        Text("适中 · 每 1 分钟").tag(60.0)
+                        Text("偶尔 · 每 2 分钟").tag(120.0)
+                        Text("很少 · 每 5 分钟").tag(300.0)
+                        Text("不看").tag(0.0)
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 180)
+                    .onChange(of: config.screenGlanceInterval) { _, _ in
+                        config.saveShellPrefsOnly()
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text("🙈 不许看的应用").font(.caption)
+                    TextField("例如：微信, 备忘录, com.tencent.xinWeChat（逗号分隔）", text: $config.privacyBlockedApps)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .onSubmit {
+                            config.applyPrivacyBlockedApps()
+                            config.saveShellPrefsOnly()
+                        }
+                        .onChange(of: config.privacyBlockedApps) { _, _ in
+                            config.applyPrivacyBlockedApps()
+                            config.saveShellPrefsOnly()
+                        }
+                }
+                Text("截图只在画面变化时存在本机（最多 4 张，暂停隐私或退出就删），她大约每 5 分钟才真正看一眼来更新「你在干嘛」的认知；密码/网银/无痕页面、她自己的窗口和上面列出的应用会被挖掉，菜单栏「闭眼捂耳」时完全不看。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(12)
             .background(Color.green.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))

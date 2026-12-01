@@ -133,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var shopWindow: NSWindow?
     private var perception: DesktopPerceptionManager?
     private var watchTogether: WatchTogetherManager?
+    private var screenGlance: ScreenGlanceManager?
     private var ghostOverlay: GhostCursorOverlayController?
     private var cancellables = Set<AnyCancellable>()
     private let expansionStore = BubbleExpansionStore()
@@ -173,6 +174,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.watchTogether = WatchTogetherManager(
             client: client,
             audioListener: audioListener,
+            petHome: URL(fileURLWithPath: config.petHome)
+        )
+
+        self.screenGlance = ScreenGlanceManager(
+            client: client,
+            config: config,
             petHome: URL(fileURLWithPath: config.petHome)
         )
 
@@ -425,6 +432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         perception?.stop()
         watchTogether?.stop()
+        screenGlance?.stop()
         ttsManager.stopSpeaking()
         ghostOverlay?.hideOverlay()
         client.stop()

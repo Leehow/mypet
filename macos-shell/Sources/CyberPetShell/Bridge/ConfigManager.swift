@@ -17,6 +17,10 @@ struct ShellPrefs: Codable {
     var musicListeningEnabled: Bool = true
     /// Seconds between her watch-together remarks (0 = don't comment on her own).
     var watchCommentaryInterval: Double = 40.0
+    /// Seconds between everyday screen glances (0 = off).
+    var screenGlanceInterval: Double = 60.0
+    /// Comma-separated app names / bundle ids she must never look at.
+    var privacyBlockedApps: String = ""
 
     init(
         onboardingCompleted: Bool = false,
@@ -25,7 +29,9 @@ struct ShellPrefs: Codable {
         activeSkin: String = "deepseek",
         launchAtLogin: Bool = true,
         musicListeningEnabled: Bool = true,
-        watchCommentaryInterval: Double = 40.0
+        watchCommentaryInterval: Double = 40.0,
+        screenGlanceInterval: Double = 60.0,
+        privacyBlockedApps: String = ""
     ) {
         self.onboardingCompleted = onboardingCompleted
         self.petSize = petSize
@@ -34,6 +40,8 @@ struct ShellPrefs: Codable {
         self.launchAtLogin = launchAtLogin
         self.musicListeningEnabled = musicListeningEnabled
         self.watchCommentaryInterval = watchCommentaryInterval
+        self.screenGlanceInterval = screenGlanceInterval
+        self.privacyBlockedApps = privacyBlockedApps
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +53,8 @@ struct ShellPrefs: Codable {
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
         self.musicListeningEnabled = try c.decodeIfPresent(Bool.self, forKey: .musicListeningEnabled) ?? true
         self.watchCommentaryInterval = try c.decodeIfPresent(Double.self, forKey: .watchCommentaryInterval) ?? 40.0
+        self.screenGlanceInterval = try c.decodeIfPresent(Double.self, forKey: .screenGlanceInterval) ?? 60.0
+        self.privacyBlockedApps = try c.decodeIfPresent(String.self, forKey: .privacyBlockedApps) ?? ""
     }
 }
 
@@ -103,6 +113,10 @@ final class ConfigManager: ObservableObject {
     @Published var musicListeningEnabled: Bool = true
     /// Watch-together remark interval in seconds (0 = off). Mirrored to `live/watch_together.json` for the kernel.
     @Published var watchCommentaryInterval: Double = 40.0
+    /// Everyday screen glance interval in seconds (0 = off). Drives `ScreenGlanceManager`.
+    @Published var screenGlanceInterval: Double = 60.0
+    /// Comma-separated apps she must never look at; fed into `PrivacyFirewall`.
+    @Published var privacyBlockedApps: String = ""
     @Published var launchAtLoginActive: Bool = false
     @Published var launchAtLoginHint: String = "登录 macOS 时自动打开大肥鱼"
 
@@ -379,8 +393,11 @@ final class ConfigManager: ObservableObject {
             self.launchAtLogin = prefs.launchAtLogin
             self.musicListeningEnabled = prefs.musicListeningEnabled
             self.watchCommentaryInterval = prefs.watchCommentaryInterval
+            self.screenGlanceInterval = prefs.screenGlanceInterval
+            self.privacyBlockedApps = prefs.privacyBlockedApps
         }
         writeWatchTogetherPrefs()
+        applyPrivacyBlockedApps()
 
         guard let raw = try? String(contentsOfFile: configPath, encoding: .utf8) else {
             return
@@ -397,12 +414,20 @@ final class ConfigManager: ObservableObject {
             activeSkin: activeSkin,
             launchAtLogin: launchAtLogin,
             musicListeningEnabled: musicListeningEnabled,
-            watchCommentaryInterval: watchCommentaryInterval
+            watchCommentaryInterval: watchCommentaryInterval,
+            screenGlanceInterval: screenGlanceInterval,
+            privacyBlockedApps: privacyBlockedApps
         )
         if let pData = try? JSONEncoder().encode(prefs) {
             try? pData.write(to: URL(fileURLWithPath: prefsPath))
         }
         writeWatchTogetherPrefs()
+    }
+
+    func applyPrivacyBlockedApps() {
+        PrivacyFirewall.setCustomBlockedApps(
+            privacyBlockedApps.components(separatedBy: CharacterSet(charactersIn: ",，、;；\n"))
+        )
     }
 
     /// The kernel reads this file live (no restart) to pace her watch-together remarks.

@@ -3,6 +3,8 @@
 //!
 //! Layers:
 //! - L1/L2 inputs arrive via `DesktopDigestChanged`, `AudioListening`, and `VideoFrameDigest`.
+//! - `ScreenGlance`: the shell's periodic, change-gated screenshot of the whole display; every few minutes
+//!   one is shown to a vision model so her situation cognition is grounded in what is actually on screen.
 //! - L3 (`DesktopTrajectoryEntry` with micro-interruption hysteresis >= 8s) links recent minutes
 //!   of apps, files, browser topics, and compiler/runtime errors into a coherent behavioral chain.
 //! - Attention Gate (`AttentionGate`) scores local zero-token salience and enforces a strict hourly
@@ -150,6 +152,14 @@ pub struct HostSituationModel {
     pub updated_unix: u64,
     #[serde(default)]
     pub last_evidence_unix: u64,
+    /// What she actually saw the last time she looked at a screenshot (empty when no vision model saw it).
+    #[serde(default)]
+    pub screen_observation: String,
+    #[serde(default)]
+    pub screen_observed_unix: u64,
+    /// Running log of distinct activities she noticed today: (start_unix, activity), oldest first.
+    #[serde(default)]
+    pub activity_log: Vec<(u64, String)>,
 }
 
 impl Default for HostSituationModel {
@@ -165,12 +175,34 @@ impl Default for HostSituationModel {
             interruptibility: 0.55,
             updated_unix: 0,
             last_evidence_unix: 0,
+            screen_observation: String::new(),
+            screen_observed_unix: 0,
+            activity_log: Vec::new(),
         }
     }
 }
 
+/// One periodic screenshot from the shell's `ScreenGlanceManager`.
+#[derive(Clone, Debug)]
+pub struct ScreenGlance {
+    pub ts_unix: u64,
+    pub path: String,
+    pub app: String,
+    pub title: String,
+    pub change_score: f32,
+}
+
+/// How often she actually *looks* (vision LLM) at the rolling screenshots.
+const GLANCE_LOOK_MIN_SECS: u64 = 300;
+const GLANCE_LOOK_BIG_CHANGE_SECS: u64 = 150;
+const GLANCE_LOOK_STALE_SECS: u64 = 1200;
+const GLANCE_LOOKS_PER_HOUR: usize = 8;
+/// A glance older than this is no longer "what's on screen now".
+pub const GLANCE_FRESH_SECS: u64 = 240;
+const ACTIVITY_LOG_MAX: usize = 16;
+
 /// Structured delta returned by Tier-1 lightweight situation inference LLM.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct SituationInferenceJson {
     #[serde(default)]
     pub current_activity: String,
@@ -184,6 +216,9 @@ pub struct SituationInferenceJson {
     pub evidence: Vec<String>,
     #[serde(default)]
     pub confidence: f32,
+    /// Only filled when a screenshot was attached and actually seen.
+    #[serde(default)]
+    pub screen_observation: String,
 }
 
 /// Request payload emitted by the Attention Gate when salience + budget allow a Tier-1 LLM update.
@@ -193,6 +228,8 @@ pub struct AttentionTriggerPayload {
     pub salience: f32,
     pub timeline_text: String,
     pub previous_situation: HostSituationModel,
+    /// Screenshots to look at (empty = text-only trajectory inference).
+    pub image_paths: Vec<String>,
 }
 
 /// Human-like selective attention & token budget gatekeeper.
@@ -290,6 +327,10 @@ pub struct SituationAndMediaEngine {
     pub session_highlights: Vec<String>,
     pub last_watch_commentary_unix: u64,
     pub watch_frames_dir: PathBuf,
+    /// Rolling periodic screenshots (newest last); files are owned and rotated by the shell.
+    pub recent_glances: VecDeque<ScreenGlance>,
+    glance_looks: VecDeque<u64>,
+    last_glance_look_unix: u64,
 }
 
 impl SituationAndMediaEngine {
@@ -321,6 +362,9 @@ impl SituationAndMediaEngine {
             session_highlights: Vec::new(),
             last_watch_commentary_unix: 0,
             watch_frames_dir,
+            recent_glances: VecDeque::with_capacity(6),
+            glance_looks: VecDeque::with_capacity(GLANCE_LOOKS_PER_HOUR + 1),
+            last_glance_look_unix: 0,
         }
     }
 
@@ -370,6 +414,7 @@ impl SituationAndMediaEngine {
             self.wipe_watch_frames();
             self.recent_transcript.clear();
             self.watched_title = None;
+            self.forget_screen_glances();
             if clear_cache {
                 self.trajectory.clear();
                 self.pending_window = None;
@@ -693,6 +738,7 @@ impl SituationAndMediaEngine {
             salience: salience.min(1.0),
             timeline_text: self.format_trajectory_for_inference(now_unix),
             previous_situation: self.situation.clone(),
+            image_paths: Vec::new(),
         })
     }
 
@@ -730,9 +776,139 @@ impl SituationAndMediaEngine {
                 .take(4)
                 .collect();
         }
+        if !parsed.screen_observation.trim().is_empty() {
+            self.situation.screen_observation =
+                parsed.screen_observation.trim().chars().take(140).collect();
+            self.situation.screen_observed_unix = now_unix;
+        }
         self.situation.confidence = parsed.confidence.clamp(0.15, 0.96);
         self.situation.updated_unix = now_unix;
         self.situation.last_evidence_unix = now_unix;
+        self.note_activity(now_unix);
+    }
+
+    /// Appends the current activity to today's running log when it is a new one.
+    fn note_activity(&mut self, now_unix: u64) {
+        let act = self.situation.current_activity.trim().to_string();
+        if act.is_empty() {
+            return;
+        }
+        // Forget entries from previous days (the log is "what you did today").
+        let day_start = now_unix.saturating_sub(16 * 3600);
+        self.situation.activity_log.retain(|(ts, _)| *ts >= day_start);
+        let same_as_last = self.situation.activity_log.last().is_some_and(|(_, last)| {
+            jaccard_similarity(&extract_semantic_tokens(last), &extract_semantic_tokens(&act)) >= 0.5
+        });
+        if same_as_last {
+            return;
+        }
+        self.situation.activity_log.push((now_unix, act));
+        while self.situation.activity_log.len() > ACTIVITY_LOG_MAX {
+            self.situation.activity_log.remove(0);
+        }
+    }
+
+    /// Records a periodic screenshot from the shell and decides whether it is time to actually look at it
+    /// with a vision model. Looks are rare: every ~5 min while the screen keeps changing, sooner after a
+    /// big change, and at least every ~20 min while the host is present; capped per hour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_screen_glance(
+        &mut self,
+        path: &str,
+        app: &str,
+        title: &str,
+        change_score: f32,
+        idle_secs: u64,
+        is_asleep: bool,
+        now_unix: u64,
+    ) -> Option<AttentionTriggerPayload> {
+        if self.is_privacy_paused(now_unix) || path.trim().is_empty() {
+            return None;
+        }
+        self.recent_glances.push_back(ScreenGlance {
+            ts_unix: now_unix,
+            path: path.to_string(),
+            app: app.trim().to_string(),
+            title: title.trim().to_string(),
+            change_score,
+        });
+        while self.recent_glances.len() > 4 {
+            self.recent_glances.pop_front();
+        }
+
+        // Watch-together has its own eyes; sleeping / away / already thinking -> just keep the frame.
+        if self.media_mode == MediaCompanionMode::Video
+            || is_asleep
+            || idle_secs >= 180
+            || self.attention.in_flight
+        {
+            return None;
+        }
+        let cutoff = now_unix.saturating_sub(3600);
+        while self.glance_looks.front().is_some_and(|&t| t < cutoff) {
+            self.glance_looks.pop_front();
+        }
+        if self.glance_looks.len() >= GLANCE_LOOKS_PER_HOUR {
+            return None;
+        }
+        let since_look = if self.last_glance_look_unix == 0 {
+            u64::MAX
+        } else {
+            now_unix.saturating_sub(self.last_glance_look_unix)
+        };
+        // Don't pile a look right on top of a fresh text-only update.
+        if self.attention.last_llm_update_unix > 0
+            && now_unix.saturating_sub(self.attention.last_llm_update_unix) < 60
+        {
+            return None;
+        }
+        let reason = if since_look == u64::MAX {
+            "第一次看一眼主人的屏幕"
+        } else if change_score >= 0.35 && since_look >= GLANCE_LOOK_BIG_CHANGE_SECS {
+            "屏幕画面大幅变化"
+        } else if change_score >= 0.06 && since_look >= GLANCE_LOOK_MIN_SECS {
+            "定时看一眼屏幕"
+        } else if since_look >= GLANCE_LOOK_STALE_SECS {
+            "好一阵没看屏幕了"
+        } else {
+            return None;
+        };
+        if !Path::new(path).exists() {
+            return None;
+        }
+
+        self.last_glance_look_unix = now_unix;
+        self.glance_looks.push_back(now_unix);
+        self.attention.in_flight = true;
+        self.attention.last_llm_update_unix = now_unix;
+
+        Some(AttentionTriggerPayload {
+            reason: reason.to_string(),
+            salience: change_score.clamp(0.3, 1.0),
+            timeline_text: self.format_trajectory_for_inference(now_unix),
+            previous_situation: self.situation.clone(),
+            image_paths: vec![path.to_string()],
+        })
+    }
+
+    /// Newest screenshot still on disk and taken within `max_age_secs` (for chat "看看我在干嘛").
+    pub fn latest_screen_glance(&self, max_age_secs: u64, now_unix: u64) -> Option<ScreenGlance> {
+        if self.media_mode == MediaCompanionMode::Video {
+            return None;
+        }
+        self.recent_glances
+            .iter()
+            .rev()
+            .find(|g| now_unix.saturating_sub(g.ts_unix) <= max_age_secs && Path::new(&g.path).exists())
+            .cloned()
+    }
+
+    /// Forget screenshots (privacy pause): the shell deletes the files, the kernel drops its references
+    /// and what it saw.
+    pub fn forget_screen_glances(&mut self) {
+        self.recent_glances.clear();
+        self.situation.screen_observation.clear();
+        self.situation.screen_observed_unix = 0;
     }
 
     pub fn apply_local_heuristic_situation(&mut self, now_unix: u64) {
@@ -893,15 +1069,41 @@ impl SituationAndMediaEngine {
         } else {
             self.situation.evidence.join(" -> ")
         };
+        let seen = if !self.situation.screen_observation.is_empty()
+            && now_unix.saturating_sub(self.situation.screen_observed_unix) <= 1800
+        {
+            format!(
+                "\n             - 你{}分钟前亲眼瞄了一眼主人的屏幕，看到：{}",
+                now_unix.saturating_sub(self.situation.screen_observed_unix) / 60,
+                self.situation.screen_observation
+            )
+        } else {
+            String::new()
+        };
+        let earlier: Vec<String> = self
+            .situation
+            .activity_log
+            .iter()
+            .rev()
+            .skip(1)
+            .take(5)
+            .rev()
+            .map(|(ts, act)| format!("{} {}", format_local_hhmm(*ts), act))
+            .collect();
+        let earlier = if earlier.is_empty() {
+            String::new()
+        } else {
+            format!("\n             - 今天早些时候（按时间）：{}", earlier.join("；"))
+        };
         format!(
-            "\n【L4 持续情景认知状态（由多分钟行为链与注意力门控持续维护，非单帧截屏猜测）】\n\
-             - 主人此刻大概率在做：{}\n\
+            "\n【L4 持续情景认知状态（由多分钟行为链、定时看屏幕与注意力门控持续维护）】\n\
+             - 主人此刻大概率在做：{}{seen}\n\
              - 推断目标：{goal}\n\
              - 近期推进/已完成：{done}\n\
              - 观察到的卡点/困难：{blockers}\n\
-             - 依据证据：{ev}\n\
+             - 依据证据：{ev}{earlier}\n\
              - 把握度：{:.0}% · 心流深度：{:.0}% · 适合搭话度：{:.0}%\n\
-             - 表达原则：{tone_rule}",
+             - 表达原则：{tone_rule} 你是平时偶尔瞄一眼主人屏幕的小伙伴，不要逐条复述你看到的内容，也别像监工一样汇报。",
             self.situation.current_activity,
             conf * 100.0,
             self.situation.flow_depth * 100.0,
@@ -1811,6 +2013,15 @@ pub fn compute_autonomous_media_willingness(
     (score + jitter).clamp(0.0, 1.0)
 }
 
+fn format_local_hhmm(ts_unix: u64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(ts_unix as i64, 0)
+        .single()
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
 fn deterministic_hash(s: &str, salt: u64) -> u64 {
     let mut h: u64 = 1469598103934665603 ^ salt.wrapping_mul(0x9e3779b97f4a7c15);
     for b in s.as_bytes() {
@@ -2030,6 +2241,7 @@ mod tests {
                 active_blockers: vec![],
                 evidence: vec!["Xcode brain.rs".into()],
                 confidence: 0.78,
+                screen_observation: String::new(),
             },
             t0 + 2,
         );
@@ -2259,5 +2471,47 @@ mod tests {
         assert!(eng
             .ingest_desktop_digest("Safari", "com.apple.Safari", "Secret", "text", 1, false, false, t0 + 10)
             .is_none());
+    }
+    #[test]
+    fn screen_glances_are_looked_at_sparingly_and_forgotten_on_privacy_pause() {
+        let dir = std::env::temp_dir().join(format!("pet-glance-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("glance_1.jpg");
+        std::fs::write(&shot, b"jpg").unwrap();
+        let shot = shot.to_string_lossy().to_string();
+        let mut eng = make_engine();
+        let t0 = 1_800_000_000;
+
+        // First glance: she looks once, with the screenshot attached.
+        let first = eng
+            .ingest_screen_glance(&shot, "Safari", "Rust docs", 1.0, 3, false, t0)
+            .expect("first glance should be looked at");
+        assert_eq!(first.image_paths, vec![shot.clone()]);
+        // While that look is in flight, and shortly after, more glances are only stored.
+        assert!(eng.ingest_screen_glance(&shot, "Safari", "Rust docs", 0.5, 3, false, t0 + 60).is_none());
+        eng.apply_situation_inference(
+            SituationInferenceJson {
+                current_activity: "在 Safari 里读 Rust 文档".into(),
+                screen_observation: "Rust 标准库 VecDeque 文档页".into(),
+                confidence: 0.6,
+                ..Default::default()
+            },
+            t0 + 20,
+        );
+        assert!(eng.ingest_screen_glance(&shot, "Safari", "Rust docs", 0.1, 3, false, t0 + 120).is_none());
+        // Five minutes later with a changed screen she looks again.
+        assert!(eng.ingest_screen_glance(&shot, "Xcode", "main.swift", 0.2, 3, false, t0 + 330).is_some());
+        eng.attention.mark_llm_finished();
+        // Host away -> no look.
+        assert!(eng.ingest_screen_glance(&shot, "Xcode", "main.swift", 0.9, 400, false, t0 + 900).is_none());
+        assert!(eng.latest_screen_glance(GLANCE_FRESH_SECS, t0 + 900).is_some());
+        assert!(eng.situation_prompt_block(t0 + 900).contains("VecDeque"));
+        assert_eq!(eng.situation.activity_log.len(), 1);
+
+        eng.set_privacy_pause(true, Some(600), false, t0 + 910);
+        assert!(eng.latest_screen_glance(GLANCE_FRESH_SECS, t0 + 910).is_none());
+        assert!(eng.situation.screen_observation.is_empty());
+        assert!(eng.ingest_screen_glance(&shot, "Xcode", "x", 1.0, 1, false, t0 + 920).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

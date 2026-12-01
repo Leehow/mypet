@@ -75,6 +75,25 @@ enum PrivacyFirewall {
         return false
     }
 
+    /// Static per-window check (no pause / focus logic): password managers, banking/checkout/private
+    /// browsing titles, and apps the host blocked in Settings. Used to cut windows out of screen glances.
+    static func isSensitive(bundleId: String, appName: String, windowTitle: String) -> Bool {
+        let lowerBundle = bundleId.lowercased()
+        if blockedBundlePrefixes.contains(where: { lowerBundle.hasPrefix($0) }) {
+            return true
+        }
+        let lowerTitle = windowTitle.lowercased()
+        let lowerApp = appName.lowercased()
+        if sensitiveTitleKeywords.contains(where: { lowerTitle.contains($0) || lowerApp.contains($0) }) {
+            return true
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return _customBlockedApps.contains(where: {
+            lowerBundle.contains($0) || lowerApp.contains($0) || lowerTitle.contains($0)
+        })
+    }
+
     static func isFocusedOnSecureTextField() -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let systemWide = AXUIElementCreateSystemWide()
