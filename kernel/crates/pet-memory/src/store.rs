@@ -1327,6 +1327,47 @@ impl MemoryStore {
         Ok(scored.into_iter().take(limit).map(|(_, e)| e).collect())
     }
 
+    /// Old surf notes stored before pages were digested: `external_topic` entities whose summary is
+    /// still the raw "静默冲浪…" page excerpt, oldest first, with the page URL found in the summary.
+    pub fn list_undigested_surf_entities(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT name, summary FROM kg_entities
+            WHERE entity_type = 'external_topic' AND summary LIKE '静默冲浪%'
+            ORDER BY updated_at ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for (name, summary) in rows.flatten() {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(url) = first_url_in(&summary) {
+                out.push((name, url));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes a KG entity and every edge touching it. Returns the number of rows removed.
+    pub fn retire_kg_entity(&self, name: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM kg_edges WHERE src_name = ?1 OR dst_name = ?1", params![name])?;
+        Ok(n + conn.execute("DELETE FROM kg_entities WHERE name = ?1", params![name])?)
+    }
+
+    /// Deletes semantic facts with exactly this subject (their vectors and FTS rows go with them).
+    pub fn delete_semantic_facts_by_subject(&self, subject: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM semantic_fact_vectors WHERE fact_id IN (SELECT id FROM semantic_facts WHERE subject = ?1)",
+            params![subject],
+        )?;
+        Ok(conn.execute("DELETE FROM semantic_facts WHERE subject = ?1", params![subject])?)
+    }
+
     /// The strongest edges touching one entity (as source or destination).
     pub fn kg_edges_touching(&self, name: &str, limit: usize) -> Result<Vec<KgEdge>> {
         let conn = self.conn.lock().unwrap();
@@ -1747,4 +1788,41 @@ pub(crate) fn sanitize_fts_query(raw: &str) -> String {
         .map(|t| format!("\"{t}\""))
         .collect();
     tokens.join(" OR ")
+}
+
+/// First `http(s)://…` URL in a text, ending at whitespace, a non-ASCII char or a closing bracket/quote.
+pub fn first_url_in(text: &str) -> Option<String> {
+    let start = text.find("http")?;
+    let tail = &text[start..];
+    let end = tail
+        .char_indices()
+        .find(|(_, c)| c.is_whitespace() || !c.is_ascii() || matches!(c, ')' | '>' | '"' | '\''))
+        .map(|(i, _)| i)
+        .unwrap_or(tail.len());
+    let url = &tail[..end];
+    (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
+}
+
+#[cfg(test)]
+mod surf_note_tests {
+    use super::*;
+
+    #[test]
+    fn undigested_surf_notes_are_listed_and_retired() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .upsert_kg_entity("Rice - Wikipedia", "external_topic", "external_web", "静默冲浪看了「Rice」(https://en.wikipedia.org/wiki/Rice): Jump to content", 0.85)
+            .unwrap();
+        store.upsert_kg_entity("稻米", "external_topic", "external_web", "水稻是一年生禾本科作物", 0.85).unwrap();
+        store.upsert_kg_edge("大肥鱼", "explored_independently", "Rice - Wikipedia", "external_web", 0.9, "x").unwrap();
+        store.upsert_semantic_fact("personal_interest", "网上新发现：Rice - Wikipedia", "junk", 0.85, None).unwrap();
+
+        let list = store.list_undigested_surf_entities(10).unwrap();
+        assert_eq!(list, vec![("Rice - Wikipedia".to_string(), "https://en.wikipedia.org/wiki/Rice".to_string())]);
+
+        assert_eq!(store.retire_kg_entity("Rice - Wikipedia").unwrap(), 2);
+        assert_eq!(store.delete_semantic_facts_by_subject("网上新发现：Rice - Wikipedia").unwrap(), 1);
+        assert!(store.list_undigested_surf_entities(10).unwrap().is_empty());
+        assert!(store.search_semantic_facts("junk", 5).unwrap().is_empty());
+    }
 }

@@ -113,6 +113,7 @@ async fn main() -> Result<()> {
     pet_brain::interest_catalog::init(&paths);
     pet_brain::knowledge_recall::init(&paths);
     pet_brain::workstreams::init(&paths);
+    pet_brain::surf_digest::init(&paths);
 
     let internal_sock = std::env::var("PET_INTERNAL_SOCKET")
         .map(PathBuf::from)

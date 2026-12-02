@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
-const MAX_EXCERPT_CHARS: usize = 4200;
+const MAX_EXCERPT_CHARS: usize = 12000;
 const MAX_PAGE_LINKS: usize = 25;
 
 const EXTRACT_PAGE_JS: &str = r#"(function() {
@@ -58,7 +58,7 @@ const EXTRACT_PAGE_JS: &str = r#"(function() {
       }
     }
   }
-  const cleanText = (chosen ? chosenText : cleanNodeText(document.body)).slice(0, 4200);
+  const cleanText = (chosen ? chosenText : cleanNodeText(document.body)).slice(0, 12000);
   const links = [];
   const seen = new Set();
   const scopes = chosen ? [chosen, document] : [document];

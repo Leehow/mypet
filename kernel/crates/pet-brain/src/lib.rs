@@ -13,6 +13,7 @@ pub mod llm;
 pub mod nociceptor;
 pub mod situation;
 pub mod skills;
+pub mod surf_digest;
 pub mod terminal_task;
 pub mod web_search;
 pub mod workstreams;

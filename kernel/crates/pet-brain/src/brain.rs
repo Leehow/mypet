@@ -3792,12 +3792,25 @@ impl BrainEngine {
             }
         }
 
-        let (target_url, topic_hint, is_independent) = {
+        let learn_cfg = crate::surf_digest::current();
+        let (target_url, topic_hint, is_independent, relearn_old) = {
             let mut stack = self.surf_stack.lock().await;
+            let mut relearn_old: Option<String> = None;
+            let roll = (chrono::Utc::now().timestamp_subsec_nanos() % 10_000) as f64 / 10_000.0;
+            let relearn = if learn_cfg.enabled && roll < learn_cfg.relearn_chance {
+                self.memory.list_undigested_surf_entities(1).ok().and_then(|v| v.into_iter().next())
+            } else {
+                None
+            };
             let (chosen, topic, indep) = if let Some(u) = force_url {
                 (Some(u), "指定探索网页".to_string(), false)
             } else if let Some(u) = stack.suspended_url.take() {
                 (Some(u), "继续刚才被打断的冲浪".to_string(), true)
+            } else if let Some((old, u)) = relearn {
+                // Re-read a page stored before notes were digested, and replace the raw note.
+                let topic = format!("重读以前没读懂的「{old}」");
+                relearn_old = Some(old);
+                (Some(u), topic, true)
             } else {
                 let idx = self.surf_seed_cursor.fetch_add(1, Ordering::Relaxed);
                 let (u, t, ind) = self
@@ -3807,7 +3820,7 @@ impl BrainEngine {
             };
             stack.active_url = chosen.clone();
             stack.last_surf_unix = now;
-            (chosen, topic, indep)
+            (chosen, topic, indep, relearn_old)
         };
 
         let token = CancellationToken::new();
@@ -3828,6 +3841,7 @@ impl BrainEngine {
         let recent_activities = self.recent_activities.clone();
         let last_shown_bubble = self.last_shown_activity_bubble.clone();
         let workload_tracker = self.workload_tracker.clone();
+        let pet_name = self.config.organism.name.clone();
 
         tokio::spawn(async move {
             let _wl_surf = workload_tracker.enter(0.44, "无头浏览器静默冲浪");
@@ -3935,6 +3949,19 @@ impl BrainEngine {
                             let title = last_page.map(|p| p.title.clone());
                             let brief_title = title.clone().unwrap_or_else(|| topic_hint.clone());
 
+                            // Read and digest the page before anything is stored (topic, takeaways, her take).
+                            let digest = tokio::select! {
+                                _ = token.cancelled() => None,
+                                d = crate::surf_digest::digest_pages(&llm, &discovery.visited_pages, &topic_hint, &learn_cfg) => d,
+                            };
+                            let learned = digest.as_ref().filter(|d| d.substantive);
+                            let base_note = match (learned, digest.as_ref()) {
+                                (Some(d), _) => d.note_line(if d.page_title.is_empty() { &brief_title } else { &d.page_title }),
+                                (None, Some(_)) => format!("逛了《{brief_title}》，不过页面上没读到什么实质内容"),
+                                (None, None) => discovery.highlight_summary.clone(),
+                            };
+                            let search_subject = learned.map(|d| d.topic.clone()).unwrap_or_else(|| brief_title.clone());
+
                             // Autonomous follow-up: uses Grok native search when active, otherwise
                             // seamlessly uses built-in Headless Browser Search Skill (`DecisionEngine` filter + active LLM)!
                             let use_grok_followup = llm.is_grok_search_available();
@@ -3980,7 +4007,7 @@ impl BrainEngine {
                                             brief_title,
                                             url.as_deref().unwrap_or("https://web"),
                                             topic_hint,
-                                            discovery.highlight_summary.chars().take(420).collect::<String>(),
+                                            base_note.chars().take(420).collect::<String>(),
                                         );
                                         tokio::time::timeout(
                                             std::time::Duration::from_secs(28),
@@ -3996,7 +4023,7 @@ impl BrainEngine {
                                             std::time::Duration::from_secs(28),
                                             web_search.research_topic_brief(
                                                 sys,
-                                                &brief_title,
+                                                &search_subject,
                                                 pet_limbs::SearchEngine::Auto,
                                                 Some(token.clone()),
                                             ),
@@ -4034,7 +4061,7 @@ impl BrainEngine {
                             let enriched_summary = match followup_res {
                                 Some((ref extra, _)) if !extra.is_empty() => format!(
                                     "{}\n\n[{}]\n{}",
-                                    discovery.highlight_summary,
+                                    base_note,
                                     if use_grok_followup {
                                         "顺手搜到的延伸资料与 X 讨论"
                                     } else {
@@ -4042,7 +4069,7 @@ impl BrainEngine {
                                     },
                                     extra
                                 ),
-                                _ => discovery.highlight_summary.clone(),
+                                _ => base_note.clone(),
                             };
 
                             {
@@ -4058,13 +4085,38 @@ impl BrainEngine {
                                 if followup_res.is_some() { 0.70 } else { 0.62 },
                             );
                             // Persist into KG & personal_interest so external_entropy_ratio climbs!
-                            curiosity.record_external_forage(
-                                url.as_deref().unwrap_or("https://web"),
-                                title.as_deref().unwrap_or(&topic_hint),
-                                &enriched_summary,
-                                &topic_hint,
-                                is_independent,
-                            );
+                            match digest.as_ref() {
+                                Some(d) => {
+                                    crate::surf_digest::record_digest(
+                                        &memory,
+                                        &pet_name,
+                                        if d.page_url.is_empty() { url.as_deref().unwrap_or("https://web") } else { &d.page_url },
+                                        if d.page_title.is_empty() { &brief_title } else { &d.page_title },
+                                        d,
+                                        is_independent,
+                                        relearn_old.as_deref(),
+                                    );
+                                    if let (true, Some((extra, _))) = (d.substantive, followup_res.as_ref()) {
+                                        if !extra.trim().is_empty() {
+                                            let _ = memory.upsert_semantic_fact(
+                                                if is_independent { "personal_interest" } else { "external_discovery" },
+                                                &format!("延伸资料：{}", d.topic),
+                                                extra.trim(),
+                                                0.8,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                // No model reachable: keep the old raw note rather than lose the visit.
+                                None => curiosity.record_external_forage(
+                                    url.as_deref().unwrap_or("https://web"),
+                                    title.as_deref().unwrap_or(&topic_hint),
+                                    &enriched_summary,
+                                    &topic_hint,
+                                    is_independent,
+                                ),
+                            }
                             // Notify Endocrine & SubjectiveAffectPlugin: surfing consumes real ATP while rewarding curiosity!
                             bus.publish(OrganismEvent::MetabolicBill {
                                 source_limb: "headless_browser".to_string(),
