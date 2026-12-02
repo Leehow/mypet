@@ -266,6 +266,68 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if args[0] == "skills" {
+        let skills_dir = paths.workbench_skills_dir();
+        let mut custom_entries: Vec<serde_json::Value> = Vec::new();
+        if let Ok(read_dir) = std::fs::read_dir(&skills_dir) {
+            let mut items: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+            items.sort_by_key(|e| e.file_name());
+            for ent in items {
+                let p = ent.path();
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() && p.join("SKILL.md").is_file() {
+                    let has_py = p.join("scripts/run.py").is_file();
+                    let has_sh = p.join("scripts/run.sh").is_file();
+                    custom_entries.push(serde_json::json!({
+                        "id": name,
+                        "skill_md": p.join("SKILL.md").display().to_string(),
+                        "executable": if has_py { "scripts/run.py" } else if has_sh { "scripts/run.sh" } else { "" },
+                    }));
+                } else if p.is_file() && name.ends_with(".md") {
+                    custom_entries.push(serde_json::json!({
+                        "id": name.trim_end_matches(".md"),
+                        "skill_md": p.display().to_string(),
+                        "executable": "",
+                    }));
+                }
+            }
+        }
+        let secret_keys: Vec<String> = std::fs::read_to_string(skills_dir.join(".secrets.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "skills_dir": skills_dir.display().to_string(),
+                    "custom_skills": custom_entries,
+                    "secret_keys": secret_keys,
+                }))?
+            );
+        } else {
+            println!("Skills dir: {}", skills_dir.display());
+            if custom_entries.is_empty() {
+                println!("  (no custom skills yet)");
+            } else {
+                for item in &custom_entries {
+                    println!(
+                        "  - {} [exec={}] -> {}",
+                        item["id"].as_str().unwrap_or(""),
+                        item["executable"].as_str().unwrap_or("none"),
+                        item["skill_md"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            println!("Configured secret keys (values hidden): {:?}", secret_keys);
+        }
+        return Ok(());
+    }
+
     // Connect to Ring 0 pet-stem socket
     let sock_path = paths.stem_socket();
     let mut stream = UnixStream::connect(&sock_path).await.with_context(|| {

@@ -1231,6 +1231,53 @@ impl MemoryStore {
         Ok(out)
     }
 
+    pub fn list_kg_entities(&self, entity_type: Option<&str>, limit: usize) -> Result<Vec<KgEntity>> {
+        let conn = self.conn.lock().unwrap();
+        let cap = limit.max(1) as i64;
+        let mut out = Vec::new();
+        if let Some(et) = entity_type {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, entity_type, source_ring, summary, confidence, updated_at
+                 FROM kg_entities WHERE lower(entity_type) = lower(?1)
+                 ORDER BY confidence DESC, updated_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![et, cap], |row| {
+                Ok(KgEntity {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    entity_type: row.get(2)?,
+                    source_ring: row.get(3)?,
+                    summary: row.get(4)?,
+                    confidence: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, entity_type, source_ring, summary, confidence, updated_at
+                 FROM kg_entities ORDER BY confidence DESC, updated_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], |row| {
+                Ok(KgEntity {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    entity_type: row.get(2)?,
+                    source_ring: row.get(3)?,
+                    summary: row.get(4)?,
+                    confidence: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
     /// Identifies structural knowledge holes in the KG (dangling destinations or sparse 1-edge entities)
     /// so DaFeiYu's curiosity follows real epistemic gaps instead of random surfing!
     pub fn list_knowledge_holes(&self, limit: usize) -> Result<Vec<KnowledgeHole>> {

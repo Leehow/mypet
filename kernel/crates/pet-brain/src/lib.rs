@@ -1,6 +1,7 @@
 pub mod brain;
 pub mod computer_task;
 pub mod curiosity;
+pub mod deep_grounding;
 pub mod digital_life;
 pub mod dream_study;
 pub mod expressions;
@@ -16,6 +17,7 @@ pub mod web_search;
 pub use brain::*;
 pub use computer_task::*;
 pub use curiosity::*;
+pub use deep_grounding::*;
 pub use digital_life::*;
 pub use dream_study::*;
 pub use expressions::*;

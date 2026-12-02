@@ -1,6 +1,7 @@
 use crate::computer_task::ComputerTaskEngine;
 use crate::terminal_task::TerminalTaskEngine;
 use crate::curiosity::{CuriosityRing, EpistemicCuriosityEngine};
+use crate::deep_grounding::{prompt_warrants_deep_inspection, DeepLocalGroundingEngine};
 use crate::digital_life::DigitalLifeEngine;
 use crate::dream_study::{DreamStudyEngine, RemDreamOutcome};
 use crate::expressions::ExpressionPicker;
@@ -12,7 +13,10 @@ use crate::situation::{
     HostSituationModel, MediaCompanionIntent, MediaCompanionMode, MediaTransitionOutcome,
     SituationAndMediaEngine, SituationInferenceJson,
 };
-use crate::skills::{SkillKind, SkillRegistry};
+use crate::skills::{
+    detect_skill_authoring_intent, SaveSkillRequest, SkillAuthoringIntent, SkillKind,
+    SkillRegistry, SkillSpec,
+};
 use crate::web_search::WebSearchPipeline;
 use anyhow::Result;
 use pet_limbs::LimbSystem;
@@ -157,6 +161,7 @@ pub struct BrainEngine {
     pub digital_life: Arc<DigitalLifeEngine>,
     pub computer_task: Arc<ComputerTaskEngine>,
     pub terminal_task: Arc<TerminalTaskEngine>,
+    pub deep_grounding: Arc<DeepLocalGroundingEngine>,
     surf_stack: Arc<Mutex<PreemptibleSurfStack>>,
     surf_cancel: Arc<Mutex<Option<CancellationToken>>>,
     surf_seed_cursor: AtomicUsize,
@@ -235,6 +240,13 @@ impl BrainEngine {
             body.clone(),
             repo_root.clone(),
         ));
+        let deep_grounding = Arc::new(DeepLocalGroundingEngine::new(
+            memory.clone(),
+            llm.clone(),
+            repo_root.clone(),
+            &config.organism.exploration_allow_dirs,
+            &config.organism.exploration_private_dirs,
+        ));
         let dream_study = Arc::new(
             DreamStudyEngine::new(
                 memory.clone(),
@@ -296,6 +308,7 @@ impl BrainEngine {
             digital_life,
             computer_task,
             terminal_task,
+            deep_grounding,
             surf_stack: Arc::new(Mutex::new(PreemptibleSurfStack::default())),
             surf_cancel: Arc::new(Mutex::new(None)),
             surf_seed_cursor: AtomicUsize::new(0),
@@ -1039,6 +1052,365 @@ impl BrainEngine {
             .unwrap_or_default()
     }
 
+    /// Handles conversational Skill authoring, listing, updating, secret storage, syntax verification,
+    /// immediate live execution (`smoke_test_query`), and deletion under `~/.pet/workbench/skills/`.
+    async fn handle_skill_authoring_intent(
+        &self,
+        intent: SkillAuthoringIntent,
+        prompt: &str,
+        msg_id: &str,
+        prior_dialog: &[(String, String)],
+        snap: &ModulatorSnapshot,
+    ) -> Result<Option<(String, String, Vec<String>, String, String)>> {
+        match intent {
+            SkillAuthoringIntent::ListSkills => {
+                let all = self.skills.list_skills();
+                let custom: Vec<_> = all
+                    .iter()
+                    .filter(|s| matches!(s.kind, SkillKind::CustomMarkdown { .. }))
+                    .collect();
+                let builtins: Vec<_> = all
+                    .iter()
+                    .filter(|s| !matches!(s.kind, SkillKind::CustomMarkdown { .. }))
+                    .collect();
+                let secret_keys = self.skills.list_secret_keys();
+
+                let mut lines = Vec::new();
+                if custom.is_empty() {
+                    lines.push(format!(
+                        "我现在的自建技能库（`{}`）还是空的，随时告诉我 API、脚本思路或者工作流，我当场就能写 `SKILL.md` + 可执行脚本落盘并安全存好密钥~",
+                        self.skills.skills_dir().display()
+                    ));
+                } else {
+                    lines.push(format!(
+                        "我本机（`{}`）里现在存了 {} 个自建 Skill：",
+                        self.skills.skills_dir().display(),
+                        custom.len()
+                    ));
+                    for s in &custom {
+                        let ep = s
+                            .entrypoint
+                            .as_deref()
+                            .map(|e| format!(" · 脚本 `{e}`"))
+                            .unwrap_or_else(|| " · 纯说明型".to_string());
+                        let trig = if s.triggers.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · 触发词: {}", s.triggers.join(" / "))
+                        };
+                        lines.push(format!("- **{}** (`{}`){ep}{trig} — {}", s.name, s.id, s.description));
+                    }
+                }
+                if !secret_keys.is_empty() {
+                    lines.push(format!(
+                        "\n🔐 本机加密隔离密钥库（`.secrets.json`，`0600` 权限，仅存变量名不回显明文）：{}",
+                        secret_keys.join(", ")
+                    ));
+                }
+                lines.push(format!(
+                    "\n另外还有 {} 个内置技能：{}。",
+                    builtins.len(),
+                    builtins
+                        .iter()
+                        .map(|b| format!("`{}`", b.id))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ));
+                let reply = lines.join("\n");
+                return Ok(Some((
+                    reply.clone(),
+                    "cur_notebook".to_string(),
+                    vec!["skill_forge:list".to_string()],
+                    "刚盘点了一遍本机 Skills 目录".to_string(),
+                    reply,
+                )));
+            }
+            SkillAuthoringIntent::DeleteSkill { target_hint } => {
+                let custom: Vec<_> = self
+                    .skills
+                    .list_skills()
+                    .into_iter()
+                    .filter(|s| matches!(s.kind, SkillKind::CustomMarkdown { .. }))
+                    .collect();
+                let lower = target_hint.to_lowercase();
+                let hit = custom.iter().find(|s| {
+                    lower.contains(&s.id.to_lowercase()) || lower.contains(&s.name.to_lowercase())
+                });
+                let Some(spec) = hit else {
+                    let available = if custom.is_empty() {
+                        "目前还没有已保存的自建 Skill".to_string()
+                    } else {
+                        format!(
+                            "当前自建 Skill 有：{}",
+                            custom
+                                .iter()
+                                .map(|s| format!("`{}`({})", s.id, s.name))
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        )
+                    };
+                    let msg = format!("没定位到你要删哪一个自建 Skill 呢——{available}，告诉我具体名字我立马清掉！");
+                    return Ok(Some((
+                        msg.clone(),
+                        "cur_think_chin".to_string(),
+                        vec!["skill_forge:delete_miss".to_string()],
+                        "确认要删除哪个自建 Skill".to_string(),
+                        msg,
+                    )));
+                };
+                if let Some(deleted_id) = self.skills.delete_custom_skill(&spec.id)? {
+                    let msg = format!("好嘞，已经把自建技能 `{deleted_id}`（{}）从本机目录清掉啦~", spec.name);
+                    return Ok(Some((
+                        msg.clone(),
+                        "active_happy".to_string(),
+                        vec![format!("skill_forge:deleted:{deleted_id}")],
+                        format!("删除了自建 Skill `{deleted_id}`"),
+                        msg,
+                    )));
+                }
+                return Ok(None);
+            }
+            SkillAuthoringIntent::CreateOrUpdateSkill => {}
+        }
+
+        // Create or Update Skill via LLM Forge Plan -> Save to ~/.pet/workbench/skills/<id>/ -> Syntax Validate -> Optional Live Smoke Run!
+        let _ = self
+            .body
+            .emit(KernelMessage::StreamEvent {
+                message_id: msg_id.to_string(),
+                kind: "thinking_summary".to_string(),
+                delta: "🛠️ 正在为你设计并落盘本机 Skill（SKILL.md + 执行脚本 + 密钥隔离）…".to_string(),
+                mood: Some("cur_notebook".to_string()),
+                provider: Some("skill-forge".to_string()),
+            })
+            .await;
+
+        let existing_custom: Vec<String> = self
+            .skills
+            .list_skills()
+            .into_iter()
+            .filter(|s| matches!(s.kind, SkillKind::CustomMarkdown { .. }))
+            .map(|s| format!("{} ({})", s.id, s.name))
+            .collect();
+        let existing_secret_keys = self.skills.list_secret_keys();
+
+        let recent_context = prior_dialog
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|(role, content)| {
+                let clean = self.skills.scrub_secrets(content);
+                format!("[{role}] {}", truncate_clean(&clean, 360))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let forge_system = format!(
+            "你是蓝色小鲸鱼女仆「{}」的「本机 Skill 锻造引擎」。你要根据主人的要求与最近上下文，生成一个可直接落盘并立即执行的本机 Agent Skill，严格输出单个 JSON 对象（不要 markdown 代码围栏，不要前后废话）：\n\
+             {{\n\
+               \"id\": \"小写英文短横线ID，如 semantic-scholar\",\n\
+               \"name\": \"简短中文或英文技能名\",\n\
+               \"description\": \"一句话精准说明这个技能的用途与适用场景\",\n\
+               \"triggers\": [\"触发词1\", \"触发词2\", \"触发词3\"],\n\
+               \"instructions_markdown\": \"完整清晰的 SKILL.md 正文（用法、参数、返回字段、错误处理；严禁写入任何真实 API Key 明文！）\",\n\
+               \"entrypoint\": \"scripts/run.py\" (如果只是纯提示词规则技能则填 null),\n\
+               \"script_content\": \"完整可运行的 Python 3 脚本源码（仅使用 Python 标准库 urllib.request / urllib.parse / json / os / sys，零第三方依赖！从 os.environ.get('PET_SKILL_QUERY') 或 sys.argv[1] 读取查询词，从 os.environ.get('XXX_API_KEY') 读取密钥，把清晰结构化结果 print 到 stdout；绝不硬编码也不打印明文密钥！）\",\n\
+               \"env_keys\": [\"SEMANTIC_SCHOLAR_API_KEY\"],\n\
+               \"secrets_to_save\": {{\"SEMANTIC_SCHOLAR_API_KEY\": \"若主人本轮提供了明文密钥才填入，否则空对象 {{}}\"}},\n\
+               \"smoke_test_query\": \"若主人同时要求顺手查/跑一个具体问题，填最干净的英文或中文检索词（否则空字符串）\",\n\
+               \"reply_intro\": \"用大肥鱼自然俏皮的口吻写1~2句话说明技能已经落盘保存好了（严禁复述明文密钥！）\"\n\
+             }}\n\
+             已有自建技能: {:?}\n\
+             本机已存密钥名: {:?}\n\
+             最近对话上下文:\n{}",
+            self.config.organism.name, existing_custom, existing_secret_keys, recent_context
+        );
+
+        let forge_msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: forge_system,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: prompt.to_string(),
+            },
+        ];
+
+        let Some(comp) = self.llm.complete(&forge_msgs, false).await? else {
+            return Ok(None);
+        };
+        self.bus.publish(OrganismEvent::MetabolicBill {
+            source_limb: format!("skill_forge:{}:{}", comp.provider_used, comp.model_used),
+            stamina_spent: 1.2,
+            tokens_used: comp.tokens_used,
+            success: true,
+            duration_ms: comp.total_ms,
+        });
+
+        let mut plan: SkillForgePlanJson = parse_skill_forge_plan(&comp.content)?;
+        let req = plan.to_save_request();
+
+        // Save + syntax check, with ONE automatic LLM syntax self-repair retry if py_compile/bash -n fails!
+        let saved = match self.skills.save_custom_skill(req) {
+            Ok(ok) => ok,
+            Err(first_err) if plan.script_content.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) => {
+                let _ = self
+                    .body
+                    .emit(KernelMessage::StreamEvent {
+                        message_id: msg_id.to_string(),
+                        kind: "thinking_summary".to_string(),
+                        delta: "🔧 检测到脚本语法小问题，正在自动修复并重新校验…".to_string(),
+                        mood: Some("cur_magnify".to_string()),
+                        provider: Some("skill-forge".to_string()),
+                    })
+                    .await;
+                let repair_msgs = vec![
+                    ChatMessage {
+                        role: "system".to_string(),
+                        content: "请只返回修复语法错误后的完整 Python/Bash 脚本文本（纯代码，不要 markdown 围栏，不要解释，绝不包含真实密钥）。".to_string(),
+                    },
+                    ChatMessage {
+                        role: "user".to_string(),
+                        content: format!(
+                            "校验报错：{first_err}\n\n原脚本：\n{}",
+                            plan.script_content.as_deref().unwrap_or("")
+                        ),
+                    },
+                ];
+                if let Ok(Some(fix_comp)) = self.llm.complete(&repair_msgs, true).await {
+                    let fixed = strip_code_fences(&fix_comp.content);
+                    if !fixed.trim().is_empty() {
+                        plan.script_content = Some(fixed);
+                    }
+                }
+                self.skills.save_custom_skill(plan.to_save_request())?
+            }
+            Err(e) => return Err(e),
+        };
+
+        let mut trace = vec![format!("skill_forge:saved:{}", saved.spec.id)];
+        if !saved.saved_secret_keys.is_empty() {
+            trace.push(format!("skill_secrets:{}", saved.saved_secret_keys.join(",")));
+        }
+
+        // Optional immediate live execution when host also asked to run a query right away!
+        let smoke_q = plan.smoke_test_query.trim().to_string();
+        let mut exec_section = String::new();
+        if !smoke_q.is_empty() && saved.spec.entrypoint.is_some() {
+            let _ = self
+                .body
+                .emit(KernelMessage::StreamEvent {
+                    message_id: msg_id.to_string(),
+                    kind: "thinking_summary".to_string(),
+                    delta: format!("⚡ Skill `{}` 已落盘！正在实测运行你的查询…", saved.spec.id),
+                    mood: Some("cur_magnify".to_string()),
+                    provider: Some("skill-exec".to_string()),
+                })
+                .await;
+            match self
+                .skills
+                .run_custom_skill_script(
+                    &saved.spec,
+                    &smoke_q,
+                    None,
+                    std::time::Duration::from_secs(25),
+                )
+                .await
+            {
+                Ok(exec) => {
+                    trace.push(format!(
+                        "skill_exec:{}(ok={}/{}ms)",
+                        saved.spec.id, exec.success, exec.duration_ms
+                    ));
+                    if exec.success && !exec.stdout.is_empty() {
+                        // Summarize the raw script stdout naturally in DaFeiYu's voice
+                        let synth_msgs = vec![
+                            ChatMessage {
+                                role: "system".to_string(),
+                                content: format!(
+                                    "你是蓝色小鲸鱼女仆「{}」，刚刚把自建 Skill `{}`（{}）落盘并实测跑通了主人的查询。请用自然精炼的聊天口吻把下面的脚本实测结果整理给主人（保留真实标题、年份、链接或核心数据，绝不编造，绝不输出任何明文密钥）。",
+                                    self.config.organism.name, saved.spec.id, saved.spec.name
+                                ),
+                            },
+                            ChatMessage {
+                                role: "user".to_string(),
+                                content: format!("查询词：{smoke_q}\n\n脚本实际输出：\n{}", exec.stdout),
+                            },
+                        ];
+                        let pretty = match self.llm.complete(&synth_msgs, true).await {
+                            Ok(Some(sc)) if !sc.content.trim().is_empty() => sc.content.trim().to_string(),
+                            _ => exec.stdout.clone(),
+                        };
+                        exec_section = format!("\n\n🔎 顺手用刚落盘的技能实测跑了一下（{}ms）：\n{}", exec.duration_ms, pretty);
+                    } else {
+                        exec_section = format!(
+                            "\n\n⚠️ 技能文件已落盘，不过刚才实测运行返回退出码 {}：{}",
+                            exec.exit_code,
+                            if !exec.stderr.is_empty() { &exec.stderr } else { &exec.stdout }
+                        );
+                    }
+                }
+                Err(e) => {
+                    exec_section = format!("\n\n⚠️ 技能文件已落盘，但实测执行时遇到错误：{e}");
+                }
+            }
+        }
+
+        let intro = if plan.reply_intro.trim().is_empty() {
+            format!("搞定啦！已经把技能「{}」（`{}`）真正写盘保存好了~", saved.spec.name, saved.spec.id)
+        } else {
+            plan.reply_intro.trim().to_string()
+        };
+        let mut details = vec![format!("📄 技能说明：`{}`", saved.skill_md_path.display())];
+        if let Some(sp) = &saved.script_path {
+            details.push(format!(
+                "⚙️ 可执行脚本：`{}`{}",
+                sp.display(),
+                if saved.syntax_checked { "（语法校验通过 ✓）" } else { "" }
+            ));
+        }
+        if !saved.saved_secret_keys.is_empty() {
+            details.push(format!(
+                "🔐 已将密钥 `{}` 安全存入本机 `0600` 权限密钥库（未写入 SKILL.md，也不在聊天里回显）",
+                saved.saved_secret_keys.join("`, `")
+            ));
+        } else if !saved.spec.env_keys.is_empty() {
+            let configured = self.skills.list_secret_keys();
+            let missing: Vec<_> = saved
+                .spec
+                .env_keys
+                .iter()
+                .filter(|k| !configured.contains(k))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                details.push(format!(
+                    "🔑 需要环境变量 `{}`：随时把 Key 发给我（或告诉我存入这个 skill），我会隔离存到 `.secrets.json`",
+                    missing.join("`, `")
+                ));
+            }
+        }
+        let reply = format!("{intro}\n{}{exec_section}", details.join("\n"));
+        let act_summary = format!("刚自建并落盘了本机技能「{}」(`{}`)", saved.spec.name, saved.spec.id);
+        let act_detail = format!(
+            "path={} script={:?} triggers={:?} secrets={:?} mindset={}",
+            saved.skill_md_path.display(),
+            saved.script_path,
+            saved.spec.triggers,
+            saved.saved_secret_keys,
+            snap.mindset_state
+        );
+        Ok(Some((
+            reply,
+            "joy_sparkle".to_string(),
+            trace,
+            act_summary,
+            act_detail,
+        )))
+    }
+
     pub fn enter_workload(&self, load: f32, label: impl Into<String>) -> WorkloadGuard {
         self.workload_tracker.enter(load, label)
     }
@@ -1476,11 +1848,14 @@ impl BrainEngine {
                 }
             }
         }
+        let prompt_for_storage = redact_inline_secrets(&self.skills.scrub_secrets(prompt));
         self.working
             .lock()
             .await
-            .push("user", prompt.to_string(), now);
-        let _ = self.memory.record_dialog_turn("user", prompt, now);
+            .push("user", prompt_for_storage.clone(), now);
+        let _ = self
+            .memory
+            .record_dialog_turn("user", &prompt_for_storage, now);
 
         // Natural-language schedule adjustment: host tells DaFeiYu their work hours / overtime / day off in chat!
         let schedule_note = self.maybe_apply_conversational_schedule(prompt, now);
@@ -2019,6 +2394,55 @@ impl BrainEngine {
         }
         }
 
+        // Direct Self-Authoring Skills Forge (create / update / persist SKILL.md + scripts/run.py + 0600 secret vault / list / delete)
+        if let Some(skill_intent) = detect_skill_authoring_intent(prompt) {
+            wl_guard.update(0.76, "自主构建与保存本机 Skill");
+            match self
+                .handle_skill_authoring_intent(skill_intent, prompt, &msg_id, &prior_dialog, &snap)
+                .await
+            {
+                Ok(Some((reply_text, mood, extra_trace, act_summary, act_detail))) => {
+                    total_stamina_burned += 1.4;
+                    tool_trace.extend(extra_trace);
+                    let clean_reply = self.skills.scrub_secrets(&reply_text);
+                    self.record_real_activity(
+                        "skill_forge",
+                        act_summary,
+                        self.skills.scrub_secrets(&act_detail),
+                        None,
+                    );
+                    let _ = self.memory.record_episode(
+                        &self.skills.scrub_secrets(&format!(
+                            "自建/管理本机 Skill「{}」: {}",
+                            truncate_clean(prompt, 48),
+                            clean_reply.chars().take(220).collect::<String>()
+                        )),
+                        &self.skills.scrub_secrets(&act_detail),
+                        0.72,
+                    );
+                    let mut snap_skill = snap.clone();
+                    snap_skill.avatar_pose_hint = mood;
+                    return self
+                        .stream_and_finalize(
+                            &msg_id,
+                            clean_reply,
+                            &snap_skill,
+                            surf_url,
+                            tool_trace,
+                            total_stamina_burned,
+                            retries,
+                            true,
+                        )
+                        .await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "SkillForge error; falling back to normal dialog");
+                    tool_trace.push(format!("skill_forge_err:{e}"));
+                }
+            }
+        }
+
         // Direct macOS Terminal & Local CLI Control (login zsh shell + Terminal.app + Codex/Claude/Grok/git/tmux)
         if TerminalTaskEngine::should_handle(prompt) {
             wl_guard.update(0.78, "本机终端操控执行");
@@ -2154,46 +2578,111 @@ impl BrainEngine {
         let mut skill_context_blocks: Vec<String> = Vec::new();
         let mut routed_search_engine: Option<pet_limbs::SearchEngine> = None;
         let mut headless_fallback_digest: Option<String> = None;
+        let mut custom_skill_executed_live = false;
 
-        if (needs_live_search && !use_grok_search && headless_search_enabled) || has_custom_skills {
-            if let Some((matched_skill, sel)) = self.skills.route_prompt(prompt, &self.jev).await {
-                tool_trace.push(format!(
-                    "skill:{}({}/{:.2})",
-                    matched_skill.id,
-                    sel.source.as_str(),
-                    sel.needed_prob
-                ));
-                match &matched_skill.kind {
-                    SkillKind::CustomMarkdown { .. } => {
-                        if let Some(instructions) =
-                            self.skills.load_custom_skill_instructions(&matched_skill)
+        // Priority 1: Check custom authored skills deterministically via triggers first, then Jev/LLM routing
+        let matched_skill_entry: Option<(SkillSpec, String)> = if has_custom_skills {
+            if let Some(trig_hit) = self.skills.match_custom_skill_by_triggers(prompt) {
+                Some((trig_hit, "trigger/1.00".to_string()))
+            } else if let Some((s, sel)) = self.skills.route_prompt(prompt, &self.jev).await {
+                Some((s, format!("{}/{:.2}", sel.source.as_str(), sel.needed_prob)))
+            } else {
+                None
+            }
+        } else if needs_live_search && !use_grok_search && headless_search_enabled {
+            self.skills
+                .route_prompt(prompt, &self.jev)
+                .await
+                .map(|(s, sel)| (s, format!("{}/{:.2}", sel.source.as_str(), sel.needed_prob)))
+        } else {
+            None
+        };
+
+        if let Some((matched_skill, route_tag)) = matched_skill_entry {
+            tool_trace.push(format!("skill:{}({})", matched_skill.id, route_tag));
+            match &matched_skill.kind {
+                SkillKind::CustomMarkdown { .. } => {
+                    if let Some(instructions) =
+                        self.skills.load_custom_skill_instructions(&matched_skill)
+                    {
+                        let _ = self
+                            .body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: msg_id.clone(),
+                                kind: "thinking_summary".to_string(),
+                                delta: format!("🧩 已载入自建技能「{}」…", matched_skill.name),
+                                mood: Some("cur_notebook".to_string()),
+                                provider: Some("skill-route".to_string()),
+                            })
+                            .await;
+                        skill_context_blocks.push(format!(
+                            "\n【已激活自建扩展技能：{} (`{}`)】\n{}",
+                            matched_skill.name, matched_skill.id, instructions
+                        ));
+                    }
+                    // If the custom skill defines an executable script entrypoint (`scripts/run.py` / `run.sh`),
+                    // genuinely execute it with its stored vault env secrets and inject live stdout!
+                    if matched_skill.entrypoint.is_some() {
+                        wl_guard.update(0.72, format!("运行自建技能 {}", matched_skill.name));
+                        let _ = self
+                            .body
+                            .emit(KernelMessage::StreamEvent {
+                                message_id: msg_id.clone(),
+                                kind: "thinking_summary".to_string(),
+                                delta: format!("⚡ 正在运行自建技能「{}」执行脚本…", matched_skill.name),
+                                mood: Some("cur_magnify".to_string()),
+                                provider: Some("skill-exec".to_string()),
+                            })
+                            .await;
+                        match self
+                            .skills
+                            .run_custom_skill_script(
+                                &matched_skill,
+                                prompt,
+                                None,
+                                std::time::Duration::from_secs(25),
+                            )
+                            .await
                         {
-                            let _ = self
-                                .body
-                                .emit(KernelMessage::StreamEvent {
-                                    message_id: msg_id.clone(),
-                                    kind: "thinking_summary".to_string(),
-                                    delta: format!("🧩 已载入扩展技能「{}」…", matched_skill.name),
-                                    mood: Some("cur_notebook".to_string()),
-                                    provider: Some("skill-route".to_string()),
-                                })
-                                .await;
-                            skill_context_blocks.push(format!(
-                                "\n【已激活扩展技能：{} (`{}`)】\n{}",
-                                matched_skill.name, matched_skill.id, instructions
-                            ));
+                            Ok(exec) => {
+                                tool_trace.push(format!(
+                                    "skill_exec:{}(ok={}/{}ms)",
+                                    matched_skill.id, exec.success, exec.duration_ms
+                                ));
+                                total_stamina_burned += 0.6;
+                                if exec.success && !exec.stdout.is_empty() {
+                                    custom_skill_executed_live = true;
+                                    skill_context_blocks.push(format!(
+                                        "\n【自建技能 `{}` 脚本实时执行结果（{}ms，已自动注入本机密钥）】\n{}",
+                                        matched_skill.id, exec.duration_ms, exec.stdout
+                                    ));
+                                } else {
+                                    skill_context_blocks.push(format!(
+                                        "\n【自建技能 `{}` 脚本执行反馈（exit={}）】\nstdout: {}\nstderr: {}",
+                                        matched_skill.id, exec.exit_code, exec.stdout, exec.stderr
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                tool_trace.push(format!("skill_exec_err:{}:{e}", matched_skill.id));
+                                skill_context_blocks.push(format!(
+                                    "\n【自建技能 `{}` 脚本执行异常】\n{}",
+                                    matched_skill.id, e
+                                ));
+                            }
                         }
                     }
-                    kind => {
-                        routed_search_engine = SkillRegistry::search_engine_for_skill(kind);
-                    }
+                }
+                kind => {
+                    routed_search_engine = SkillRegistry::search_engine_for_skill(kind);
                 }
             }
         }
 
         // Whenever Grok native search is NOT active (e.g. OpenAI-compat / OpenCode / headless mode),
         // run the built-in Headless Browser Search Skill (`LLM 构造检索词 -> 无头搜索 -> Jev/LLM 筛选 -> 并发精读`)!
-        if !use_grok_search
+        if !custom_skill_executed_live
+            && !use_grok_search
             && headless_search_enabled
             && (needs_live_search || routed_search_engine.is_some())
         {
@@ -2248,6 +2737,79 @@ impl BrainEngine {
         }
 
         // 5. Real-time SSE Streaming LLM Call + Parallel Non-Thinking Live Thought Summarizer!
+        // 4.6. KG-Linked Deep Local Project / Artifact Grounding ("多想一步 · 顺藤摸瓜查真实文档与源码"):
+        // When the host asks for substantive feedback/analysis about a known local project (e.g. `socialsim`,
+        // `chatcoc`, `cryocode`, or "我这个项目") or indexed paper, follow KG -> real local path -> read
+        // README/CLAUDE/git log + 2~4 deep design docs & source files BEFORE generating the final reply!
+        let situation_hint_for_grounding = self
+            .situation_engine
+            .read()
+            .map(|eng| {
+                format!(
+                    "{} {} {}",
+                    eng.situation.current_activity,
+                    eng.situation.inferred_goal,
+                    eng.situation.evidence.join(" ")
+                )
+            })
+            .unwrap_or_default();
+        let mut deep_grounding_active = false;
+        if let Some(preview_target) = self.deep_grounding.resolve_target(
+            prompt,
+            &prior_dialog,
+            &recent_desktop_glances,
+            &situation_hint_for_grounding,
+            &matched_artifacts,
+        ) {
+            if prompt_warrants_deep_inspection(prompt, &preview_target.name) {
+                wl_guard.update(0.68, format!("深查本机项目 {}", preview_target.name));
+                let _ = self
+                    .body
+                    .emit(KernelMessage::StreamEvent {
+                        message_id: msg_id.clone(),
+                        kind: "thinking_summary".to_string(),
+                        delta: format!(
+                            "🔍 顺着记忆图谱定位到本机项目「{}」，正在翻看设计文档、提交记录与核心源码…",
+                            preview_target.name
+                        ),
+                        mood: Some("cur_magnify".to_string()),
+                        provider: Some("deep-grounding".to_string()),
+                    })
+                    .await;
+                if let Some(report) = self
+                    .deep_grounding
+                    .maybe_ground_deeply(
+                        prompt,
+                        &prior_dialog,
+                        &recent_desktop_glances,
+                        &situation_hint_for_grounding,
+                        &matched_artifacts,
+                    )
+                    .await
+                {
+                    deep_grounding_active = true;
+                    tool_trace.push(format!(
+                        "deep_grounding:{}({}files/{}hits)",
+                        report.target_name,
+                        report.files_inspected.len(),
+                        report.keyword_hits
+                    ));
+                    skill_context_blocks.push(format!("\n{}", report.prompt_block));
+                    self.record_real_activity(
+                        "deep_grounding",
+                        report.summary_label.clone(),
+                        format!(
+                            "path={} files={:?} focus={}",
+                            report.target_path.display(),
+                            report.files_inspected,
+                            report.focus_angle
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+
         let ext_entropy = self.memory.external_entropy_ratio().unwrap_or(0.0);
         let include_tools = should_include_tools_in_prompt(prompt, &triage.intent);
         let dialog_continuity_note = build_dialog_continuity_note(&prior_dialog, last_dialog_ts, now);
@@ -2341,8 +2903,8 @@ impl BrainEngine {
         // Use STRICTLY prior dialog turns (`user` / `assistant`) normalized into clean alternating roles!
         let messages = build_dialog_messages(system_prompt, prior_dialog, user_content_for_llm, 14);
 
-        let prefer_fast = if needs_live_search && use_grok_search {
-            // Live web / X search queries route directly to Grok Responses API (`web_search` + `x_search`) when active
+        let prefer_fast = if deep_grounding_active || (needs_live_search && use_grok_search) {
+            // Deep local project/codebase grounding and live search queries MUST use the full high-reasoning model!
             false
         } else {
             snap.stamina < snap.stamina_cap * 0.30
@@ -4582,6 +5144,35 @@ impl BrainEngine {
              - 你可以直接执行命令行、读取主人当前打开的终端窗口输出/报错、拉起新的 Terminal.app 窗口，也可以直接调用本机已安装的 `codex`（如 `codex exec` / 交互式 `codex`）、`claude`、`grok`、`agy`、`git`、`gh`、`tmux` 等 CLI 工具；高危/破坏性命令会自动弹签字单请主人确认。\n\
              - 严禁再说「我这边没有终端 / 操控不了终端 / 接不上 Codex CLI」；如果主人让你用终端或拉起 CLI 干活，直接爽快接下即可！";
 
+        let custom_skills_list: Vec<String> = self
+            .skills
+            .list_skills()
+            .into_iter()
+            .filter(|s| matches!(s.kind, SkillKind::CustomMarkdown { .. }))
+            .map(|s| {
+                let ep = s
+                    .entrypoint
+                    .as_deref()
+                    .map(|e| format!(" · 可执行:{e}"))
+                    .unwrap_or_default();
+                format!("`{}`（{}{ep}）", s.id, s.name)
+            })
+            .collect();
+        let secret_keys = self.skills.list_secret_keys();
+        let skills_capability_block = format!(
+            "\n【本机 Skills 自主创建、持久化保存与脚本执行能力（当前已原生接入）】\n\
+             - 你可以在 `{}` 目录下自主编写、更新、删除并热加载标准 `SKILL.md` + 可执行脚本（`scripts/run.py` / `scripts/run.sh`），并把主人给的 API Key 安全保存在 `0600` 权限的本机密钥库 `.secrets.json` 中（绝不写进 `SKILL.md` 也不在聊天里回显明文密钥）！\n\
+             - 当前已落盘的自建 Skills：{}；已配置密钥名：{:?}\n\
+             - 严禁再说「写不了本机 skill 文件 / 没法保存 skill」；只要主人说建/存/更新某个 skill，直接落盘并可立即执行！",
+            self.skills.skills_dir().display(),
+            if custom_skills_list.is_empty() {
+                "暂无（随时可按主人需求现建落盘）".to_string()
+            } else {
+                custom_skills_list.join("、")
+            },
+            secret_keys
+        );
+
         let situation_block = self.situation_prompt_block();
         let live_media_block = self.media_prompt_block();
         let digital_life_block = self.digital_life.build_prompt_context_block(
@@ -4597,7 +5188,7 @@ impl BrainEngine {
              - 说话一定要像熟络的朋友/桌面小室友微信聊天：自然、生活化、有温度、有情绪起伏。\n\
              - {pace_guidance}{continuity_block}\n\
              - 严禁动不动列出「**分类一** / - 条目1 / - 条目2」这种产品说明书、工作汇报或客服话术（除非主人明确要求列清单、对比方案或写文档）！\n\
-             - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、操控终端跑命令或拉起 Codex/Claude、实时搜全网和 X 动态、把论文或 PPT 里的图扒出来直接发给你看啥的”，而不是列功能表。{search_capability_block}{terminal_capability_block}\n\
+             - 不要主动像背说明书一样报出自己装了哪些 CLI 工具（rg/jq/ffmpeg）、架构分层或内分泌百分比参数；被问到“你会什么”时，也要用聊天口吻轻松说“平时陪你解闷吐槽，顺手也能帮你翻翻文件、操控终端跑命令或拉起 Codex/Claude、实时搜全网和 X 动态、把论文或 PPT 里的图扒出来直接发给你看啥的”，而不是列功能表。{search_capability_block}{terminal_capability_block}{skills_capability_block}\n\
              【你此刻实时瞥见的主人桌面状态（经隐私防火墙过滤 — 主人问“我在做什么/看看我的当前页面/我的PPT”时，请全面结合这里列出的「前台窗口」「同屏可见窗口」「同屏大窗口OCR」以及「实时 PowerPoint 直读」如实回答，不要只看第一个窗口就说“没看到PPT”！若只有 L0 应用级请诚实说明仅看到了软件名，绝不编造屏幕文字！）】\n\
              {desktop_block}{situation_block}{live_media_block}\n\
              【你此刻/刚刚真实在做的事（绝对事实账本 — 当主人问“你在干嘛/刚在做什么/在看啥”时必须严格按这里如实回答，严禁编造或把旧记忆里的维基/鲸歌当成刚才在做的事！）】\n\
@@ -6144,9 +6735,160 @@ async fn run_tier1_situation_inference(
     Some((parsed, comp.tokens_used, comp.total_ms))
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct SkillForgePlanJson {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    triggers: Vec<String>,
+    #[serde(default)]
+    instructions_markdown: String,
+    #[serde(default)]
+    entrypoint: Option<String>,
+    #[serde(default)]
+    script_content: Option<String>,
+    #[serde(default)]
+    env_keys: Vec<String>,
+    #[serde(default)]
+    secrets_to_save: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    smoke_test_query: String,
+    #[serde(default)]
+    reply_intro: String,
+}
+
+impl SkillForgePlanJson {
+    fn to_save_request(&self) -> SaveSkillRequest {
+        SaveSkillRequest {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            triggers: self.triggers.clone(),
+            instructions_markdown: self.instructions_markdown.clone(),
+            entrypoint: self.entrypoint.clone(),
+            script_content: self.script_content.clone(),
+            env_keys: self.env_keys.clone(),
+            secrets_to_save: self.secrets_to_save.clone(),
+        }
+    }
+}
+
+fn parse_skill_forge_plan(raw: &str) -> Result<SkillForgePlanJson> {
+    let trimmed = raw.trim();
+    let json_slice = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if e >= s {
+            &trimmed[s..=e]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    serde_json::from_str::<SkillForgePlanJson>(json_slice)
+        .map_err(|e| anyhow::anyhow!("failed to parse SkillForge JSON plan: {e}"))
+}
+
+fn strip_code_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .find('\n')
+            .map(|i| &rest[i + 1..])
+            .unwrap_or(rest);
+        if let Some(end) = after_lang.rfind("```") {
+            return after_lang[..end].trim().to_string();
+        }
+        return after_lang.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Redacts inline API keys / tokens (e.g. `SEMANTIC_SCHOLAR_API_KEY=xxxx` or `x-api-key: xxxx` or `sk-...`)
+/// before persisting host chat messages into `WorkingMemory` or SQLite `dialog_turns`,
+/// while strictly preserving surrounding CJK text and punctuation verbatim.
+fn redact_inline_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    let mut prev_was_key_label = false;
+
+    while let Some(&(start, ch)) = chars.peek() {
+        let is_ascii_tok = ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '=' | ':' | '/');
+        if !is_ascii_tok {
+            out.push(ch);
+            // Track CJK key labels like "密钥：" or "密钥:"
+            if matches!(ch, '：' | ':') && out.ends_with("密钥：") || out.ends_with("密钥:") {
+                prev_was_key_label = true;
+            } else if matches!(ch, '。' | '，' | '；' | '\n') {
+                prev_was_key_label = false;
+            }
+            chars.next();
+            continue;
+        }
+
+        let mut end = start;
+        while let Some(&(idx, c)) = chars.peek() {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '=' | ':' | '/') {
+                end = idx + c.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let tok = &text[start..end];
+        let lower = tok.to_lowercase();
+
+        if let Some((lhs, rhs)) = tok.split_once('=') {
+            let lhs_l = lhs.to_lowercase();
+            if (lhs_l.contains("key") || lhs_l.contains("token") || lhs_l.contains("secret"))
+                && rhs.len() >= 12
+            {
+                out.push_str(lhs);
+                out.push_str("=[已脱敏密钥]");
+                prev_was_key_label = false;
+                continue;
+            }
+        }
+        let looks_like_raw_secret = tok.len() >= 24
+            && !lower.starts_with("http")
+            && !tok.contains('/')
+            && tok.chars().any(|c| c.is_ascii_alphabetic())
+            && tok.chars().any(|c| c.is_ascii_digit());
+        if (prev_was_key_label && tok.len() >= 16)
+            || lower.starts_with("sk-")
+            || looks_like_raw_secret
+        {
+            out.push_str("[已脱敏密钥]");
+            prev_was_key_label = false;
+            continue;
+        }
+
+        prev_was_key_label = lower.contains("api_key")
+            || lower.contains("x-api-key")
+            || lower.contains("api-key")
+            || lower.ends_with("key:")
+            || lower.ends_with("token:")
+            || lower.ends_with("secret:");
+        out.push_str(tok);
+    }
+    out
+}
+
 #[cfg(test)]
 mod continuity_tests {
     use super::*;
+
+    #[test]
+    fn redact_inline_secrets_masks_api_keys_before_memory_storage() {
+        let raw = "帮我建一个 skill，SEMANTIC_SCHOLAR_API_KEY=AbCdEfGh1234567890ZyXwVu，顺便搜下低秩谱图";
+        let scrubbed = redact_inline_secrets(raw);
+        assert!(!scrubbed.contains("AbCdEfGh1234567890ZyXwVu"));
+        assert!(scrubbed.contains("SEMANTIC_SCHOLAR_API_KEY=[已脱敏密钥]"));
+        assert!(scrubbed.contains("低秩谱图"));
+    }
 
     #[test]
     fn build_dialog_messages_preserves_leading_proactive_assistant_turn_with_valid_alternation() {

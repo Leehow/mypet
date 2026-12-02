@@ -495,8 +495,8 @@ impl EpistemicCuriosityEngine {
         }
         dev_apps.sort();
 
-        // 4. Inspect sibling projects AND parent workspace directories (ONLY safe directory names + README/manifests!)
-        let mut project_summaries: Vec<(String, String, String)> = Vec::new();
+        // 4. Inspect sibling projects AND parent workspace directories (ONLY safe directory names + README/manifests + local paths!)
+        let mut project_summaries: Vec<(String, String, String, String)> = Vec::new();
         let mut workspace_topics: Vec<String> = Vec::new();
         let mut stack_counts: std::collections::BTreeMap<&'static str, usize> =
             std::collections::BTreeMap::new();
@@ -517,7 +517,7 @@ impl EpistemicCuriosityEngine {
                     })
                     .collect();
                 dirs.sort();
-                for p in dirs.into_iter().take(16) {
+                for p in dirs.into_iter().take(32) {
                     let pname = p
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -525,7 +525,8 @@ impl EpistemicCuriosityEngine {
                     let stack = detect_project_stack(&p);
                     *stack_counts.entry(stack).or_insert(0) += 1;
                     let desc = extract_safe_project_summary(&p);
-                    project_summaries.push((pname, stack.to_string(), desc));
+                    let path_str = p.to_string_lossy().to_string();
+                    project_summaries.push((pname, stack.to_string(), desc, path_str));
                 }
             }
 
@@ -563,7 +564,8 @@ impl EpistemicCuriosityEngine {
                                 let desc = extract_safe_project_summary(&p);
                                 let stack = detect_project_stack(&p);
                                 if !desc.is_empty() || stack != "Project" {
-                                    project_summaries.push((dname, stack.to_string(), desc));
+                                    let path_str = p.to_string_lossy().to_string();
+                                    project_summaries.push((dname, stack.to_string(), desc, path_str));
                                 }
                             }
                         }
@@ -598,8 +600,8 @@ impl EpistemicCuriosityEngine {
         let inferred_role = domain_facets.join(" / ");
         let projects_compact: Vec<String> = project_summaries
             .iter()
-            .take(12)
-            .map(|(name, stack, desc)| {
+            .take(16)
+            .map(|(name, stack, desc, _)| {
                 if desc.is_empty() {
                     format!("{name}({stack})")
                 } else {
@@ -774,11 +776,11 @@ impl EpistemicCuriosityEngine {
                 "从本地工作区项目自动识别",
             );
         }
-        for (pname, stack, desc) in project_summaries.iter().take(10) {
+        for (pname, stack, desc, path_str) in project_summaries.iter().take(24) {
             let summary = if desc.is_empty() {
-                format!("{stack} 项目 {pname}")
+                format!("{stack} 项目 {pname} [路径: {path_str}]")
             } else {
-                format!("{stack} 项目：{desc}")
+                format!("{stack} 项目：{desc} [路径: {path_str}]")
             };
             let _ = self
                 .memory
@@ -786,6 +788,16 @@ impl EpistemicCuriosityEngine {
             let _ = self
                 .memory
                 .upsert_kg_edge(host_label, "develops", pname, "host", 0.95, &summary);
+            if !path_str.is_empty() {
+                let _ = self.memory.upsert_kg_edge(
+                    pname,
+                    "located_at",
+                    path_str,
+                    "host",
+                    0.95,
+                    "本地工作区项目路径",
+                );
+            }
             if stack != "Project" {
                 let _ = self.memory.upsert_kg_edge(
                     pname,
@@ -835,7 +847,7 @@ impl EpistemicCuriosityEngine {
         let top_proj = project_summaries
             .iter()
             .take(3)
-            .map(|(n, s, _)| format!("{n}({s})"))
+            .map(|(n, s, _, _)| format!("{n}({s})"))
             .collect::<Vec<_>>()
             .join(" / ");
         let bubble_text = format!(
@@ -1243,7 +1255,7 @@ fn collect_pdf_titles_recursive(
 fn infer_host_domains(
     stacks: &[String],
     dev_apps: &[String],
-    projects: &[(String, String, String)],
+    projects: &[(String, String, String, String)],
     workspace_topics: &[String],
     academic_libs: &[String],
     sample_papers: &[String],
@@ -1254,7 +1266,7 @@ fn infer_host_domains(
         dev_apps.join(" "),
         projects
             .iter()
-            .map(|(n, s, d)| format!("{n} {s} {d}"))
+            .map(|(n, s, d, _)| format!("{n} {s} {d}"))
             .collect::<Vec<_>>()
             .join(" "),
         workspace_topics.join(" "),
