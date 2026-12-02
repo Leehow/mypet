@@ -417,7 +417,23 @@ impl BrainEngine {
         let bus = self.bus.clone();
         tokio::spawn(async move {
             let prev_goal = trigger.previous_situation.inferred_goal.clone();
-            let inferred = run_tier1_situation_inference(&llm, &trigger).await;
+            let ws_cfg = crate::workstreams::current();
+            let background = if ws_cfg.enabled {
+                let prev = &trigger.previous_situation;
+                let cue = format!(
+                    "{}\n{}\n{}\n{}",
+                    trigger.timeline_text,
+                    prev.current_activity,
+                    prev.inferred_goal,
+                    crate::workstreams::active(&prev.workstreams, &prev.active_workstream_id)
+                        .map(|w| format!("{} {}", w.title, w.project))
+                        .unwrap_or_default()
+                );
+                crate::workstreams::project_background(&memory, &cue, &ws_cfg)
+            } else {
+                String::new()
+            };
+            let inferred = run_tier1_situation_inference(&llm, &trigger, ws_cfg.enabled, &background).await;
             let now_done = chrono::Utc::now().timestamp().max(0) as u64;
 
             let (updated_msg, save_json, milestone_summary) = {
@@ -438,8 +454,14 @@ impl BrainEngine {
                         && !eng.situation.inferred_goal.is_empty()
                         && eng.situation.inferred_goal != prev_goal
                     {
+                        let line = crate::workstreams::active(
+                            &eng.situation.workstreams,
+                            &eng.situation.active_workstream_id,
+                        )
+                        .map(|w| format!("（属于「{}」这条线）", w.title))
+                        .unwrap_or_default();
                         Some(format!(
-                            "[情景感知] 观察到主人当前在做：{}；目标：{}{}",
+                            "[情景感知] 观察到主人当前在做：{}{line}；目标：{}{}",
                             eng.situation.current_activity,
                             eng.situation.inferred_goal,
                             if eng.situation.active_blockers.is_empty() {
@@ -1976,6 +1998,34 @@ impl BrainEngine {
         let matched_artifacts = self.memory.search_host_artifacts(prompt, 4).unwrap_or_default();
         let candidate_tools = self.memory.search_tools(prompt, 5).unwrap_or_default();
 
+        // Associative recall: relate this message, the warm conversation and what the host is doing on
+        // screen to what she learned or saw before (facts, KG, past screen observations, experiences).
+        let recall_cfg = crate::knowledge_recall::current();
+        let association_block: Option<String> = if recall_cfg.enabled {
+            let situation_text = self.situation_engine.read().ok().and_then(|eng| {
+                let conf = eng.decayed_confidence(now);
+                crate::knowledge_recall::situation_cue_text(&eng.situation, conf, &recall_cfg.cue)
+            });
+            let dialog_fresh = last_dialog_ts
+                .map(|t| now.saturating_sub(t) <= recall_cfg.cue.dialog_window_minutes * 60)
+                .unwrap_or(false);
+            let cue = crate::knowledge_recall::build_chat_cue(
+                &recall_cfg.cue,
+                prompt,
+                &prior_dialog,
+                dialog_fresh,
+                situation_text.as_deref(),
+            );
+            let exclude: std::collections::HashSet<String> = core_facts.iter().map(|f| f.id.clone()).collect();
+            let items = crate::knowledge_recall::recall_for_chat(&self.memory, &recall_cfg, &cue, &exclude);
+            if !items.is_empty() {
+                tool_trace.push(format!("recall:{}", items.len()));
+            }
+            Some(crate::knowledge_recall::chat_prompt_block(&items, &recall_cfg.chat, now as i64))
+        } else {
+            None
+        };
+
         let lower = prompt.to_lowercase();
 
         // Instant model switching via natural chat
@@ -2827,6 +2877,7 @@ impl BrainEngine {
             schedule_note.as_deref(),
             chat_receptivity,
             dialog_continuity_note.as_deref(),
+            association_block.as_deref(),
         );
         for extra in &skill_context_blocks {
             system_prompt.push_str(extra);
@@ -4396,7 +4447,23 @@ impl BrainEngine {
         };
 
         // Pull dynamic, non-repeated inner-life seeds (goals, diary, opinions, own interests, milestones, real activities)
-        let inner_seeds = self.gather_fresh_proactive_inner_seeds(&snap, &recent_openers);
+        let mut inner_seeds = self.gather_fresh_proactive_inner_seeds(&snap, &recent_openers);
+        // Something she learned or saw before that relates to what the host is doing right now.
+        let recall_cfg = crate::knowledge_recall::current();
+        let mut knowledge_link_key: Option<String> = None;
+        if recall_cfg.enabled && recall_cfg.proactive.enabled {
+            let situation_text = self.situation_engine.read().ok().and_then(|eng| {
+                let conf = eng.decayed_confidence(now);
+                crate::knowledge_recall::situation_cue_text(&eng.situation, conf, &recall_cfg.cue)
+            });
+            if let Some((key, material)) = situation_text.as_deref().and_then(|t| {
+                crate::knowledge_recall::proactive_association(&self.memory, &recall_cfg, t, now as i64)
+            }) {
+                inner_seeds.knowledge_link = Some(material);
+                inner_seeds.knowledge_link_weight = recall_cfg.proactive.impulse_weight;
+                knowledge_link_key = Some(key);
+            }
+        }
         let last_imp = self
             .last_proactive_impulse
             .read()
@@ -4421,6 +4488,11 @@ impl BrainEngine {
         );
         if let Ok(mut g) = self.last_proactive_impulse.write() {
             *g = impulse.kind.to_string();
+        }
+        if impulse.kind == "knowledge_link" {
+            if let Some(key) = &knowledge_link_key {
+                crate::knowledge_recall::mark_proactively_used(&self.memory, key, now as i64);
+            }
         }
 
         let hormonal_vibe = describe_live_hormonal_vibe(&snap, hour);
@@ -4974,6 +5046,7 @@ impl BrainEngine {
         schedule_note: Option<&str>,
         chat_receptivity: f32,
         dialog_continuity_note: Option<&str>,
+        associations: Option<&str>,
     ) -> String {
         let core_str = if core_facts.is_empty() {
             "尚未完成初始自我与新家探索。".to_string()
@@ -5012,6 +5085,13 @@ impl BrainEngine {
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
+        };
+
+        // With associative recall on, its block replaces the literal-query facts and the KG subgraph
+        // (which falls back to unrelated anchor nodes when nothing matches).
+        let memory_section = match associations {
+            Some(block) => block.to_string(),
+            None => format!("【当前话题补充记忆】\n{recalled_str}\n【知识图谱关联】\n{kg_str}"),
         };
 
         let artifacts_block = if matched_artifacts.is_empty() {
@@ -5205,8 +5285,7 @@ impl BrainEngine {
              - 此刻自然说话方式与情绪表达倾向（请自然体现！）: {}\n\
              - 体感关键词: {:?}{digital_life_block}\n\
              【心里的长期记忆（自己、主人与独立兴趣 — 注意区分“长期旧记忆”与上面“刚刚真实在做的事”）】\n{}\n\
-             【当前话题补充记忆】\n{}\n\
-             【知识图谱关联】\n{}{artifacts_block}{tools_block}",
+             {memory_section}{artifacts_block}{tools_block}",
             self.config.organism.name,
             self.config.organism.archetype,
             snap.lovheim_affect,
@@ -5272,8 +5351,6 @@ impl BrainEngine {
             snap.speech_style_cue,
             snap.somatic_tags,
             core_str,
-            recalled_str,
-            kg_str,
         )
     }
 
@@ -5518,6 +5595,9 @@ struct ProactiveInnerSeeds {
     opinions: Vec<String>,
     inner_life: Vec<String>,
     warmth: Vec<String>,
+    /// A memory that relates to what the host is doing now (see `knowledge_recall`).
+    knowledge_link: Option<String>,
+    knowledge_link_weight: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -5796,6 +5876,19 @@ fn select_proactive_impulse(
                 vibe_hint: "刚注意到主人换了新画面，自然顺口插一句有趣的反应或联想——严禁说「我刚晃了一圈，你那边的进度怎么样了」",
                 user_trigger: "（余光瞥见屏幕上换了新东西，忍不住顺口说一句）",
                 chosen_material: None,
+            },
+        ));
+    }
+
+    // 7b. Something she learned/saw before that relates to what the host is doing right now
+    if let Some(link) = &seeds.knowledge_link {
+        candidates.push((
+            seeds.knowledge_link_weight + snap.curiosity_drive * 0.30 + snap.expression_drive * 0.20,
+            ProactiveImpulse {
+                kind: "knowledge_link",
+                vibe_hint: "你忽然想起自己以前学到或见过的一点东西，好像和主人眼下在做的事有关。如果你真觉得有关、能帮上忙或挺有意思，就像想起来那样自然提一句（比如「诶，我前两天正好看到…」「上回你也卡在这儿…」）；要是觉得牵强，就别硬扯，随口说点别的",
+                user_trigger: "（看着主人在忙的事，脑子里突然冒出之前学到/见过的一件相关的事）",
+                chosen_material: Some(link.clone()),
             },
         ));
     }
@@ -6677,6 +6770,8 @@ fn asks_to_look_at_screen(prompt: &str) -> bool {
 async fn run_tier1_situation_inference(
     llm: &LlmClient,
     trigger: &AttentionTriggerPayload,
+    track_workstreams: bool,
+    project_background: &str,
 ) -> Option<(SituationInferenceJson, u64, u64)> {
     let prev = &trigger.previous_situation;
     let prev_summary = format!(
@@ -6693,18 +6788,31 @@ async fn run_tier1_situation_inference(
     } else {
         ""
     };
+    let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
+    let (workstream_rule, workstream_context) = if track_workstreams {
+        (
+            "\n主人通常同时推进好几件事（多个项目、追剧/看视频、读论文、生活琐事），会在它们之间来回切换。请在 JSON 里多输出一个字段 \"workstream\":{\"id\":\"眼前这步属于的已有那条线的 id；确实是新的一件事就填空字符串\",\"title\":\"这条线的名字，落到项目/事情层面(<=20字，例如「socialsim 长跑调参」「看二战纪录片」，不要写成眼前的单个动作)\",\"kind\":\"工作/娱乐/学习/生活 之一\",\"project\":\"对应的项目名(参考项目背景)，没有就空\",\"goal\":\"这条线更长远的目标(<=40字)\",\"status\":\"这条线此刻的最新进展(<=40字)\"}。\n判断时：先看眼前这步是否只是已有某条线的延续（同一项目、同一部剧、同一篇论文），是就沿用它的 id；只有真是另一件事才新开。inferred_goal 也请写到这条线的项目层面（结合项目背景说清楚这一步在为什么更大的事服务），而不是复述眼前这一小步。",
+            format!(
+                "\n\n主人手头已知的几条线（最近活跃的在前）：\n{}\n\n相关的主人项目背景（来自你之前从主人电脑、论文和项目里读到的）：\n{}",
+                crate::workstreams::format_for_inference(&prev.workstreams, now_unix),
+                if project_background.trim().is_empty() { "（没有找到直接相关的）" } else { project_background }
+            ),
+        )
+    } else {
+        ("", String::new())
+    };
     let msgs = vec![
         ChatMessage {
             role: "system".to_string(),
-            content: format!("{}{screen_rule}", "你是桌宠的「情景认知增量更新引擎」。请根据主人过去几分钟的连续行为链（应用、窗口、文件、报错）与上一版认知状态，输出严格 JSON（不要 markdown 代码块，不要额外解释）：\n\
+            content: format!("{}{workstream_rule}{screen_rule}", "你是桌宠的「情景认知增量更新引擎」。请根据主人过去几分钟的连续行为链（应用、窗口、文件、报错）与上一版认知状态，输出严格 JSON（不要 markdown 代码块，不要额外解释）：\n\
                       {\"current_activity\":\"此刻具体在做什么(<=45字)\",\"inferred_goal\":\"串联前几分钟推断出的较高层目标(<=45字，证据不足就留空或保守写)\",\"completed_steps\":[\"已完成的关键小步\"],\"active_blockers\":[\"观察到的报错或卡点，没有就空数组\"],\"evidence\":[\"支撑判断的具体窗口/文件/报错证据\"],\"confidence\":0.0~0.95}\n\
                       严格规则：绝不凭空脑补无关窗口；证据单一或模糊时 confidence <= 0.50；多步连贯证据支撑（例如查论文->看电镜->调参数，或改代码->编译报错->查错误）时才给 0.72~0.92。"),
         },
         ChatMessage {
             role: "user".to_string(),
             content: format!(
-                "触发原因: {} (显著性 {:.2})\n{}\n\n最近行为轨迹:\n{}",
-                trigger.reason, trigger.salience, prev_summary, trigger.timeline_text
+                "触发原因: {} (显著性 {:.2})\n{}{}\n\n最近行为轨迹:\n{}",
+                trigger.reason, trigger.salience, prev_summary, workstream_context, trigger.timeline_text
             ),
         },
     ];
@@ -6717,7 +6825,7 @@ async fn run_tier1_situation_inference(
         .ok()?
         .ok()??
     } else {
-        llm.complete_fast_json(&msgs, 360, std::time::Duration::from_secs(12))
+        llm.complete_fast_json(&msgs, if track_workstreams { 560 } else { 360 }, std::time::Duration::from_secs(12))
             .await
             .ok()??
     };
@@ -6975,6 +7083,7 @@ mod continuity_tests {
             opinions: vec!["我自己的看法：凌晨写代码其实效率不高".to_string()],
             inner_life: vec!["小目标：研究下海洋生物发光".to_string()],
             warmth: vec!["默契：半夜一起修 bug".to_string()],
+            ..Default::default()
         };
 
         let mut distinct = std::collections::HashSet::new();

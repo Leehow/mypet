@@ -160,6 +160,12 @@ pub struct HostSituationModel {
     /// Running log of distinct activities she noticed today: (start_unix, activity), oldest first.
     #[serde(default)]
     pub activity_log: Vec<(u64, String)>,
+    /// The host's parallel lines of work/play, most recently active first (see `workstreams`).
+    #[serde(default)]
+    pub workstreams: Vec<crate::workstreams::Workstream>,
+    /// Which of `workstreams` the current activity belongs to.
+    #[serde(default)]
+    pub active_workstream_id: String,
 }
 
 impl Default for HostSituationModel {
@@ -178,6 +184,8 @@ impl Default for HostSituationModel {
             screen_observation: String::new(),
             screen_observed_unix: 0,
             activity_log: Vec::new(),
+            workstreams: Vec::new(),
+            active_workstream_id: String::new(),
         }
     }
 }
@@ -219,6 +227,9 @@ pub struct SituationInferenceJson {
     /// Only filled when a screenshot was attached and actually seen.
     #[serde(default)]
     pub screen_observation: String,
+    /// Which of the host's lines of work/play the current activity belongs to.
+    #[serde(default)]
+    pub workstream: Option<crate::workstreams::WorkstreamUpdate>,
 }
 
 /// Request payload emitted by the Attention Gate when salience + budget allow a Tier-1 LLM update.
@@ -474,6 +485,20 @@ impl SituationAndMediaEngine {
             attention_budget_limit_hour: self.attention.max_updates_per_hour,
             privacy_paused_until: paused_until,
             updated_unix: self.situation.updated_unix,
+            workstreams: self
+                .situation
+                .workstreams
+                .iter()
+                .map(|w| pet_spine::WorkstreamBrief {
+                    title: w.title.clone(),
+                    kind: w.kind.clone(),
+                    goal: w.goal.clone(),
+                    status: w.status.clone(),
+                    blockers: w.blockers.clone(),
+                    last_active_unix: w.last_active_unix,
+                    active: w.id == self.situation.active_workstream_id,
+                })
+                .collect(),
         }
     }
 
@@ -780,6 +805,17 @@ impl SituationAndMediaEngine {
             self.situation.screen_observation =
                 parsed.screen_observation.trim().chars().take(140).collect();
             self.situation.screen_observed_unix = now_unix;
+        }
+        let ws_cfg = crate::workstreams::current();
+        if ws_cfg.enabled {
+            if let Some(upd) = parsed.workstream.as_ref() {
+                let blockers = self.situation.active_blockers.clone();
+                if let Some(id) =
+                    crate::workstreams::apply_update(&mut self.situation.workstreams, upd, &blockers, now_unix, &ws_cfg)
+                {
+                    self.situation.active_workstream_id = id;
+                }
+            }
         }
         self.situation.confidence = parsed.confidence.clamp(0.15, 0.96);
         self.situation.updated_unix = now_unix;
@@ -1095,6 +1131,20 @@ impl SituationAndMediaEngine {
         } else {
             format!("\n             - 今天早些时候（按时间）：{}", earlier.join("；"))
         };
+        let ws_cfg = crate::workstreams::current();
+        let lines_block = if ws_cfg.enabled && !self.situation.workstreams.is_empty() {
+            format!(
+                "\n【主人最近并行在推进的几件事（你长期观察整理的，工作和娱乐都有；聊天时可以从这里理解主人整体在忙什么，别只盯着眼前一小步）】\n{}",
+                crate::workstreams::format_for_prompt(
+                    &self.situation.workstreams,
+                    &self.situation.active_workstream_id,
+                    now_unix,
+                    &ws_cfg
+                )
+            )
+        } else {
+            String::new()
+        };
         format!(
             "\n【L4 持续情景认知状态（由多分钟行为链、定时看屏幕与注意力门控持续维护）】\n\
              - 主人此刻大概率在做：{}{seen}\n\
@@ -1103,7 +1153,7 @@ impl SituationAndMediaEngine {
              - 观察到的卡点/困难：{blockers}\n\
              - 依据证据：{ev}{earlier}\n\
              - 把握度：{:.0}% · 心流深度：{:.0}% · 适合搭话度：{:.0}%\n\
-             - 表达原则：{tone_rule} 你是平时偶尔瞄一眼主人屏幕的小伙伴，不要逐条复述你看到的内容，也别像监工一样汇报。",
+             - 表达原则：{tone_rule} 你是平时偶尔瞄一眼主人屏幕的小伙伴，不要逐条复述你看到的内容，也别像监工一样汇报。{lines_block}",
             self.situation.current_activity,
             conf * 100.0,
             self.situation.flow_depth * 100.0,
@@ -2243,9 +2293,18 @@ mod tests {
                 evidence: vec!["Xcode brain.rs".into()],
                 confidence: 0.78,
                 screen_observation: String::new(),
+                workstream: Some(crate::workstreams::WorkstreamUpdate {
+                    title: "大肥鱼认知模块".into(),
+                    kind: "工作".into(),
+                    ..Default::default()
+                }),
             },
             t0 + 2,
         );
+
+        assert_eq!(eng.situation.workstreams.len(), 1);
+        assert_eq!(eng.situation.active_workstream_id, eng.situation.workstreams[0].id);
+        assert!(eng.situation_prompt_block(t0 + 3).contains("大肥鱼认知模块"));
 
         // 4-second quick WeChat alt-tab MUST be ignored by hysteresis (<8s) and NEVER pollute trajectory!
         let trig_wechat = eng.ingest_desktop_digest(

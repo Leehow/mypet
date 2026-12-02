@@ -148,7 +148,23 @@ pub enum KernelMessage {
         attention_budget_limit_hour: u32,
         privacy_paused_until: Option<u64>,
         updated_unix: u64,
+        /// The host's parallel lines of work/play the pet keeps track of, most recently active first.
+        #[serde(default)]
+        workstreams: Vec<WorkstreamBrief>,
     },
+}
+
+/// One of the host's lines of work/play as shown on the dashboard.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkstreamBrief {
+    pub title: String,
+    pub kind: String,
+    pub goal: String,
+    pub status: String,
+    pub blockers: Vec<String>,
+    pub last_active_unix: u64,
+    /// The host is on this line right now.
+    pub active: bool,
 }
 
 /// Complete live-state handoff bundle serialized during blue-green kernel hot-swap.

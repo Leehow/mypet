@@ -503,6 +503,21 @@ struct EndocrineDashboardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
+                if !sit.workstreams.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("主人手头的几条线")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(sit.workstreams.enumerated()), id: \.offset) { _, w in
+                            workstreamRow(w)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
                 HStack(spacing: 12) {
                     Text("判断把握度: \(confPct)%")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -561,6 +576,48 @@ struct EndocrineDashboardView: View {
     }
 
     // MARK: - Card 1: Real-Time ECG Heartbeat × Autonomic HRV & Menstrual Cardiac Coupling
+
+    private func workstreamRow(_ w: HostWorkstream) -> some View {
+        let ago: String = {
+            let mins = max(0, Int(Date().timeIntervalSince1970) - Int(w.lastActiveUnix)) / 60
+            if mins < 2 { return "刚刚" }
+            if mins < 60 { return "\(mins) 分钟前" }
+            if mins < 1440 { return "\(mins / 60) 小时前" }
+            return "\(mins / 1440) 天前"
+        }()
+        var detail = [String]()
+        if !w.goal.isEmpty { detail.append("目标：\(w.goal)") }
+        if !w.status.isEmpty { detail.append("最新：\(w.status)") }
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                if !w.kind.isEmpty {
+                    Text(w.kind)
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((w.active ? Color.blue : Color.gray).opacity(0.14), in: Capsule())
+                        .foregroundStyle(w.active ? Color.blue : Color.secondary)
+                }
+                Text(w.title)
+                    .font(.system(size: 11.5, weight: w.active ? .semibold : .medium, design: .rounded))
+                Text(w.active ? "· 此刻" : "· \(ago)")
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(.secondary)
+            }
+            if !detail.isEmpty {
+                Text(detail.joined(separator: " · "))
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !w.blockers.isEmpty {
+                Text("卡点：\(w.blockers.joined(separator: "；"))")
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
 
     private func cardiacAutonomicCard(snap: ModulatorSnapshot, liveDay: Double, displayDay: Double) -> some View {
         let cardiacAtDay = EndocrineCurveMath.cardiacBaseline(day: displayDay, hour: snap.circadian_local_hour)

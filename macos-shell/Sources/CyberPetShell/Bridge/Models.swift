@@ -577,6 +577,17 @@ struct MediaCompanionState: Equatable {
     var isActive: Bool { mode == "music" || mode == "video" }
 }
 
+/// One of the host's parallel lines of work/play, as the pet keeps track of them.
+struct HostWorkstream: Equatable {
+    var title: String
+    var kind: String
+    var goal: String
+    var status: String
+    var blockers: [String]
+    var lastActiveUnix: UInt64
+    var active: Bool
+}
+
 /// L4 Persistent Cognitive Situation State & Attention Gate telemetry pushed from Rust BrainEngine.
 struct SituationState: Equatable {
     var currentActivity: String = ""
@@ -590,6 +601,7 @@ struct SituationState: Equatable {
     var attentionBudgetLimitHour: Int = 8
     var privacyPausedUntil: UInt64? = nil
     var updatedUnix: UInt64 = 0
+    var workstreams: [HostWorkstream] = []
 
     var isPrivacyPaused: Bool {
         guard let until = privacyPausedUntil else { return false }
