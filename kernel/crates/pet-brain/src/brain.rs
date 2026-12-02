@@ -2001,6 +2001,10 @@ impl BrainEngine {
         // Associative recall: relate this message, the warm conversation and what the host is doing on
         // screen to what she learned or saw before (facts, KG, past screen observations, experiences).
         let recall_cfg = crate::knowledge_recall::current();
+        let paperca_cfg = crate::paperca::current();
+        // Papers in the host's Paperca library that this turn relates to (gate for reading originals).
+        let mut paperca_seed_ids: Vec<i64> = Vec::new();
+        let mut paperca_query = prompt.to_string();
         let association_block: Option<String> = if recall_cfg.enabled {
             let situation_text = self.situation_engine.read().ok().and_then(|eng| {
                 let conf = eng.decayed_confidence(now);
@@ -2017,9 +2021,16 @@ impl BrainEngine {
                 situation_text.as_deref(),
             );
             let exclude: std::collections::HashSet<String> = core_facts.iter().map(|f| f.id.clone()).collect();
-            let items = crate::knowledge_recall::recall_for_chat(&self.memory, &recall_cfg, &cue, &exclude);
+            let (items, candidates) =
+                crate::knowledge_recall::recall_for_chat(&self.memory, &recall_cfg, &cue, &exclude);
             if !items.is_empty() {
                 tool_trace.push(format!("recall:{}", items.len()));
+            }
+            if paperca_cfg.enabled && paperca_cfg.chat.enabled {
+                paperca_seed_ids = crate::paperca::gated_paper_ids(&candidates, paperca_cfg.chat.gate_min_score);
+                if let Some(s) = situation_text.as_deref() {
+                    paperca_query = format!("{prompt}\n（主人此刻在做：{}）", s.chars().take(120).collect::<String>());
+                }
             }
             Some(crate::knowledge_recall::chat_prompt_block(&items, &recall_cfg.chat, now as i64))
         } else {
@@ -2626,6 +2637,14 @@ impl BrainEngine {
             .any(|s| matches!(s.kind, SkillKind::CustomMarkdown { .. }));
 
         let mut skill_context_blocks: Vec<String> = Vec::new();
+        // Research talk: read the relevant pages of the host's own papers through Paperca.
+        if !paperca_seed_ids.is_empty() {
+            let block = crate::paperca::chat_paper_block(&paperca_cfg, &paperca_query, &paperca_seed_ids).await;
+            if !block.is_empty() {
+                tool_trace.push(format!("paperca:{}", paperca_seed_ids.len()));
+                skill_context_blocks.push(block);
+            }
+        }
         let mut routed_search_engine: Option<pet_limbs::SearchEngine> = None;
         let mut headless_fallback_digest: Option<String> = None;
         let mut custom_skill_executed_live = false;

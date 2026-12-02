@@ -114,6 +114,7 @@ async fn main() -> Result<()> {
     pet_brain::knowledge_recall::init(&paths);
     pet_brain::workstreams::init(&paths);
     pet_brain::surf_digest::init(&paths);
+    pet_brain::paperca::init(&paths);
 
     let internal_sock = std::env::var("PET_INTERNAL_SOCKET")
         .map(PathBuf::from)
@@ -148,6 +149,7 @@ async fn main() -> Result<()> {
 
     let bus = NeuralBus::new(256);
     let memory = MemoryStore::open(&paths.memory_db())?;
+    pet_brain::paperca::spawn_periodic_import(memory.clone());
     let working = Arc::new(Mutex::new(WorkingMemory::default()));
     let wallet = Arc::new(Mutex::new(ShopWallet::load_or_default(
         paths.live_dir().join("wallet_shop.json"),

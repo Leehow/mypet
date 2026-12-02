@@ -1,0 +1,34 @@
+# 大肥鱼接主人的 Paperca 论文库
+#
+# 1. 聊天时，如果主人说的话或屏幕上在做的事和论文库里的研究相关，她会通过 Paperca 应用的本机接口
+#    （和 Paperca 自带 MCP 服务用的是同一套工具：按意思检索、读原文页面）翻到相关论文的原文，
+#    带着“哪篇、第几页”交给模型，像懂行的同门一样回答。需要 Paperca 应用开着。
+# 2. 定期把 Paperca 已经整理好的论文卡片（研究问题、方法、发现、概念）和论文之间的引用/相似关系
+#    导入她的知识图谱，替换她自己从文件名里切出来的那批“概念”。只读 Paperca 的数据库，不写。
+#
+# 改完保存即可生效，不需要重启。写坏了会沿用上一份能用的配置。
+
+enabled = true
+
+# Paperca 的数据目录；留空用默认的 ~/Library/Application Support/paperca
+data_dir = ""
+
+[chat]
+enabled = true
+# 她的联想里论文相关度达到这个分数，才去 Paperca 翻原文（避免闲聊时也去翻论文）
+gate_min_score = 0.45
+# 按意思检索取前几篇
+semantic_limit = 4
+# 最多细读几篇的原文
+papers_to_read = 2
+# 每篇最多带多少字原文
+page_chars = 1600
+# 一次检索最多等几秒（超时就只用知识图谱里的卡片）
+timeout_secs = 6
+
+[import]
+enabled = true
+# 多久检查一次 Paperca 有没有更新（小时）
+interval_hours = 6.0
+# 导入后清掉她自己从文件名切出来的旧“核心概念”节点
+retire_legacy_concepts = true

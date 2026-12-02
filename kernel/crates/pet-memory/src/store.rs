@@ -1351,6 +1351,30 @@ impl MemoryStore {
         Ok(out)
     }
 
+    /// Retires every KG entity of `entity_type` whose summary matches the SQL LIKE `summary_like`
+    /// (and their edges). Returns how many entities went.
+    pub fn retire_kg_entities_like(&self, entity_type: &str, summary_like: &str) -> Result<usize> {
+        let names: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt =
+                conn.prepare("SELECT name FROM kg_entities WHERE entity_type = ?1 AND summary LIKE ?2")?;
+            let rows = stmt.query_map(params![entity_type, summary_like], |r| r.get::<_, String>(0))?;
+            rows.flatten().collect()
+        };
+        for n in &names {
+            self.retire_kg_entity(n)?;
+        }
+        Ok(names.len())
+    }
+
+    /// Title of one indexed host artifact.
+    pub fn host_artifact_title(&self, path: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT title FROM host_artifacts WHERE path = ?1", params![path], |r| r.get(0))
+            .optional()?)
+    }
+
     /// Removes a KG entity and every edge touching it. Returns the number of rows removed.
     pub fn retire_kg_entity(&self, name: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();

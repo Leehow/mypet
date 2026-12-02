@@ -11,6 +11,7 @@ pub mod knowledge_recall;
 pub mod live_config;
 pub mod llm;
 pub mod nociceptor;
+pub mod paperca;
 pub mod situation;
 pub mod skills;
 pub mod surf_digest;

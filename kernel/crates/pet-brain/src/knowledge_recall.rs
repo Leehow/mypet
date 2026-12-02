@@ -294,19 +294,24 @@ pub fn chat_prompt_block(items: &[RecalledMemory], cfg: &ChatRecallConfig, now: 
 
 // ---- Retrieval entry points ----
 
+/// Memories for the chat block (`.0`, above `min_score`, at most `max_items`) and the wider ranked
+/// candidate list they came from (`.1`, for callers that look for specific kinds such as papers).
 pub fn recall_for_chat(
     memory: &MemoryStore,
     cfg: &KnowledgeRecallConfig,
     cue: &[CuePart],
     exclude_keys: &HashSet<String>,
-) -> Vec<RecalledMemory> {
-    memory
+) -> (Vec<RecalledMemory>, Vec<RecalledMemory>) {
+    let all = memory
         .associative_recall(cue, &cfg.retrieval, exclude_keys, cfg.chat.max_items.max(1) * 3)
-        .unwrap_or_default()
-        .into_iter()
+        .unwrap_or_default();
+    let chosen = all
+        .iter()
         .filter(|m| m.score >= cfg.chat.min_score)
         .take(cfg.chat.max_items)
-        .collect()
+        .cloned()
+        .collect();
+    (chosen, all)
 }
 
 /// A memory strongly related to what the host is doing now, old enough to be "remembered" and not
