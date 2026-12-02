@@ -6,12 +6,15 @@ pub mod dream_study;
 pub mod expressions;
 pub mod interest_catalog;
 pub mod jev;
+pub mod knowledge_recall;
+pub mod live_config;
 pub mod llm;
 pub mod nociceptor;
 pub mod situation;
 pub mod skills;
 pub mod terminal_task;
 pub mod web_search;
+pub mod workstreams;
 
 pub use brain::*;
 pub use computer_task::*;

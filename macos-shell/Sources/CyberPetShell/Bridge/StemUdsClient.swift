@@ -792,7 +792,18 @@ final class StemUdsClient: ObservableObject {
                     attentionBudgetUsedHour: (msg["attention_budget_used_hour"] as? NSNumber)?.intValue ?? 0,
                     attentionBudgetLimitHour: (msg["attention_budget_limit_hour"] as? NSNumber)?.intValue ?? 8,
                     privacyPausedUntil: pausedUntil,
-                    updatedUnix: (msg["updated_unix"] as? NSNumber)?.uint64Value ?? 0
+                    updatedUnix: (msg["updated_unix"] as? NSNumber)?.uint64Value ?? 0,
+                    workstreams: (msg["workstreams"] as? [[String: Any]] ?? []).map { w in
+                        HostWorkstream(
+                            title: w["title"] as? String ?? "",
+                            kind: w["kind"] as? String ?? "",
+                            goal: w["goal"] as? String ?? "",
+                            status: w["status"] as? String ?? "",
+                            blockers: w["blockers"] as? [String] ?? [],
+                            lastActiveUnix: (w["last_active_unix"] as? NSNumber)?.uint64Value ?? 0,
+                            active: w["active"] as? Bool ?? false
+                        )
+                    }
                 )
 
             default:

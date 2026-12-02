@@ -34,6 +34,7 @@ Live Control Commands (via ~/.pet/run/stem.sock):
 
 Offline / Direct SQLite Inspection (~/.pet/live/memory.db):
   memory search <query>                   Run hybrid FTS5 + dense vector RRF search
+  memory recall <text>                    Show which memories the pet would associate with <text>
   memory tools                            List harvested CLI + DreamForge script/Wasm tools
   memory cases                            List Crucible self-evolution clinical cases
 "#
@@ -72,6 +73,32 @@ async fn main() -> Result<()> {
                 } else {
                     for h in hits {
                         println!("[{}] ({:.4}) {}: {}", h.category, h.rrf_score, h.subject, h.content);
+                    }
+                }
+            }
+            Some("recall") => {
+                // Same scorer the pet uses to relate the current topic/situation to past memories
+                // (default tuning; the live thresholds are in ~/.pet/live/knowledge_recall.toml).
+                let query = args[2..].join(" ");
+                let cue = vec![pet_memory::CuePart { text: query, weight: 1.0 }];
+                let hits = store.associative_recall(
+                    &cue,
+                    &pet_memory::RecallTuning::default(),
+                    &std::collections::HashSet::new(),
+                    12,
+                )?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&hits)?);
+                } else {
+                    for h in hits {
+                        let when = chrono::DateTime::from_timestamp(h.when_unix, 0)
+                            .map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+                            .unwrap_or_default();
+                        let text: String = h.text.chars().take(110).collect();
+                        println!("{:.3} [{:?} {}] {}", h.score, h.source, when, text);
+                        for l in h.links {
+                            println!("        {l}");
+                        }
                     }
                 }
             }

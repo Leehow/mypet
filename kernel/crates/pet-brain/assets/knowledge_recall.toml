@@ -1,0 +1,61 @@
+# 大肥鱼的「联想回忆」
+#
+# 聊天和主动搭话时，她会把「眼下的事」（主人这句话、最近几轮对话、她对主人屏幕上在做什么的判断）
+# 和自己学过、见过的东西（冲浪笔记、知识图谱、读过的主人资料、以前看主人屏幕时注意到的事、经历）
+# 关联起来，把最相关的几条当作「被勾起的记忆」交给大模型，由大模型决定要不要自然地提起。
+#
+# 改完保存即可生效（下一次聊天或搭话时重新读取），不需要重启。写坏了会沿用上一份能用的配置。
+# 想看某句话会勾起哪些记忆、分数多少：petctl memory recall <一句话>
+
+# 总开关；关掉后聊天回到旧的“按原句搜记忆”做法，也不会因为想起什么而主动搭话
+enabled = true
+
+[cue]
+# 三种线索的权重
+prompt_weight = 1.0
+dialog_weight = 0.5
+situation_weight = 0.65
+# 带上最近几轮对话
+recent_dialog_turns = 4
+# 上一轮对话距今超过这么多分钟，就不再当作线索
+dialog_window_minutes = 30
+# 她对主人屏幕情景的判断，置信度低于这个值就不拿来当线索
+min_situation_confidence = 0.35
+
+[retrieval]
+# 最多扫描最近多少条经历（越大越全，越慢）
+episode_scan_limit = 800
+# 这么多分钟以内的经历算“正在发生”，不算回忆
+skip_recent_minutes = 20
+# 打分细节：匹配到的关键词信息量饱和常数、短句需要覆盖的信息量、模糊相似度加成
+overlap_saturation = 9.0
+coverage_mass = 14.0
+embedding_weight = 0.35
+# 次要线索在最佳线索之外的加成比例
+secondary_cue_share = 0.25
+# 越新的记忆略微优先（天）
+recency_days = 30.0
+# 图谱节点附带几条关系
+kg_edges_per_entity = 2
+# 两条记忆相似到这个程度就只保留一条
+duplicate_similarity = 0.82
+
+[chat]
+# 每次聊天最多带几条被勾起的记忆
+max_items = 5
+# 分数低于这个就不带（用 petctl memory recall 看分数：强相关通常 0.6 以上，沾边 0.3~0.5）
+min_score = 0.4
+# 每条记忆最多多少字
+max_chars_per_item = 160
+
+[proactive]
+# 主人卡在某件事上或正专注做某件事时，如果她恰好学过/见过相关的东西，会多一种“想起来了”的搭话冲动
+enabled = true
+# 只有这么相关的记忆才会触发
+min_score = 0.6
+# 这种冲动和其它搭话冲动（发呆、吐槽、撒娇…）一起抽签时的基础权重
+impulse_weight = 0.55
+# 太新的记忆（比如半小时前刚看到的同一件事）不算“想起来”
+min_memory_age_hours = 2.0
+# 同一条记忆这么多小时内不会再拿来主动搭话
+repeat_cooldown_hours = 24.0

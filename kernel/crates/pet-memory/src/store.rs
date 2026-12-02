@@ -1231,6 +1231,127 @@ impl MemoryStore {
         Ok(out)
     }
 
+    /// Entities whose name or summary shares terms with `query`, best first. Unlike
+    /// `expand_kg_subgraph` there is no fallback: no match means an empty result, so callers that
+    /// relate knowledge to a situation never get unrelated anchor nodes.
+    pub fn list_kg_entities(&self, entity_type: Option<&str>, limit: usize) -> Result<Vec<KgEntity>> {
+        let conn = self.conn.lock().unwrap();
+        let cap = limit.max(1) as i64;
+        let mut out = Vec::new();
+        if let Some(et) = entity_type {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, entity_type, source_ring, summary, confidence, updated_at
+                 FROM kg_entities WHERE lower(entity_type) = lower(?1)
+                 ORDER BY confidence DESC, updated_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![et, cap], |row| {
+                Ok(KgEntity {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    entity_type: row.get(2)?,
+                    source_ring: row.get(3)?,
+                    summary: row.get(4)?,
+                    confidence: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, entity_type, source_ring, summary, confidence, updated_at
+                 FROM kg_entities ORDER BY confidence DESC, updated_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], |row| {
+                Ok(KgEntity {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    entity_type: row.get(2)?,
+                    source_ring: row.get(3)?,
+                    summary: row.get(4)?,
+                    confidence: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn search_kg_entities(&self, query: &str, limit: usize) -> Result<Vec<KgEntity>> {
+        let terms = extract_query_terms(&query.trim().to_lowercase());
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, entity_type, source_ring, summary, confidence, updated_at FROM kg_entities",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(KgEntity {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                entity_type: row.get(2)?,
+                source_ring: row.get(3)?,
+                summary: row.get(4)?,
+                confidence: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        let mut scored: Vec<(f64, KgEntity)> = Vec::new();
+        for ent in rows.flatten() {
+            let n_low = ent.name.to_lowercase();
+            let s_low = ent.summary.to_lowercase();
+            let mut sc = 0.0_f64;
+            for (term, weight) in &terms {
+                if n_low.contains(term) {
+                    sc += 2.0 * weight;
+                } else if s_low.contains(term) {
+                    sc += weight;
+                }
+            }
+            if sc > 0.0 {
+                scored.push((sc, ent));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+        });
+        Ok(scored.into_iter().take(limit).map(|(_, e)| e).collect())
+    }
+
+    /// The strongest edges touching one entity (as source or destination).
+    pub fn kg_edges_touching(&self, name: &str, limit: usize) -> Result<Vec<KgEdge>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, src_name, relation, dst_name, source_ring, weight, evidence, updated_at
+            FROM kg_edges
+            WHERE src_name = ?1 OR dst_name = ?1
+            ORDER BY weight DESC, updated_at DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![name, limit as i64], |row| {
+            Ok(KgEdge {
+                id: row.get(0)?,
+                src_name: row.get(1)?,
+                relation: row.get(2)?,
+                dst_name: row.get(3)?,
+                source_ring: row.get(4)?,
+                weight: row.get(5)?,
+                evidence: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
     /// Identifies structural knowledge holes in the KG (dangling destinations or sparse 1-edge entities)
     /// so DaFeiYu's curiosity follows real epistemic gaps instead of random surfing!
     pub fn list_knowledge_holes(&self, limit: usize) -> Result<Vec<KnowledgeHole>> {
