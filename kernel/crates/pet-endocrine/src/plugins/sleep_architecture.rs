@@ -192,6 +192,10 @@ impl SleepArchitecturePlugin {
                 if self.was_in_rem && snap.sleep_inertia_secs == 0 {
                     self.cycles_completed = self.cycles_completed.saturating_add(1);
                 }
+                // Sleep pays back the late-night wakefulness that caps her awake ATP envelope:
+                // each second asleep clears two seconds of it, so a few hours' sleep clears a late night.
+                self.awake_late_night_secs =
+                    (self.awake_late_night_secs - self.sleep_bout_secs * 2.0).max(0.0);
                 self.sleep_bout_secs = 0.0;
             }
 
@@ -357,5 +361,30 @@ impl GlandPlugin for SleepArchitecturePlugin {
         if let Ok(parsed) = serde_json::from_value::<Self>(state) {
             *self = parsed;
         }
+    }
+}
+
+#[cfg(test)]
+mod late_night_tests {
+    use super::*;
+
+    #[test]
+    fn a_real_sleep_clears_the_late_night_wakefulness_penalty() {
+        let mut plugin = SleepArchitecturePlugin {
+            awake_late_night_secs: 15_000.0,
+            ..SleepArchitecturePlugin::default()
+        };
+        let mut snap = ModulatorSnapshot::default();
+        snap.lifecycle_phase = LifecyclePhase::NremConsolidating;
+        for _ in 0..240 {
+            plugin.post_lifecycle_sync(30.0, &mut snap); // 2 hours asleep
+        }
+        snap.lifecycle_phase = LifecyclePhase::ActiveWork;
+        plugin.post_lifecycle_sync(1.0, &mut snap);
+        assert!(
+            plugin.awake_late_night_secs < 1_000.0,
+            "two hours of sleep must clear a late night (left {:.0}s)",
+            plugin.awake_late_night_secs
+        );
     }
 }

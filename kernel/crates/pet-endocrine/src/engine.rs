@@ -250,8 +250,13 @@ impl EndocrineEngine {
                         .clamp(1.0, 1.85);
                     self.core.stamina =
                         (self.core.stamina - stamina_spent * inertia_mult * rpe_mult).max(0.0);
-                    // Inference tokens and exertion accumulate adenosine sleep pressure
-                    let ad_bump = (*stamina_spent * 0.004) + (*tokens_used as f32 * 0.000004);
+                    // Inference tokens and exertion accumulate adenosine sleep pressure.
+                    // `tokens_used` is the provider's total (whole prompt + screenshots), so a flat per-token
+                    // rate let routine screen glances and chat saturate adenosine within an hour of waking
+                    // from a full night's sleep. Each call adds a small saturating amount instead; the
+                    // steady waking rise in the lifecycle step stays the main source of sleep pressure.
+                    let token_load = 1.0 - (-(*tokens_used as f32) / 30_000.0).exp();
+                    let ad_bump = *stamina_spent * 0.0015 + token_load * 0.006;
                     self.core.adenosine = (self.core.adenosine + ad_bump).min(1.0);
                     if *success {
                         let is_heavy = source_limb.starts_with("llm:")
