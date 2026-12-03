@@ -187,135 +187,13 @@ struct PetAvatarView: View {
 
     var body: some View {
         let petSize = CGFloat(config.petSize)
-        let snap = client.snapshot
 
         ZStack {
-            // Pure 60Hz GPU Transform + Vector Particle Rig isolated inside TimelineView (menus stay OUTSIDE!)
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                let beat = audioListener.sampleLiveBeat(now: t)
-                let expressionId = resolveActiveExpressionId(time: t, beat: beat)
-                let isRemDreaming = (snap.lifecycle_phase == "RemDreaming"
-                    || snap.sleep_stage == "REM"
-                    || expressionId == "sleep_dream_float")
-                let isAsleep = (isRemDreaming
-                    || snap.lifecycle_phase == "NremConsolidating"
-                    || snap.sleep_stage == "N1"
-                    || snap.sleep_stage == "N2"
-                    || snap.sleep_stage == "N3")
-                let isActivelyEating = snap.avatar_pose_hint.hasPrefix("eating:")
-                // STRICT AGENCY GATE: ONLY groove/dance when DaFeiYu actually joined Music co-presence!
-                let isGroovingToMusic = client.mediaCompanion.mode == "music"
-                    && beat.isPlaying
-                    && !isAsleep
-                    && !isActivelyEating
-                    && spriteBank.temporaryOverrideId == nil
-                let isWatchingVideo = client.mediaCompanion.mode == "video"
-                    && !isAsleep
-                    && !isActivelyEating
-                    && spriteBank.temporaryOverrideId == nil
-                let profile = isRemDreaming
-                    ? "rem_dream"
-                    : (isActivelyEating
-                        ? "eating"
-                        : (isGroovingToMusic
-                            ? "music_groove"
-                            : (isWatchingVideo ? "watching_video" : spriteBank.motionProfile(for: expressionId))))
-                let sprite = spriteBank.sprite(forId: expressionId)
-                let _ = syncDisplayedExpression(expressionId: expressionId)
-
-                let motion = computeRigMotion(profile: profile, time: t, snap: snap, beat: beat)
-
-                ZStack {
-                    // Dedicated REM Dreaming backdrop: soft moonlit dream nebula + floating cloud cushion!
-                    if isRemDreaming {
-                        let dreamPulse = 0.5 + 0.5 * sin(localState.breathAngle)
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        Color(red: 0.62, green: 0.52, blue: 0.98).opacity(0.26 + 0.08 * dreamPulse),
-                                        Color(red: 0.36, green: 0.72, blue: 0.98).opacity(0.14 + 0.05 * dreamPulse),
-                                        Color.clear
-                                    ],
-                                    center: .center,
-                                    startRadius: petSize * 0.06,
-                                    endRadius: petSize * 0.48
-                                )
-                            )
-                            .frame(width: petSize * 0.96, height: petSize * 0.96)
-                            .scaleEffect(0.96 + 0.05 * CGFloat(dreamPulse))
-                            .offset(y: motion.offsetY * 0.65)
-                            .allowsHitTesting(false)
-
-                        // Soft floating dream cloud ring beneath her levitating silhouette
-                        Ellipse()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        Color(red: 0.84, green: 0.80, blue: 1.0).opacity(0.42),
-                                        Color(red: 0.58, green: 0.76, blue: 1.0).opacity(0.18),
-                                        Color.clear
-                                    ],
-                                    center: .center,
-                                    startRadius: 2,
-                                    endRadius: petSize * 0.36
-                                )
-                            )
-                            .frame(width: petSize * 0.72, height: petSize * 0.16)
-                            .offset(y: petSize * 0.36 + motion.offsetY * 0.35)
-                            .allowsHitTesting(false)
-                    }
-
-                    // Subtle soft ground shadow that breathes & shrinks as she hops/levitates
-                    Ellipse()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    (isRemDreaming
-                                        ? Color(red: 0.44, green: 0.34, blue: 0.78)
-                                        : Color(red: 0.16, green: 0.32, blue: 0.62)).opacity(motion.shadowOpacity),
-                                    Color.clear
-                                ],
-                                center: .center,
-                                startRadius: 4,
-                                endRadius: petSize * 0.34
-                            )
-                        )
-                        .frame(width: petSize * 0.56 * motion.shadowScale, height: petSize * 0.12)
-                        .offset(y: petSize * 0.43)
-                        .allowsHitTesting(false)
-
-                    // Crisp Single-Frame Character Sprite driven by 60Hz GPU Transforms (Heartbeat × Breathing × Hormones!)
-                    if let nsImage = sprite?.image {
-                        Image(nsImage: nsImage)
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: petSize, height: petSize)
-                            .scaleEffect(x: motion.scaleX, y: motion.scaleY, anchor: .bottom)
-                            .rotationEffect(.degrees(motion.tiltDegrees), anchor: .bottom)
-                            .offset(x: motion.offsetX, y: motion.offsetY)
-                            .shadow(
-                                color: localState.isDropTargeted
-                                    ? Color.green.opacity(0.65)
-                                    : motion.glowColor,
-                                radius: localState.isDropTargeted ? 14 : motion.glowRadius,
-                                y: 3
-                            )
-                    } else {
-                        Circle()
-                            .fill(Color.blue.opacity(0.75))
-                            .frame(width: petSize * 0.6, height: petSize * 0.6)
-                            .overlay(Text("大肥鱼").foregroundStyle(.white).bold())
-                    }
-
-                    // Crisp 60Hz Vector Particle Layer tailored to all 11 motion profiles + live cardiac/sleep/music signals!
-                    AmbientParticleCanvas(profile: profile, time: t, size: petSize, snap: snap, beat: beat)
-                        .frame(width: petSize, height: petSize)
-                        .allowsHitTesting(false)
-                }
-            }
+            // Avatar rig drawn by Core Animation layers on the display link (GPU-composited);
+            // SwiftUI only re-evaluates this body when published state changes.
+            PetRigLayerView(frameProvider: { t in makeRigFrame(time: t, petSize: petSize) })
+                .frame(width: petSize, height: petSize)
+                .allowsHitTesting(false)
 
             if localState.isDropTargeted {
                 VStack {
@@ -336,6 +214,60 @@ struct PetAvatarView: View {
         }
         .frame(width: petSize, height: petSize)
         .contentShape(Rectangle())
+    }
+
+    /// One display-link frame of the avatar: which sprite, how she moves, and her particles.
+    private func makeRigFrame(time t: TimeInterval, petSize: CGFloat) -> PetRigFrame {
+        let snap = client.snapshot
+        let beat = audioListener.sampleLiveBeat(now: t)
+        let expressionId = resolveActiveExpressionId(time: t, beat: beat)
+        let isRemDreaming = (snap.lifecycle_phase == "RemDreaming"
+            || snap.sleep_stage == "REM"
+            || expressionId == "sleep_dream_float")
+        let isAsleep = (isRemDreaming
+            || snap.lifecycle_phase == "NremConsolidating"
+            || snap.sleep_stage == "N1"
+            || snap.sleep_stage == "N2"
+            || snap.sleep_stage == "N3")
+        let isActivelyEating = snap.avatar_pose_hint.hasPrefix("eating:")
+        // STRICT AGENCY GATE: ONLY groove/dance when DaFeiYu actually joined Music co-presence!
+        let isGroovingToMusic = client.mediaCompanion.mode == "music"
+            && beat.isPlaying
+            && !isAsleep
+            && !isActivelyEating
+            && spriteBank.temporaryOverrideId == nil
+        let isWatchingVideo = client.mediaCompanion.mode == "video"
+            && !isAsleep
+            && !isActivelyEating
+            && spriteBank.temporaryOverrideId == nil
+        let profile = isRemDreaming
+            ? "rem_dream"
+            : (isActivelyEating
+                ? "eating"
+                : (isGroovingToMusic
+                    ? "music_groove"
+                    : (isWatchingVideo ? "watching_video" : spriteBank.motionProfile(for: expressionId))))
+        let sprite = spriteBank.sprite(forId: expressionId)
+        _ = syncDisplayedExpression(expressionId: expressionId)
+
+        let motion = computeRigMotion(profile: profile, time: t, snap: snap, beat: beat)
+        let dropTargeted = localState.isDropTargeted
+        return PetRigFrame(
+            size: petSize,
+            sprite: sprite?.image,
+            isRemDreaming: isRemDreaming,
+            dreamPulse: 0.5 + 0.5 * sin(localState.breathAngle),
+            scaleX: motion.scaleX,
+            scaleY: motion.scaleY,
+            tiltDegrees: motion.tiltDegrees,
+            offsetX: motion.offsetX,
+            offsetY: motion.offsetY,
+            shadowScale: motion.shadowScale,
+            shadowOpacity: motion.shadowOpacity,
+            glowColor: dropTargeted ? Color.green.opacity(0.65) : motion.glowColor,
+            glowRadius: dropTargeted ? 14 : motion.glowRadius,
+            particles: AmbientParticles.frame(profile: profile, time: t, w: petSize, h: petSize, snap: snap, beat: beat)
+        )
     }
 
     private func resolveActiveExpressionId(time t: TimeInterval, beat: LiveAudioBeatSample) -> String {
@@ -786,294 +718,5 @@ struct PetAvatarView: View {
             glowColor: glow,
             glowRadius: glowR
         )
-    }
-}
-
-/// Crisp 60Hz SwiftUI Canvas ambient particles tailored to each expression's `motion_profile`
-/// plus live cardiac pulse / N2 sleep spindle / ovulatory sparkle overlays!
-private struct AmbientParticleCanvas: View {
-    let profile: String
-    let time: TimeInterval
-    let size: CGFloat
-    let snap: ModulatorSnapshot
-    let beat: LiveAudioBeatSample
-
-    var body: some View {
-        Canvas { ctx, canvasSize in
-            let w = canvasSize.width
-            let h = canvasSize.height
-
-            switch profile {
-            case "music_groove":
-                // Real-time beat-pulsing floating musical notes (`♪`, `♫`, `♬`, `🎵`)!
-                let noteGlyphs = ["♪", "♫", "♬", "♪", "♫"]
-                let noteColors: [Color] = [
-                    Color(red: 0.35, green: 0.84, blue: 1.0),
-                    Color(red: 1.0, green: 0.46, blue: 0.76),
-                    Color(red: 0.72, green: 0.56, blue: 1.0),
-                    Color(red: 1.0, green: 0.82, blue: 0.30),
-                    Color(red: 0.40, green: 0.94, blue: 0.78)
-                ]
-                let driftRate = max(0.55, min(1.25, (beat.bpm > 55 ? beat.bpm : 108.0) / 140.0))
-                for i in 0..<5 {
-                    let phase = (time * driftRate + Double(i) * 0.20).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * (0.72 + 0.28 * beat.beatPulse)
-                    let side: CGFloat = (i % 2 == 0) ? 0.18 : 0.82
-                    let x = w * side + CGFloat(sin(phase * 5.2 + Double(i) * 1.4) * (8.0 + beat.beatPulse * 4.0))
-                    let y = h * 0.42 - CGFloat(phase * 52.0)
-                    let fontSize = 10.5 + phase * 4.5 + beat.beatPulse * 4.2
-                    let note = Text(noteGlyphs[i])
-                        .font(.system(size: fontSize, weight: .bold, design: .rounded))
-                        .foregroundColor(noteColors[i].opacity(alpha))
-                    ctx.draw(note, at: CGPoint(x: x, y: y))
-                }
-
-            case "watching_video":
-                // Subtle cozy watch-together aura (`🍿`, `✦`, `🎬`) drifting slowly
-                let glyphs = ["🍿", "✦", "🎬"]
-                let cols: [Color] = [
-                    Color(red: 1.0, green: 0.80, blue: 0.34),
-                    Color(red: 0.45, green: 0.85, blue: 1.0),
-                    Color(red: 0.86, green: 0.66, blue: 1.0)
-                ]
-                for i in 0..<3 {
-                    let phase = (time * 0.42 + Double(i) * 0.33).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * 0.76
-                    let side: CGFloat = (i % 2 == 0) ? 0.19 : 0.81
-                    let x = w * side + CGFloat(sin(phase * 3.8 + Double(i)) * 6.0)
-                    let y = h * 0.40 - CGFloat(phase * 40.0)
-                    let g = Text(glyphs[i])
-                        .font(.system(size: 9.5 + phase * 3.5, weight: .bold))
-                        .foregroundColor(cols[i].opacity(alpha))
-                    ctx.draw(g, at: CGPoint(x: x, y: y))
-                }
-
-            case "sleep", "nod":
-                let driftSpeed = snap.sleep_stage == "N3" ? 0.30 : 0.44
-                for i in 0..<3 {
-                    let phase = (time * driftSpeed + Double(i) * 0.33).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * 0.85
-                    let x = w * 0.72 + CGFloat(sin(phase * 4.5 + Double(i)) * 8.0) + CGFloat(phase * 14.0)
-                    let y = h * 0.28 - CGFloat(phase * 44.0)
-                    let fontSize = (snap.sleep_stage == "N3" ? 11.5 : 9.5) + phase * 6.0
-                    let glyph = snap.sleep_stage == "N3" ? "Z" : "z"
-                    let text = Text(glyph)
-                        .font(.system(size: fontSize, weight: .bold, design: .rounded))
-                        .foregroundColor(Color(red: 0.42, green: 0.62, blue: 0.98).opacity(alpha))
-                    ctx.draw(text, at: CGPoint(x: x, y: y))
-                }
-                // Mid-luteal P4/ALLO N2 sleep-spindle memory consolidation glints!
-                if snap.sleep_stage == "N2" && snap.sleep_spindle_index >= 0.50 {
-                    for i in 0..<3 {
-                        let sp = pow(max(0.0, sin(time * 2.4 + Double(i) * 2.1)), 8.0)
-                        if sp > 0.08 {
-                            let sx = w * (0.24 + CGFloat(i) * 0.18)
-                            let sy = h * (0.24 + CGFloat(i % 2) * 0.08)
-                            let glint = Text("✦")
-                                .font(.system(size: 8.5 + sp * 4.0, weight: .bold))
-                                .foregroundColor(Color.cyan.opacity(sp * 0.85))
-                            ctx.draw(glint, at: CGPoint(x: sx, y: sy))
-                        }
-                    }
-                }
-
-            case "rem_dream":
-                // Dedicated Storybook REM Dreaming Scene (smooth, eye-friendly, unmistakable from NREM sleep!):
-                // 1) Warm glowing crescent moon gently bobbing upper-left
-                let moonY = h * 0.18 + CGFloat(sin(time * 0.95) * 3.8)
-                let moonX = w * 0.19 + CGFloat(cos(time * 0.65) * 2.0)
-                let moonHaloR: CGFloat = 14.0 + CGFloat(sin(time * 1.2) * 1.8)
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: moonX - moonHaloR, y: moonY - moonHaloR, width: moonHaloR * 2, height: moonHaloR * 2)),
-                    with: .color(Color(red: 1.0, green: 0.90, blue: 0.52).opacity(0.18))
-                )
-                let moonGlyph = Text("☾")
-                    .font(.system(size: 16.5, weight: .bold, design: .rounded))
-                    .foregroundColor(Color(red: 1.0, green: 0.89, blue: 0.46).opacity(0.92))
-                ctx.draw(moonGlyph, at: CGPoint(x: moonX, y: moonY))
-
-                // 2) Translucent dream thought-cloud + ascending tiny dream bubbles upper-right
-                let cloudDriftY = CGFloat(cos(time * 0.88) * 3.4)
-                let bubbleTrail: [(CGFloat, CGFloat, CGFloat, Double)] = [
-                    (w * 0.65, h * 0.32 + cloudDriftY * 0.35, 2.8, 0.55),
-                    (w * 0.70, h * 0.27 + cloudDriftY * 0.60, 4.2, 0.70),
-                ]
-                for (bx, by, br, ba) in bubbleTrail {
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: bx - br, y: by - br, width: br * 2, height: br * 2)),
-                        with: .color(Color(red: 0.88, green: 0.85, blue: 1.0).opacity(ba))
-                    )
-                }
-                let cx = w * 0.78
-                let cy = h * 0.17 + cloudDriftY
-                let cloudRect = CGRect(x: cx - 17, y: cy - 11, width: 34, height: 22)
-                ctx.fill(
-                    Path(roundedRect: cloudRect, cornerRadius: 11),
-                    with: .color(Color(red: 0.94, green: 0.92, blue: 1.0).opacity(0.84))
-                )
-                ctx.stroke(
-                    Path(roundedRect: cloudRect, cornerRadius: 11),
-                    with: .color(Color(red: 0.64, green: 0.54, blue: 0.98).opacity(0.55)),
-                    lineWidth: 1.1
-                )
-                // Gently cycling dream motif inside the cloud (~7s per motif, smooth fade)
-                let dreamMotifs = ["🐟", "✦", "♪", "🍚"]
-                let motifCycle = (time / 6.5).truncatingRemainder(dividingBy: Double(dreamMotifs.count))
-                let motifIdx = Int(floor(motifCycle)) % dreamMotifs.count
-                let motifFrac = motifCycle - floor(motifCycle)
-                let motifAlpha = sin(min(1.0, max(0.0, motifFrac)) * .pi)
-                let motifText = Text(dreamMotifs[motifIdx])
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(Color(red: 0.44, green: 0.36, blue: 0.88).opacity(0.35 + 0.65 * motifAlpha))
-                ctx.draw(motifText, at: CGPoint(x: cx, y: cy))
-
-                // 3) Slow orbiting pastel stardust halo (gentle ~0.55 rad/s)
-                for i in 0..<6 {
-                    let angle = time * 0.58 + Double(i) * (.pi * 2.0 / 6.0)
-                    let rx = w * 0.41
-                    let ry = h * 0.15
-                    let sx = w * 0.50 + CGFloat(cos(angle)) * rx
-                    let sy = h * 0.34 + CGFloat(sin(angle)) * ry
-                    let twinkle = 0.42 + 0.58 * sin(time * 1.9 + Double(i) * 1.4)
-                    if i % 2 == 0 {
-                        let star = Text("✦")
-                            .font(.system(size: 7.5 + twinkle * 3.0, weight: .bold))
-                            .foregroundColor(Color(red: 1.0, green: 0.88, blue: 0.48).opacity(twinkle * 0.88))
-                        ctx.draw(star, at: CGPoint(x: sx, y: sy))
-                    } else {
-                        let r = CGFloat(2.0 + twinkle * 1.6)
-                        ctx.fill(
-                            Path(ellipseIn: CGRect(x: sx - r, y: sy - r, width: r * 2, height: r * 2)),
-                            with: .color(Color(red: 0.68, green: 0.62, blue: 1.0).opacity(twinkle * 0.85))
-                        )
-                    }
-                }
-
-                // 4) Soft drifting lavender sleep `z` so it is unmistakable she is dreaming while asleep
-                for i in 0..<2 {
-                    let zPhase = (time * 0.32 + Double(i) * 0.5).truncatingRemainder(dividingBy: 1.0)
-                    let zAlpha = sin(zPhase * .pi) * 0.78
-                    let zx = w * 0.78 + CGFloat(sin(zPhase * 3.8 + Double(i)) * 5.0) + CGFloat(zPhase * 8.0)
-                    let zy = h * 0.46 - CGFloat(zPhase * 32.0)
-                    let zGlyph = Text("z")
-                        .font(.system(size: 9.0 + zPhase * 4.5, weight: .bold, design: .rounded))
-                        .foregroundColor(Color(red: 0.58, green: 0.50, blue: 0.96).opacity(zAlpha))
-                    ctx.draw(zGlyph, at: CGPoint(x: zx, y: zy))
-                }
-
-            case "float":
-                for i in 0..<5 {
-                    let angle = time * 1.15 + Double(i) * (.pi * 2.0 / 5.0)
-                    let rx = w * 0.40
-                    let ry = h * 0.16
-                    let x = w * 0.50 + CGFloat(cos(angle)) * rx
-                    let y = h * 0.24 + CGFloat(sin(angle)) * ry
-                    let twinkle = 0.45 + 0.55 * sin(time * 4.2 + Double(i) * 1.7)
-                    let r = CGFloat(2.2 + twinkle * 2.0)
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
-                        with: .color(Color(red: 1.0, green: 0.86, blue: 0.42).opacity(twinkle * 0.9))
-                    )
-                }
-
-            case "glow":
-                for i in 0..<4 {
-                    let phase = (time * 0.65 + Double(i) * 0.25).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * 0.78
-                    let x = w * (0.26 + CGFloat(i) * 0.15) + CGFloat(sin(phase * 6.0) * 4.0)
-                    let y = h * 0.50 - CGFloat(phase * 36.0)
-                    let r: CGFloat = 2.4
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
-                        with: .color(Color.cyan.opacity(alpha))
-                    )
-                }
-
-            case "eating":
-                // Rising warm food steam wisps (`~`), golden sparkles (`✦`), and happy munching notes (`♪` / `♥`)!
-                for i in 0..<3 {
-                    let phase = (time * 0.62 + Double(i) * 0.33).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * 0.80
-                    let x = w * (0.36 + CGFloat(i) * 0.14) + CGFloat(sin(phase * 5.2 + Double(i)) * 5.5)
-                    let y = h * 0.56 - CGFloat(phase * 36.0)
-                    let steam = Text("〰")
-                        .font(.system(size: 10.0 + phase * 3.5, weight: .medium))
-                        .foregroundColor(Color.white.opacity(alpha * 0.85))
-                    ctx.draw(steam, at: CGPoint(x: x, y: y))
-                }
-                let yumGlyphs = ["✦", "♪", "♥", "✦"]
-                for i in 0..<4 {
-                    let phase = (time * 0.78 + Double(i) * 0.25).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * 0.92
-                    let side: CGFloat = (i % 2 == 0) ? 0.21 : 0.79
-                    let x = w * side + CGFloat(sin(phase * 4.5 + Double(i)) * 7.0)
-                    let y = h * 0.38 - CGFloat(phase * 38.0)
-                    let col: Color = (i == 2)
-                        ? Color(red: 1.0, green: 0.45, blue: 0.64)
-                        : Color(red: 1.0, green: 0.74, blue: 0.22)
-                    let g = Text(yumGlyphs[i])
-                        .font(.system(size: 9.5 + phase * 4.0, weight: .bold))
-                        .foregroundColor(col.opacity(alpha))
-                    ctx.draw(g, at: CGPoint(x: x, y: y))
-                }
-
-            case "heart":
-                for i in 0..<3 {
-                    let phase = (time * 0.58 + Double(i) * 0.33).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * 0.88
-                    let side: CGFloat = (i % 2 == 0) ? 0.24 : 0.77
-                    let x = w * side + CGFloat(sin(phase * 4.2 + Double(i)) * 6.0)
-                    let y = h * 0.36 - CGFloat(phase * 38.0)
-                    let heart = Text("♥")
-                        .font(.system(size: 8.5 + phase * 4.5, weight: .bold))
-                        .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.66).opacity(alpha))
-                    ctx.draw(heart, at: CGPoint(x: x, y: y))
-                }
-
-            case "sparkle", "idea":
-                for i in 0..<4 {
-                    let phase = (time * 0.82 + Double(i) * 0.25).truncatingRemainder(dividingBy: 1.0)
-                    let alpha = sin(phase * .pi) * 0.92
-                    let side: CGFloat = (i % 2 == 0) ? 0.22 : 0.78
-                    let x = w * side + CGFloat(sin(phase * 5.0 + Double(i)) * 7.0)
-                    let y = h * 0.35 - CGFloat(phase * 36.0)
-                    let spark = Text("✦")
-                        .font(.system(size: 9.0 + phase * 4.0, weight: .bold))
-                        .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.24).opacity(alpha))
-                    ctx.draw(spark, at: CGPoint(x: x, y: y))
-                }
-
-            case "shiver":
-                let phase = (time * 0.95).truncatingRemainder(dividingBy: 1.0)
-                let alpha = phase < 0.8 ? 0.85 : (1.0 - phase) * 4.25
-                let x = w * 0.76
-                let y = h * 0.20 + CGFloat(phase * 22.0)
-                let drop = Path(ellipseIn: CGRect(x: x - 3.0, y: y - 4.5, width: 6.0, height: 9.0))
-                ctx.fill(drop, with: .color(Color(red: 0.45, green: 0.78, blue: 1.0).opacity(alpha)))
-
-            case "puff":
-                let pulse = 0.55 + 0.45 * sin(time * 5.2)
-                let mark = Text("💢")
-                    .font(.system(size: 11.0 + pulse * 2.5))
-                    .foregroundColor(Color.red.opacity(0.68 + pulse * 0.22))
-                ctx.draw(mark, at: CGPoint(x: w * 0.77, y: h * 0.17 - CGFloat(pulse * 2.5)))
-
-            default: // "bounce", "sway"
-                // Soft, slow hormone-tinted ambient accent (never strobing/flashing!)
-                let pulse = pow(max(0.0, sin(time * 1.2)), 6.0)
-                if pulse > 0.05 {
-                    let isOvulatory = snap.hormone_phase == "ovulatory"
-                    let isAffectionate = snap.oxytocin_bond >= 0.68 && snap.hormone_phase == "luteal"
-                    let glyph = isAffectionate ? "♥" : "✦"
-                    let col: Color = isOvulatory
-                        ? Color(red: 1.0, green: 0.78, blue: 0.30)
-                        : (isAffectionate ? Color(red: 1.0, green: 0.48, blue: 0.68) : Color(red: 0.45, green: 0.78, blue: 1.0))
-                    let spark = Text(glyph)
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(col.opacity(pulse * 0.72))
-                    ctx.draw(spark, at: CGPoint(x: w * 0.76, y: h * 0.16 - CGFloat(pulse * 5.0)))
-                }
-            }
-        }
     }
 }

@@ -425,24 +425,22 @@ final class DesktopPerceptionManager {
             return cached.text
         }
         let text: String? = await Task.detached(priority: .utility) {
-            await withCheckedContinuation { continuation in
-                let request = VNRecognizeTextRequest { req, _ in
-                    let observations = req.results as? [VNRecognizedTextObservation] ?? []
-                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { $0.count >= 2 }
-                    continuation.resume(returning: lines.prefix(28).joined(separator: " | "))
-                }
-                request.recognitionLevel = .accurate
-                request.recognitionLanguages = ["zh-Hans", "en-US"]
-                request.usesLanguageCorrection = true
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-                do {
-                    try handler.perform([request])
-                } catch {
-                    continuation.resume(returning: nil)
-                }
+            // Synchronous perform + read results: when recognition fails Vision both calls a
+            // completion handler and throws, which resumed a continuation twice and crashed.
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            do {
+                try handler.perform([request])
+            } catch {
+                return nil
             }
+            let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 2 }
+            return lines.prefix(28).joined(separator: " | ")
         }.value
         if let text {
             if ocrCache.count > 24 { ocrCache.removeAll() }
