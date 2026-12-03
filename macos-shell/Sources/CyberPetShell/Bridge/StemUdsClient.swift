@@ -589,10 +589,16 @@ final class StemUdsClient: ObservableObject {
             }
 
             while running {
-                guard let frameData = readFrame(fd: sock) else {
-                    break
+                // This loop never returns to GCD, so the queue's own autorelease
+                // pool never drains. Without a per-frame pool every frame's
+                // JSONSerialization objects (strings, dictionaries, numbers)
+                // stayed alive forever and the shell grew past 1 GB.
+                let keepGoing: Bool = autoreleasepool {
+                    guard let frameData = readFrame(fd: sock) else { return false }
+                    handleInboundFrame(frameData)
+                    return true
                 }
-                handleInboundFrame(frameData)
+                if !keepGoing { break }
             }
 
             closeSocket()

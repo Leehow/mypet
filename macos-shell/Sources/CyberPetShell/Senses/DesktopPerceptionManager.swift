@@ -19,6 +19,21 @@ final class DesktopPerceptionManager {
     private var lastDigestSentTime: Date = .distantPast
     private var lastOcrSummary: String = ""
     private var ocrInFlight: Bool = false
+    /// Last OCR result per window, keyed by a small grayscale fingerprint of the
+    /// pixels it was read from. Re-reading an unchanged window with accurate Vision
+    /// OCR was the shell's biggest CPU cost, so an unchanged window reuses its text.
+    private var ocrCache: [String: CachedOcr] = [:]
+
+    private struct CachedOcr {
+        let thumb: [UInt8]
+        let text: String
+        let at: Date
+    }
+
+    /// Reuse cached text for at most this long even when the window looks unchanged.
+    nonisolated private static let ocrReuseMaxAge: TimeInterval = 180
+    /// Fingerprint size: fine enough that one changed line of text moves some pixels.
+    nonisolated private static let thumbW = 160, thumbH = 100
 
     private struct VisibleWindowInfo {
         let windowID: CGWindowID
@@ -399,7 +414,17 @@ final class DesktopPerceptionManager {
 
     private func runLocalVisionOcrOnWindow(pid: pid_t, windowID: CGWindowID?) async -> String? {
         guard let cgImage = await captureWindowImage(pid: pid, windowID: windowID) else { return nil }
-        return await Task.detached(priority: .utility) {
+        let key = "\(pid)-\(windowID ?? 0)"
+        let (tw, th) = (Self.thumbW, Self.thumbH)
+        let thumb = await Task.detached(priority: .utility) {
+            Self.grayscaleThumbnail(cgImage, width: tw, height: th)
+        }.value
+        if let cached = ocrCache[key],
+           Date().timeIntervalSince(cached.at) < Self.ocrReuseMaxAge,
+           Self.looksUnchanged(cached.thumb, thumb) {
+            return cached.text
+        }
+        let text: String? = await Task.detached(priority: .utility) {
             await withCheckedContinuation { continuation in
                 let request = VNRecognizeTextRequest { req, _ in
                     let observations = req.results as? [VNRecognizedTextObservation] ?? []
@@ -419,6 +444,35 @@ final class DesktopPerceptionManager {
                 }
             }
         }.value
+        if let text {
+            if ocrCache.count > 24 { ocrCache.removeAll() }
+            ocrCache[key] = CachedOcr(thumb: thumb, text: text, at: Date())
+        }
+        return text
+    }
+
+    nonisolated private static func grayscaleThumbnail(_ image: CGImage, width: Int, height: Int) -> [UInt8] {
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        pixels.withUnsafeMutableBytes { buf in
+            if let base = buf.baseAddress,
+               let ctx = CGContext(
+                   data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+               ) {
+                ctx.interpolationQuality = .medium
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+        }
+        return pixels
+    }
+
+    /// True when fewer than ~0.3% of fingerprint pixels moved noticeably, i.e. the
+    /// window shows the same text (a blinking caret or clock tick stays under it).
+    nonisolated private static func looksUnchanged(_ prev: [UInt8], _ next: [UInt8]) -> Bool {
+        guard prev.count == next.count, !next.isEmpty else { return false }
+        var moved = 0
+        for i in 0..<next.count where abs(Int(next[i]) - Int(prev[i])) > 16 { moved += 1 }
+        return Double(moved) / Double(next.count) < 0.003
     }
 
     // MARK: - L2: On-Demand ScreenCaptureKit Targeted Window Snapshot
@@ -498,8 +552,11 @@ final class DesktopPerceptionManager {
             guard let win = targetWindow else { return nil }
             let filter = SCContentFilter(desktopIndependentWindow: win)
             let config = SCStreamConfiguration()
-            config.width = Int(min(win.frame.width, 1440))
-            config.height = Int(min(win.frame.height, 960))
+            // Keep the window's aspect ratio and cap the long side at 1280 px:
+            // enough for Vision to read UI text, fewer pixels to recognize.
+            let scale = min(1.0, 1280.0 / max(1.0, max(win.frame.width, win.frame.height)))
+            config.width = max(1, Int(win.frame.width * scale))
+            config.height = max(1, Int(win.frame.height * scale))
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         } catch {
             return nil
